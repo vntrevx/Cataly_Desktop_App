@@ -46,6 +46,9 @@ pub(super) struct Project {
     root: String,
     selected: Option<Selection>,
     review: Option<review::Review>,
+    // A local single-file comparison, exclusive with `review`. Never part of
+    // a detached or pinned copy, so no model path can reach it.
+    file: Option<review::FileBaseline>,
     // Parked only while a directory page stream continues; legacy listings,
     // one-page scans and review pins never hold a directory descriptor.
     listing: Option<Box<listing::Listing>>,
@@ -155,6 +158,7 @@ impl Project {
             root,
             selected: None,
             review: None,
+            file: None,
             listing: None,
         })
     }
@@ -218,48 +222,85 @@ impl Project {
         })
     }
 
+    /// A failed first page keeps the previous selection live; any shown
+    /// file replaces it, and a single-page file leaves none to turn.
     pub(super) fn preview(&mut self, path: &str, id: u64) -> Result<Reply, Fault> {
-        self.selected = None;
         check_rel(path)?;
-        self.read_page(path, id, 0, None)
+        let (after, offset, text) = self.read_checked(path, 0, None, false)?;
+        let total = after.st_size as u64;
+        let more = offset + (text.len() as u64) < total;
+        self.selected = more.then(|| Selection {
+            path: path.into(),
+            version: after,
+            index: 0,
+            cursor: id,
+            more,
+        });
+        Ok(Reply::Preview {
+            path: path.into(),
+            text,
+            offset,
+            total,
+            cursor: id,
+        })
     }
 
     pub(super) fn turn(&mut self, cursor: u64, forward: bool, id: u64) -> Result<Reply, Fault> {
-        let old = self.selected.take().ok_or(Fault::Changed)?;
-        if old.cursor != cursor {
-            return Err(Fault::Changed);
-        }
-        let index = if forward && old.more {
-            old.index + 1
-        } else if !forward && old.index > 0 {
-            old.index - 1
+        let live = self.live(cursor)?;
+        let index = if forward && live.more {
+            live.index + 1
+        } else if !forward && live.index > 0 {
+            live.index - 1
         } else {
             return Err(Fault::InvalidPath);
         };
-        self.read_page(&old.path, id, index, Some(&old.version))
+        self.advance(id, |file, total| {
+            page::read(file, total, index).map(|(offset, text)| (index, offset, text))
+        })
     }
 
-    fn read_page(
+    /// Replaces the live selection with the canonical page holding byte `at`.
+    pub(super) fn seek_page(&mut self, cursor: u64, at: u64, id: u64) -> Result<Reply, Fault> {
+        self.live(cursor)?;
+        self.advance(id, |file, total| page::seek(file, total, at))
+    }
+
+    /// A stale or foreign cursor never disturbs the live selection.
+    fn live(&self, cursor: u64) -> Result<&Selection, Fault> {
+        self.selected
+            .as_ref()
+            .filter(|s| s.cursor == cursor)
+            .ok_or(Fault::Changed)
+    }
+
+    /// Reads a page of the pinned selection and moves its cursor to `id`.
+    /// Only a changed file or root discards the selection; out-of-range,
+    /// malformed or oversized pages leave it live for another page.
+    fn advance(
         &mut self,
-        path: &str,
         id: u64,
-        index: u64,
-        expected: Option<&Stat>,
+        read: impl FnOnce(&File, u64) -> Result<(u64, u64, String), Fault>,
     ) -> Result<Reply, Fault> {
-        let (after, offset, text) = self.read_checked(path, index, expected, false)?;
+        let mut selection = self.selected.take().ok_or(Fault::Changed)?;
+        let (after, (index, offset, text)) =
+            match self.read_pinned(&selection.path, Some(&selection.version), false, read) {
+                Ok(page) => page,
+                Err(e) => {
+                    if e != Fault::Changed {
+                        self.selected = Some(selection);
+                    }
+                    return Err(e);
+                }
+            };
         let total = after.st_size as u64;
-        let more = offset + (text.len() as u64) < total;
-        if more || index != 0 {
-            self.selected = Some(Selection {
-                path: path.into(),
-                version: after,
-                index,
-                cursor: id,
-                more,
-            });
-        }
+        let path = selection.path.clone();
+        selection.version = after;
+        selection.index = index;
+        selection.cursor = id;
+        selection.more = offset + (text.len() as u64) < total;
+        self.selected = Some(selection);
         Ok(Reply::Preview {
-            path: path.into(),
+            path,
             text,
             offset,
             total,
@@ -274,6 +315,22 @@ impl Project {
         expected: Option<&Stat>,
         whole: bool,
     ) -> Result<(Stat, u64, String), Fault> {
+        let (after, (offset, text)) = self.read_pinned(path, expected, whole, |file, total| {
+            page::read(file, total, index)
+        })?;
+        Ok((after, offset, text))
+    }
+
+    /// Runs `read` on `path` pinned beneath the root at `expected` (when
+    /// given). A file or root that changed during the read reports `Changed`
+    /// ahead of any fault from `read`, so content faults prove a stable file.
+    fn read_pinned<T>(
+        &self,
+        path: &str,
+        expected: Option<&Stat>,
+        whole: bool,
+        read: impl FnOnce(&File, u64) -> Result<T, Fault>,
+    ) -> Result<(Stat, T), Fault> {
         self.verify()?;
         let (pinned, st) = self.pin_file(path).map_err(|e| {
             if expected.is_some() {
@@ -306,14 +363,14 @@ impl Project {
         #[cfg(target_os = "macos")]
         self.check_path(&fd, path)?;
         let file = File::from(fd);
-        let (offset, text) = page::read(&file, total, index)?;
+        let page = read(&file, total);
         let after = fs::fstat(&file).map_err(fault)?;
         let (_, current) = self.pin_file(path).map_err(|_| Fault::Changed)?;
         if !unchanged(&before, &after) || !unchanged(&after, &current) {
             return Err(Fault::Changed);
         }
         self.verify()?;
-        Ok((after, offset, text))
+        Ok((after, page?))
     }
 
     #[cfg(target_os = "linux")]
@@ -370,5 +427,35 @@ impl Project {
             return Err(Fault::Changed);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_preview_keeps_the_cursor_and_a_shown_file_replaces_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(
+            root.join("long"),
+            "가\n".repeat(cataly_protocol::MAX_TEXT / 2),
+        )
+        .unwrap();
+        std::fs::write(root.join("short"), "끝\n").unwrap();
+        std::fs::write(root.join("nul"), b"\0").unwrap();
+        let mut project = Project::open(root.to_str().unwrap()).unwrap();
+        project.preview("long", 1).unwrap();
+        for bad in ["nul", "missing", "../escape"] {
+            assert!(project.preview(bad, 2).is_err());
+        }
+        assert!(matches!(
+            project.turn(1, true, 3),
+            Ok(Reply::Preview { cursor: 3, offset, .. }) if offset > 0
+        ));
+        project.preview("short", 4).unwrap();
+        assert_eq!(project.turn(3, false, 5).unwrap_err(), Fault::Changed);
+        assert_eq!(project.turn(4, true, 5).unwrap_err(), Fault::Changed);
     }
 }

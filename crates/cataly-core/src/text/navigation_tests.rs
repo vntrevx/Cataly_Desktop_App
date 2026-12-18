@@ -119,6 +119,44 @@ fn search_matches_str_across_uneven_blocks() {
 }
 
 #[test]
+fn forward_iteration_matches_non_overlapping_original_ranges_across_seams() {
+    let blocks = [
+        "a",
+        "a",
+        "",
+        "aa",
+        "\r",
+        "\n가",
+        "\u{10437}",
+        "나",
+        "가",
+        "\u{10437}나",
+    ];
+    let doc = Document::new(&blocks).unwrap();
+    let text = blocks.concat();
+    for needle in [
+        "aa",
+        "aaa",
+        "a\r\n가",
+        "가\u{10437}나",
+        "나가",
+        "\u{10437}",
+        "x",
+    ] {
+        for from in 0..=text.len() {
+            let hits = doc.matches_from(needle, from as u64);
+            let expected = text
+                .get(from..)
+                .into_iter()
+                .flat_map(|s| s.match_indices(needle))
+                .map(|(i, m)| (i + from) as u64..(i + from + m.len()) as u64);
+            assert!(hits.eq(expected), "needle={needle:?} from={from}");
+        }
+    }
+    assert_eq!(doc.matches_from("", 0).next(), None);
+}
+
+#[test]
 fn native_selections_match_original_bytes_at_every_utf16_cut() {
     let blocks = [
         "\u{1100}",

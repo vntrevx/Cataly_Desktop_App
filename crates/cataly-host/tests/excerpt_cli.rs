@@ -104,10 +104,11 @@ fn transcript_viewports_emit_matching_metadata_and_unmodified_text() {
 {"PreviousViewport":{"before":5}}
 {"PreviousViewport":{"before":3}}
 {"Utf16Range":{"offset":1,"bytes":8,"location":1,"length":2}}
+{"FindPage":{"from":1,"query":"한\r\n답"}}
 {"Page":{"from":0}}
 "#;
     let replies = run(rows, "transcript", None, commands, true);
-    let [_, forward, back, invalid, range, legacy] = replies.as_slice() else {
+    let [_, forward, back, invalid, range, matches, legacy] = replies.as_slice() else {
         panic!("unexpected transcript replies");
     };
     assert_eq!(forward[0]["Viewport"]["offset"], 1);
@@ -117,6 +118,7 @@ fn transcript_viewports_emit_matching_metadata_and_unmodified_text() {
     assert_eq!(back[1], "A한\r");
     assert_eq!(invalid, &json!({"Error":"InvalidPath"}));
     assert_eq!(range, &json!({"TextRange":{"from":4,"to":6}}));
+    assert_eq!(matches, &json!({"TextHits":{"offsets":[1],"next":null}}));
     assert_eq!(legacy, &json!([0, 9, "A한\r\n답"]));
 }
 

@@ -2,6 +2,7 @@ use std::io::{Error, ErrorKind, Result};
 use std::path::Path;
 
 use cataly_protocol::{Coverage, Fault, PieceKind, review_digest, valid_entry_id};
+use rustix::fs::Stat;
 use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
 
@@ -23,41 +24,91 @@ pub(crate) struct Source<'a> {
     bytes: Vec<u8>,
     digest: [u8; 32],
     leaf: Option<&'a str>,
+    /// Set only by [`Source::proven`]: whether the vouching catalog had one tip.
+    catalogued: Option<bool>,
+}
+
+/// A host-built catalog vouching that `leaf` is one of its tips, for the
+/// exact bytes it validated. Only `Catalog::tip` issues one, and it cannot
+/// outlive that catalog borrow; a client digest alone never proves anything.
+#[derive(Clone, Copy)]
+pub(crate) struct Proof<'a> {
+    digest: &'a [u8; 32],
+    leaf: &'a [u8; 8],
+    unique: bool,
+}
+
+impl Proof<'_> {
+    pub(crate) fn digest(&self) -> [u8; 32] {
+        *self.digest
+    }
 }
 
 impl<'a> Source<'a> {
-    /// Always pin and verify the current private file, even on a snapshot hit.
-    pub(crate) fn read(path: &Path, leaf: Option<&'a str>) -> std::result::Result<Self, Fault> {
-        Self::read_bounded(path, leaf, MAX_SOURCE)
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(super) fn read_context(path: &Path, leaf: &'a str) -> std::result::Result<Self, Fault> {
-        Self::read_bounded(path, Some(leaf), MAX_TOTAL)
-    }
-
-    fn read_bounded(
-        path: &Path,
-        leaf: Option<&'a str>,
-        limit: usize,
-    ) -> std::result::Result<Self, Fault> {
+    fn validate(path: &Path, leaf: Option<&str>) -> std::result::Result<(), Fault> {
         if !path.is_absolute() || path.extension().is_none_or(|ext| ext != "jsonl") {
             return Err(Fault::InvalidPath);
         }
         if leaf.is_some_and(|id| !valid_entry_id(id)) {
             return Err(Fault::Protocol);
         }
-        let bytes = storage::read(path, limit).map_err(|e| match e.kind() {
+        Ok(())
+    }
+
+    fn read_fault(e: Error) -> Fault {
+        match e.kind() {
             ErrorKind::InvalidInput => Fault::InvalidPath,
             ErrorKind::NotFound => Fault::Missing,
             ErrorKind::PermissionDenied => Fault::Denied,
             ErrorKind::WouldBlock => Fault::Busy,
+            ErrorKind::FileTooLarge => Fault::TooLarge,
             _ => Fault::Storage,
-        })?;
+        }
+    }
+
+    /// Only the selected projection can be shared. Check the entire digest
+    /// under the same lock and path checks as a cold read before using it.
+    pub(crate) fn read<T>(
+        path: &Path,
+        leaf: Option<&'a str>,
+        candidate: impl FnOnce(&Stat) -> Option<([u8; 32], T)>,
+        load: impl FnOnce(Self) -> std::result::Result<T, Fault>,
+    ) -> std::result::Result<(T, Stat), Fault> {
+        enum Content<T> {
+            Shared(T),
+            Raw(Vec<u8>),
+        }
+        Self::validate(path, leaf)?;
+        let (content, version) = storage::read_input(path, MAX_SOURCE, |mut input| {
+            if let Some((digest, cached)) = candidate(input.version)
+                && input.matches(&digest)?
+            {
+                return Ok(Content::Shared(cached));
+            }
+            input.bytes().map(Content::Raw)
+        })
+        .map_err(Self::read_fault)?;
+        let view = match content {
+            Content::Shared(cached) => cached,
+            Content::Raw(bytes) => load(Self {
+                digest: review_digest(&bytes),
+                bytes,
+                leaf,
+                catalogued: None,
+            })?,
+        };
+        Ok((view, version))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn read_context(path: &Path, leaf: &'a str) -> std::result::Result<Self, Fault> {
+        Self::validate(path, Some(leaf))?;
+        let bytes = storage::read(path, MAX_TOTAL).map_err(Self::read_fault)?;
         Ok(Self {
             digest: review_digest(&bytes),
             bytes,
-            leaf,
+            leaf: Some(leaf),
+            catalogued: None,
         })
     }
 
@@ -68,6 +119,7 @@ impl<'a> Source<'a> {
             bytes,
             digest,
             leaf: None,
+            catalogued: None,
         }
     }
 
@@ -75,16 +127,25 @@ impl<'a> Source<'a> {
         self.digest
     }
 
+    /// Adopts a catalog's validation of every node, but only for these exact
+    /// bytes and the tip it vouched for. Other bytes are a change; any other
+    /// selection, even an interior one, is still validated from scratch.
+    pub(crate) fn proven(mut self, proof: Proof<'_>) -> std::result::Result<Self, Fault> {
+        if self.digest != *proof.digest {
+            return Err(Fault::Changed);
+        }
+        if self.leaf.map(str::as_bytes) == Some(proof.leaf.as_slice()) {
+            self.catalogued = Some(proof.unique);
+        }
+        Ok(self)
+    }
+
     pub(crate) fn catalog(self) -> std::result::Result<Catalog, Fault> {
         branch::catalog(self)
     }
 
     pub(crate) fn matches(&self, identity: &Identity) -> bool {
-        self.digest == identity.digest
-            && match self.leaf {
-                Some(id) => id == identity.leaf,
-                None => identity.unique_tip,
-            }
+        self.digest == identity.digest && identity.selects(self.leaf)
     }
 
     pub(crate) fn parse(self) -> std::result::Result<Transcript, Fault> {
@@ -101,6 +162,12 @@ pub(crate) struct Identity {
     pub leaf: String,
     pub digest: [u8; 32],
     unique_tip: bool,
+}
+
+impl Identity {
+    pub(crate) fn selects(&self, leaf: Option<&str>) -> bool {
+        leaf.map_or(self.unique_tip, |id| id == self.leaf)
+    }
 }
 
 pub(crate) struct Transcript {
@@ -197,10 +264,11 @@ fn object<'a, T: Deserialize<'a>>(raw: &'a str) -> Result<T> {
     serde_json::from_str(raw).map_err(|_| bad())
 }
 
+/// Records validate identically from either end; the header is read first.
 fn entries(
     bytes: &[u8],
     max_line: usize,
-) -> Result<(&str, impl Iterator<Item = Result<Entry<'_>>>)> {
+) -> Result<(&str, impl DoubleEndedIterator<Item = Result<Entry<'_>>>)> {
     let body = bytes.strip_suffix(b"\n").ok_or_else(bad)?;
     let mut lines = std::str::from_utf8(body)
         .map_err(|_| bad())?
@@ -363,7 +431,7 @@ mod tests {
     const BUNDLE: &str = "번들\r\n본문";
 
     fn transcript(path: &Path, leaf: Option<&str>) -> std::result::Result<Transcript, Fault> {
-        Source::read(path, leaf)?.parse()
+        Source::read(path, leaf, |_| None, Source::parse).map(|(text, _)| text)
     }
 
     fn lines() -> Vec<String> {
@@ -403,6 +471,22 @@ mod tests {
             .unwrap();
         source.write_all(bytes).unwrap();
         (directory, source)
+    }
+
+    #[test]
+    fn same_stamp_never_substitutes_a_projection_with_another_digest() {
+        // Force the ambiguous-stamp case without relying on filesystem time resolution.
+        let original = file(&lines());
+        let (_dir, source) = history(&original);
+        let previous = review_digest(b"different bytes with the same file metadata");
+        let (got, _) = Source::read(
+            source.path(),
+            None,
+            |_| Some((previous, String::from("stale answer"))),
+            |current| Ok(current.parse()?.blocks.pop().unwrap().text),
+        )
+        .unwrap();
+        assert_eq!(got, "검토\r\n완료");
     }
 
     #[test]

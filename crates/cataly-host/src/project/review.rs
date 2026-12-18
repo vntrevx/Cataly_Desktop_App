@@ -4,11 +4,13 @@ mod bundle;
 mod diff;
 #[cfg(target_os = "linux")]
 pub(crate) mod edit;
+mod isolated;
 #[cfg(target_os = "linux")]
 pub(crate) mod snapshot;
 
 use super::{Project, check_rel};
 use cataly_protocol::{Fault, MAX_REVIEW_FILES, Reply, ReviewFile, ReviewSide};
+pub(super) use isolated::FileBaseline;
 use std::ffi::OsString;
 use std::io::{self, BufRead, Read, Write};
 use std::process::ExitCode;
@@ -28,6 +30,11 @@ struct Item {
 }
 
 impl Item {
+    fn clear_comparison(&mut self) {
+        self.after = None;
+        self.version = None;
+    }
+
     fn after(&self) -> Option<&Capture> {
         self.after.as_ref().map(|current| match current {
             Current::Same => &self.before,
@@ -119,6 +126,9 @@ impl Project {
     }
 
     pub(crate) fn baseline(&mut self, paths: Vec<String>, id: u64) -> Result<Reply, Fault> {
+        if self.file.is_some() {
+            return Err(Fault::Busy);
+        }
         if paths.len() > MAX_REVIEW_FILES {
             return Err(Fault::Capacity);
         }
@@ -161,8 +171,7 @@ impl Project {
         let mut review = self.review.take().ok_or(Fault::Changed)?;
         for item in &mut review.items {
             // Release the old comparison before allocating its replacement.
-            item.after = None;
-            item.version = None;
+            item.clear_comparison();
             let after = self
                 .read_checked(&item.path, 0, None, true)
                 .map(|(stat, _, text)| {
@@ -175,12 +184,22 @@ impl Project {
                 Current::Captured(after)
             });
         }
-        self.verify()?;
+        self.finish_compare(review, id)
+    }
+
+    fn finish_compare(&mut self, mut review: Review, id: u64) -> Result<Reply, Fault> {
         review.revision = id;
         review.prepared = None;
-        let reply = review.manifest();
+        let result = self.verify().map(|()| review.manifest());
+        if result.is_err() {
+            // Never publish a partial comparison. Keep only the original
+            // captures so the user can retry against this same pinned root.
+            for item in &mut review.items {
+                item.clear_comparison();
+            }
+        }
         self.review = Some(review);
-        Ok(reply)
+        result
     }
 
     pub(crate) fn read_review(
@@ -302,6 +321,7 @@ impl Project {
             root: self.root.clone(),
             selected: None,
             review: None,
+            file: None,
             listing: None,
         })
     }
@@ -450,6 +470,71 @@ fn inspect_bundle(project: &mut Project, out: &mut impl Write, _mode: Mode) -> R
     emit(out, &project.verify_review(2, *sha256)?)?;
     out.flush().map_err(|_| Fault::Unavailable)?;
     Ok(true)
+}
+
+#[test]
+fn failed_final_root_check_keeps_only_the_original_baseline() {
+    use std::fs;
+
+    let dir = tempfile::tempdir().unwrap();
+    let parent = dir.path().canonicalize().unwrap();
+    let root = parent.join("project");
+    let moved = parent.join("moved");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("a"), "before\n").unwrap();
+    fs::write(root.join("b"), "same\n").unwrap();
+    let mut project = Project::open(root.to_str().unwrap()).unwrap();
+    project.baseline(vec!["a".into(), "b".into()], 1).unwrap();
+    fs::write(root.join("a"), "after\n").unwrap();
+    project.compare(1, 2).unwrap();
+    let Reply::ReviewBundle { sha256, .. } = project.prepare_review(2, vec![0], "review").unwrap()
+    else {
+        panic!()
+    };
+
+    // Move the root at the final verification boundary, without racing I/O.
+    let pending = project.review.take().unwrap();
+    fs::rename(&root, &moved).unwrap();
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("a"), "replacement\n").unwrap();
+    assert_eq!(
+        project.finish_compare(pending, 3).unwrap_err(),
+        Fault::Changed
+    );
+    assert_eq!(project.compare(1, 4).unwrap_err(), Fault::Changed);
+    fs::remove_file(root.join("a")).unwrap();
+    fs::remove_dir(&root).unwrap();
+    fs::rename(moved, &root).unwrap();
+
+    for revision in [2, 3] {
+        assert_eq!(
+            project.verify_review(revision, sha256).unwrap_err(),
+            Fault::Changed
+        );
+        assert_eq!(
+            project
+                .prepare_review(revision, vec![0], "review")
+                .unwrap_err(),
+            Fault::Changed
+        );
+        for index in 0..2 {
+            assert_eq!(
+                project
+                    .read_review(revision, index, ReviewSide::After, 5)
+                    .unwrap_err(),
+                Fault::Changed
+            );
+        }
+    }
+    let Reply::Review { files, .. } = project.compare(1, 6).unwrap() else {
+        panic!()
+    };
+    assert_eq!(files[0].changed, Some(true));
+    assert_eq!(files[1].changed, Some(false));
+    assert!(matches!(
+        project.read_review(6, 0, ReviewSide::Before, 7),
+        Ok(Reply::Preview { text, .. }) if text == "before\n"
+    ));
 }
 
 #[cfg(test)]

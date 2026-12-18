@@ -78,6 +78,12 @@ impl Write for Deadline<'_> {
         self.finish(r)
     }
 
+    fn write_vectored(&mut self, parts: &[io::IoSlice<'_>]) -> io::Result<usize> {
+        self.socket.set_write_timeout(self.remaining()?)?;
+        let r = self.socket.write_vectored(parts);
+        self.finish(r)
+    }
+
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }

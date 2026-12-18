@@ -162,7 +162,7 @@ pub(super) fn serve(role: Role<'_>, connect: bool) -> io::Result<()> {
                     Request::HubSnapshot { area, path } => {
                         probe::hub::snapshot(area, Path::new(&path)).map(Reply::HubSnapshot)
                     }
-                    request => files(current, request, id),
+                    request => read_only_files(current, request, id),
                 })
             })
         }
@@ -203,6 +203,30 @@ pub(crate) fn serve_from(
         wire::respond(&mut frame, id, reply)?;
     }
     Ok(())
+}
+
+/// Only Files and Workspace own standalone comparisons. In particular the
+/// Local desk's fallback to `files` cannot see or create these baselines.
+pub(crate) fn read_only_files(
+    current: &mut Option<Project>,
+    request: Request,
+    id: u64,
+) -> Result<Reply, Fault> {
+    match request {
+        Request::BaselineFile { path } => current
+            .as_mut()
+            .ok_or(Fault::Denied)?
+            .baseline_file(path, id),
+        Request::CompareFile { baseline } => current
+            .as_ref()
+            .ok_or(Fault::Denied)?
+            .compare_file(baseline, id),
+        Request::ReleaseFile { baseline } => current
+            .as_mut()
+            .ok_or(Fault::Denied)?
+            .release_file(baseline),
+        other => files(current, other, id),
+    }
 }
 
 pub(crate) fn files(
@@ -269,6 +293,10 @@ pub(crate) fn files(
             .as_mut()
             .ok_or(Fault::Denied)?
             .turn(cursor, forward, id),
+        Request::SeekPage { cursor, at } => current
+            .as_mut()
+            .ok_or(Fault::Denied)?
+            .seek_page(cursor, at, id),
         _ => Err(Fault::Denied),
     }
 }

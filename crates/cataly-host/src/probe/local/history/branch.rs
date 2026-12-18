@@ -7,7 +7,8 @@ use cataly_protocol::{
 use serde_json::value::RawValue;
 
 use super::{
-    Block, Entry, Excerpts, Identity, MAX_SOURCE, Piece, Source, Transcript, content, entries,
+    Block, Entry, Excerpts, Identity, MAX_SOURCE, Piece, Proof, Source, Transcript, content,
+    entries,
 };
 
 const MAX_BYTES: usize = cataly_protocol::MAX_DOCUMENT as usize;
@@ -20,14 +21,25 @@ struct Tip {
 }
 
 pub(crate) struct Catalog {
-    pub session: String,
-    pub digest: [u8; 32],
+    session: String,
+    digest: [u8; 32],
     tips: Box<[Tip]>,
 }
 
 impl Catalog {
-    pub fn contains(&self, leaf: &str) -> bool {
-        self.tips.iter().any(|tip| tip.leaf == leaf.as_bytes())
+    pub fn digest(&self) -> [u8; 32] {
+        self.digest
+    }
+
+    /// Vouches for one of these tips. Each root or fork adds a tip that no
+    /// later record can remove, so exactly one tip means a linear chain.
+    pub fn tip(&self, leaf: &str) -> Option<Proof<'_>> {
+        let tip = self.tips.iter().find(|tip| tip.leaf == leaf.as_bytes())?;
+        Some(Proof {
+            digest: &self.digest,
+            leaf: &tip.leaf,
+            unique: self.tips.len() == 1,
+        })
     }
 
     pub fn page(&self, catalog: u64, first: u32) -> Result<Reply, Fault> {
@@ -51,23 +63,38 @@ impl Catalog {
     }
 }
 
+fn records(
+    bytes: &[u8],
+) -> Result<
+    (
+        &str,
+        impl DoubleEndedIterator<Item = Result<Entry<'_>, Fault>>,
+    ),
+    Fault,
+> {
+    let (session, records) = entries(bytes, MAX_SOURCE).map_err(|_| Fault::Protocol)?;
+    if !valid_transcript_session(session) {
+        return Err(Fault::Protocol);
+    }
+    Ok((
+        session,
+        records.map(|record| record.map_err(|_| Fault::Protocol)),
+    ))
+}
+
 // JSONL is append ordered. Each parent must already exist, ruling out cycles
 // and dangling links even on siblings. Index only what the caller needs.
 fn topology<'a, T>(
     bytes: &'a [u8],
     mut visit: impl FnMut(Entry<'a>, Option<&T>) -> T,
-) -> Result<(&'a str, HashMap<&'a str, T>), Fault> {
-    let (session, records) = entries(bytes, MAX_SOURCE).map_err(|_| Fault::Protocol)?;
-    if !valid_transcript_session(session) {
-        return Err(Fault::Protocol);
-    }
-
+) -> Result<&'a str, Fault> {
+    let (session, records) = records(bytes)?;
     let mut nodes = HashMap::new();
     for record in records {
         if nodes.len() == MAX_BRANCH_NODES {
             return Err(Fault::TooLarge);
         }
-        let entry = record.map_err(|_| Fault::Protocol)?;
+        let entry = record?;
         let id = entry.id;
         if !valid_entry_id(id) {
             return Err(Fault::Protocol);
@@ -84,14 +111,14 @@ fn topology<'a, T>(
     if nodes.is_empty() {
         return Err(Fault::Missing);
     }
-    Ok((session, nodes))
+    Ok(session)
 }
 
 pub(super) fn catalog(source: Source<'_>) -> Result<Catalog, Fault> {
     // Preserve file order and share prefix counts across forks. A parent
     // stops being a tip but later children can still inherit its counts.
     let mut paths = Vec::<(Tip, bool)>::new();
-    let (session, _) = topology(&source.bytes, |entry, parent: Option<&usize>| {
+    let session = topology(&source.bytes, |entry, parent: Option<&usize>| {
         let mut tip = Tip {
             leaf: entry.id.as_bytes().try_into().expect("validated id length"),
             depth: 1,
@@ -117,30 +144,62 @@ pub(super) fn catalog(source: Source<'_>) -> Result<Catalog, Fault> {
     })
 }
 
-// Only selected messages reach the decoder. None denotes an unrecognized
-// entry kind; even a message-shaped payload on such an entry stays opaque.
 fn selected<T>(
     source: Source<'_>,
-    mut append: impl FnMut(&str, Option<&RawValue>, &mut Vec<T>) -> Result<(), Fault>,
+    append: impl FnMut(&str, Option<&RawValue>, &mut Vec<T>) -> Result<(), Fault>,
 ) -> Result<(Identity, Vec<T>), Fault> {
-    let mut last = None;
-    let mut linear = true;
-    let (session, nodes) = topology(&source.bytes, |entry, _| {
-        // A second root or a fork creates another tip. With one parent per
-        // record, tips can never merge back into a single chain.
-        linear &= entry.parent == last;
-        last = Some(entry.id);
-        entry
-    })?;
-    // An explicit cursor may select an interior node, even on a linear chain.
-    let leaf = source
-        .leaf
-        .or(last.filter(|_| linear))
-        .ok_or(Fault::Protocol)?;
+    let (session, leaf, unique_tip, items) = match (source.leaf, source.catalogued) {
+        // The catalog of these exact bytes already validated every node and
+        // vouched for this tip, so stream from the end without any index.
+        (Some(leaf), Some(unique)) => {
+            let (session, records) = records(&source.bytes)?;
+            (session, leaf, unique, walk(leaf, records.rev(), append)?)
+        }
+        _ => {
+            let mut nodes = Vec::<Entry>::new();
+            let mut linear = true;
+            let session = topology(&source.bytes, |entry, _: Option<&()>| {
+                // A second root or a fork creates another tip. With one parent
+                // per record, tips can never merge back into a single chain.
+                linear &= entry.parent == nodes.last().map(|node| node.id);
+                nodes.push(entry);
+            })?;
+            // An explicit cursor may select an interior node, even on a linear chain.
+            let last = nodes.last().map(|node| node.id);
+            let leaf = source
+                .leaf
+                .or(last.filter(|_| linear))
+                .ok_or(Fault::Protocol)?;
+            let unique = linear && Some(leaf) == last;
+            let path = walk(leaf, nodes.into_iter().rev().map(Ok), append)?;
+            (session, leaf, unique, path)
+        }
+    };
+    let identity = Identity {
+        session: session.to_owned(),
+        leaf: leaf.to_owned(),
+        digest: source.digest,
+        unique_tip,
+    };
+    Ok((identity, items))
+}
+
+// Records arrive newest first. Parents precede children, so the selected
+// path appears in order and the walk stops at its root. Only selected
+// messages reach the decoder. None denotes an unrecognized entry kind; even
+// a message-shaped payload on such an entry stays opaque.
+fn walk<'a, T>(
+    leaf: &'a str,
+    mut records: impl Iterator<Item = Result<Entry<'a>, Fault>>,
+    mut append: impl FnMut(&str, Option<&RawValue>, &mut Vec<T>) -> Result<(), Fault>,
+) -> Result<Vec<T>, Fault> {
     let mut cursor = Some(leaf);
     let mut items = Vec::new();
     while let Some(id) = cursor {
-        let entry = nodes.get(id).ok_or(Fault::Missing)?;
+        let entry = records.next().ok_or(Fault::Missing)??;
+        if entry.id != id {
+            continue;
+        }
         cursor = entry.parent;
         let message = match entry.kind {
             "model_change" | "thinking_level_change" | "custom" | "session_info" | "label" => {
@@ -162,13 +221,7 @@ fn selected<T>(
         return Err(Fault::NotText);
     }
     items.reverse();
-    let identity = Identity {
-        session: session.to_owned(),
-        leaf: leaf.to_owned(),
-        digest: source.digest,
-        unique_tip: linear && Some(leaf) == last,
-    };
-    Ok((identity, items))
+    Ok(items)
 }
 
 pub(super) fn transcript(source: Source<'_>) -> Result<Transcript, Fault> {
@@ -261,7 +314,253 @@ mod tests {
             digest: cataly_protocol::review_digest(&bytes),
             bytes,
             leaf: None,
+            catalogued: None,
         }
+    }
+
+    fn select<'a>(records: &str, leaf: &'a str) -> Source<'a> {
+        Source {
+            leaf: Some(leaf),
+            ..source(records)
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum Kind {
+        User,
+        Assistant,
+        Metadata,
+        Payload,
+        Future,
+        Malformed,
+    }
+
+    fn hex(index: usize) -> String {
+        format!("{:08x}", index + 1)
+    }
+
+    /// A deterministic forest of up to six nodes: new roots, forks and chains
+    /// all occur, each node carrying one of every selectable entry shape.
+    fn forest(seed: u64) -> (String, Vec<(Option<usize>, Kind)>) {
+        use std::fmt::Write;
+
+        let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        let mut next = |bound: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % bound as u64) as usize
+        };
+        let len = 1 + next(6);
+        let mut records = String::new();
+        let mut nodes = Vec::with_capacity(len);
+        for index in 0..len {
+            let parent = if index > 0 && next(4) != 0 {
+                Some(next(index))
+            } else {
+                None
+            };
+            let kind = [
+                Kind::User,
+                Kind::User,
+                Kind::User,
+                Kind::Assistant,
+                Kind::Assistant,
+                Kind::Metadata,
+                Kind::Future,
+                Kind::Payload,
+                Kind::Malformed,
+            ][next(9)];
+            // Off-path payloads must stay unread: secrets, metadata payloads
+            // and malformed messages only fault when selected.
+            let body = match kind {
+                Kind::User => {
+                    format!(r#""type":"message","message":{{"role":"user","content":"u{index}"}}"#)
+                }
+                Kind::Assistant => format!(
+                    r#""type":"message","message":{{"role":"assistant","content":[{{"type":"text","text":"a{index}"}},{{"type":"text","text":"b{index}"}}]}}"#
+                ),
+                Kind::Metadata => r#""type":"custom""#.to_owned(),
+                Kind::Payload => {
+                    r#""type":"label","message":{"role":"user","content":"secret"}"#.to_owned()
+                }
+                Kind::Future => {
+                    r#""type":"future","message":{"role":"user","content":"secret"}"#.to_owned()
+                }
+                Kind::Malformed => r#""type":"message","message":false"#.to_owned(),
+            };
+            let parent_id = parent.map_or_else(|| "null".to_owned(), |p| format!("\"{}\"", hex(p)));
+            writeln!(
+                records,
+                r#"{{"id":"{}","parentId":{parent_id},{body}}}"#,
+                hex(index)
+            )
+            .unwrap();
+            nodes.push((parent, kind));
+        }
+        (records, nodes)
+    }
+
+    type Text = (String, String, bool, [u8; 32], Vec<(String, bool, String)>);
+    type View = (
+        String,
+        bool,
+        Coverage,
+        u32,
+        u64,
+        Vec<([u8; 8], PieceKind, String)>,
+    );
+
+    fn text(result: Result<Transcript, Fault>) -> Result<Text, Fault> {
+        result.map(|t| {
+            let blocks = t.blocks.into_iter().map(|b| (b.id, b.user, b.text));
+            let id = t.identity;
+            (
+                id.session,
+                id.leaf,
+                id.unique_tip,
+                id.digest,
+                blocks.collect(),
+            )
+        })
+    }
+
+    fn view(result: Result<Excerpts, Fault>) -> Result<View, Fault> {
+        result.map(|v| {
+            assert_eq!(v.identity.session, "s-1");
+            let pieces = v.pieces.into_iter().map(|p| (p.id, p.kind, p.text));
+            let (leaf, unique) = (v.identity.leaf, v.identity.unique_tip);
+            (leaf, unique, v.coverage, v.gaps, v.bytes, pieces.collect())
+        })
+    }
+
+    /// The oracle: only the root-to-leaf path exists, and the walk meets its
+    /// faults leaf first.
+    fn expected(
+        nodes: &[(Option<usize>, Kind)],
+        leaf: usize,
+        unique: bool,
+        digest: [u8; 32],
+    ) -> (Result<Text, Fault>, Result<View, Fault>) {
+        let mut path = vec![leaf];
+        while let Some(parent) = nodes[*path.last().unwrap()].0 {
+            path.push(parent);
+        }
+        let fault = |transcript: bool| {
+            path.iter().find_map(|&i| match nodes[i].1 {
+                Kind::Payload => Some(Fault::Unsupported),
+                Kind::Malformed => Some(Fault::Protocol),
+                Kind::Future if transcript => Some(Fault::Unsupported),
+                _ => None,
+            })
+        };
+        let (text_fault, view_fault) = (fault(true), fault(false));
+        path.reverse();
+        let (mut blocks, mut pieces, mut gaps) = (Vec::new(), Vec::new(), 0);
+        for &i in &path {
+            let id = hex(i);
+            let raw: [u8; 8] = id.as_bytes().try_into().unwrap();
+            match nodes[i].1 {
+                Kind::User => {
+                    blocks.push((id, true, format!("u{i}")));
+                    pieces.push((raw, PieceKind::User, format!("u{i}")));
+                }
+                Kind::Assistant => {
+                    blocks.push((id, false, format!("a{i}b{i}")));
+                    pieces.push((raw, PieceKind::Assistant, format!("a{i}")));
+                    pieces.push((raw, PieceKind::Assistant, format!("b{i}")));
+                }
+                Kind::Future => {
+                    gaps += 1;
+                    pieces.push((raw, PieceKind::Unknown, String::new()));
+                }
+                _ => {}
+            }
+        }
+        let leaf = hex(leaf);
+        let text = match text_fault {
+            Some(fault) => Err(fault),
+            None if blocks.is_empty() => Err(Fault::NotText),
+            None => Ok(("s-1".to_owned(), leaf.clone(), unique, digest, blocks)),
+        };
+        let coverage = if gaps == 0 {
+            Coverage::TextOnly
+        } else {
+            Coverage::Unknown
+        };
+        let bytes: u64 = pieces.iter().map(|p| p.2.len() as u64).sum();
+        let view = match view_fault {
+            Some(fault) => Err(fault),
+            None if pieces.is_empty() => Err(Fault::NotText),
+            None => Ok((leaf, unique, coverage, gaps, bytes, pieces)),
+        };
+        (text, view)
+    }
+
+    #[test]
+    fn generated_forests_select_the_same_path_validated_or_proven() {
+        let (mut linear, mut rooted, mut forked) = (0, 0, 0);
+        for seed in 0..512 {
+            let (records, nodes) = forest(seed);
+            let digest = source(&records).digest();
+            let catalog = source(&records).catalog().unwrap();
+            let tips: Vec<usize> = (0..nodes.len())
+                .filter(|&i| nodes.iter().all(|&(parent, _)| parent != Some(i)))
+                .collect();
+            let roots = nodes.iter().filter(|node| node.0.is_none()).count();
+            linear += usize::from(tips.len() == 1);
+            rooted += usize::from(roots > 1);
+            forked += usize::from(tips.len() > roots);
+            let Reply::Branches { entries, .. } = catalog.page(0, 0).unwrap() else {
+                panic!("expected tips");
+            };
+            let listed: Vec<_> = entries.into_iter().map(|tip| tip.leaf).collect();
+            assert_eq!(listed, tips.iter().map(|&i| hex(i)).collect::<Vec<_>>());
+            let changed =
+                format!("{records}{{\"type\":\"custom\",\"id\":\"ffffffff\",\"parentId\":null}}\n");
+            let first = catalog.tip(&hex(tips[0])).unwrap();
+
+            for index in 0..nodes.len() {
+                let leaf = hex(index);
+                let unique = tips == [index];
+                let (want_text, want_view) = expected(&nodes, index, unique, digest);
+                assert_eq!(text(select(&records, &leaf).parse()), want_text);
+                assert_eq!(view(select(&records, &leaf).excerpts()), want_view);
+
+                // Another tip's proof never vouches for this selection.
+                let unproven = || select(&records, &leaf).proven(first).unwrap();
+                assert_eq!(text(unproven().parse()), want_text);
+                assert_eq!(view(unproven().excerpts()), want_view);
+
+                let Some(proof) = catalog.tip(&leaf) else {
+                    assert!(!tips.contains(&index));
+                    continue;
+                };
+                assert!(matches!(
+                    select(&changed, &leaf).proven(proof),
+                    Err(Fault::Changed)
+                ));
+                let proven = || select(&records, &leaf).proven(proof).unwrap();
+                assert_eq!(text(proven().parse()), want_text);
+                assert_eq!(view(proven().excerpts()), want_view);
+            }
+
+            // Only a linear chain has an implicit tip, and it is the last node.
+            let implicit = (
+                text(source(&records).parse()),
+                view(source(&records).excerpts()),
+            );
+            if let [tip] = tips[..] {
+                assert_eq!(implicit, expected(&nodes, tip, true, digest));
+            } else {
+                assert_eq!(implicit, (Err(Fault::Protocol), Err(Fault::Protocol)));
+            }
+            let unknown = || select(&records, "ffffffff");
+            assert!(catalog.tip("ffffffff").is_none());
+            assert_eq!(text(unknown().parse()), Err(Fault::Missing));
+            assert_eq!(view(unknown().excerpts()), Err(Fault::Missing));
+        }
+        assert!(linear > 0 && rooted > 0 && forked > 0);
     }
 
     #[test]
@@ -273,10 +572,10 @@ mod tests {
 {"type":"label","id":"00000004","parentId":null}
 "#;
         let catalog = source(records).catalog().unwrap();
-        assert!(!catalog.contains("00000001"));
-        assert!(!catalog.contains("00000002"));
-        assert!(catalog.contains("ffffffff"));
-        assert!(!catalog.contains("FFFFFFFF"));
+        assert!(catalog.tip("00000001").is_none());
+        assert!(catalog.tip("00000002").is_none());
+        assert!(catalog.tip("ffffffff").is_some());
+        assert!(catalog.tip("FFFFFFFF").is_none());
         let Reply::Branches { entries, total, .. } = catalog.page(7, 0).unwrap() else {
             panic!("expected tips");
         };

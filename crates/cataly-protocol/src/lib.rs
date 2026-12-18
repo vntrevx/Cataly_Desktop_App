@@ -28,6 +28,8 @@ use std::io::{self, ErrorKind, Read, Write};
 pub const MAX_ENTRIES: usize = 256;
 pub const MAX_TEXT: usize = 128 * 1024;
 pub const MAX_REVIEW_FILES: usize = 16;
+/// Standalone read-only diff: one source instead of a multi-file review.
+pub const MAX_COMPARE_FILE: usize = MAX_REVIEW_FILES * MAX_TEXT;
 pub const MAX_DRAFT_FILES: u32 = 4;
 /// One decision window per request. Only the host can grant permission;
 /// consumers use the same interval for display and transport timeouts.
@@ -194,6 +196,21 @@ pub enum Request {
     Page {
         cursor: u64,
         forward: bool,
+    },
+    /// Jump within a multi-page file preview. `at` is a byte, not a character index.
+    SeekPage {
+        cursor: u64,
+        at: u64,
+    },
+    /// Files and Workspace only. This baseline cannot be used for a bundle or edit.
+    BaselineFile {
+        path: String,
+    },
+    CompareFile {
+        baseline: u64,
+    },
+    ReleaseFile {
+        baseline: u64,
     },
     Baseline {
         paths: Vec<String>,
@@ -430,6 +447,12 @@ pub enum Reply {
     TextMatch {
         range: Option<(u64, u64)>,
     },
+    /// Non-overlapping UTF-8 starts. A full page resumes at the last match's end.
+    TextHits {
+        offsets: Vec<u64>,
+        #[serde(deserialize_with = "Option::deserialize")]
+        next: Option<u64>,
+    },
     /// Original UTF-8 byte coordinates, with an exclusive end. No body follows.
     TextRange {
         from: u64,
@@ -527,6 +550,11 @@ pub enum Reply {
         cursor: u64,
         #[serde(skip)]
         text: String,
+    },
+    FileBaseline {
+        baseline: u64,
+        path: String,
+        bytes: u64,
     },
     Review {
         baseline: u64,
@@ -742,6 +770,11 @@ pub enum TextQuery {
         length: u32,
     },
     Find {
+        from: u64,
+        query: String,
+    },
+    /// At most BLOCK_PAGE forward matches on one immutable source.
+    FindPage {
         from: u64,
         query: String,
     },
@@ -1345,7 +1378,7 @@ fn send<T: Serialize>(out: &mut impl Write, id: u64, body: T, max: usize) -> io:
 
 /// One serialization pass into one buffer holding the length prefix and the
 /// frame. `None`: the frame would exceed `max`; serialization stopped there,
-/// so an oversized body is never buffered in full. Bytes match `write_block`.
+/// so an oversized body is never buffered in full.
 fn encode<T: Serialize>(id: u64, body: T, max: usize) -> io::Result<Option<Vec<u8>>> {
     let mut out = Bounded {
         data: Vec::with_capacity(128),
@@ -1389,6 +1422,7 @@ impl Write for Bounded {
     }
 }
 
+#[cfg(all(test, unix))]
 fn write_block(out: &mut impl Write, data: &[u8], max: usize) -> io::Result<()> {
     if data.len() > max {
         return Err(ErrorKind::InvalidData.into());
@@ -1637,6 +1671,32 @@ fn text_limit(source: &TextSource, id: u64) -> Option<u64> {
     }
 }
 
+fn pinned_limit(source: &TextSource, id: u64) -> Option<u64> {
+    match source {
+        TextSource::Turn { .. } => None,
+        TextSource::Transcript { document } if !(1..id).contains(document) => None,
+        _ => text_limit(source, id),
+    }
+}
+
+pub fn valid_search_query(query: &str) -> bool {
+    (1..=4096).contains(&query.len()) && !query.contains('\0')
+}
+
+fn valid_hits(limit: u64, from: u64, query: &str, offsets: &[u64], next: Option<u64>) -> bool {
+    if from > limit || !valid_search_query(query) || offsets.len() > BLOCK_PAGE {
+        return false;
+    }
+    let mut after = from;
+    for &at in offsets {
+        if at < after || at > limit || query.len() as u64 > limit - at {
+            return false;
+        }
+        after = at + query.len() as u64;
+    }
+    next == (offsets.len() == BLOCK_PAGE).then_some(after)
+}
+
 fn valid_match(limit: u64, query: &TextQuery, range: Option<(u64, u64)>) -> bool {
     let (query, from, to) = match query {
         TextQuery::Find { from, query } => (query, *from, limit),
@@ -1645,8 +1705,7 @@ fn valid_match(limit: u64, query: &TextQuery, range: Option<(u64, u64)>) -> bool
     };
     from <= to
         && to <= limit
-        && (1..=4096).contains(&query.len())
-        && !query.contains('\0')
+        && valid_search_query(query)
         && range.is_none_or(|(start, end)| {
             start >= from && end <= to && end.checked_sub(start) == Some(query.len() as u64)
         })
@@ -1938,11 +1997,7 @@ fn call_framed(
                     },
             },
             Reply::TextRange { from, to },
-        ) if match source {
-            TextSource::Transcript { document } => (1..id).contains(document),
-            TextSource::Piece { .. } | TextSource::TurnPin { .. } => true,
-            TextSource::Turn { .. } => false,
-        } && text_limit(source, id).is_some_and(|limit| {
+        ) if pinned_limit(source, id).is_some_and(|limit| {
             // Each UTF-16 unit accounts for 1..=3 UTF-8 bytes. Check both
             // spans independently, including zero-length insertion points.
             let fits = |start: u64, end: u64, units: u32| {
@@ -1957,6 +2012,14 @@ fn call_framed(
                 && fits(*offset, *from, *location)
                 && fits(*from, *to, *length)
         }) => {}
+        (
+            Request::Text {
+                source,
+                query: TextQuery::FindPage { from, query },
+            },
+            Reply::TextHits { offsets, next },
+        ) if pinned_limit(source, id)
+            .is_some_and(|limit| valid_hits(limit, *from, query, offsets, *next)) => {}
         (Request::Text { source, query }, Reply::TextMatch { range })
             if text_limit(source, id).is_some_and(|limit| valid_match(limit, query, *range)) => {}
         (
@@ -2194,6 +2257,19 @@ fn call_framed(
         | (Request::PrepareCancel, Reply::Confirm { .. })
         | (Request::Decide { .. }, Reply::Cancelled | Reply::Incomplete { .. }) => {}
         (
+            Request::BaselineFile { path },
+            Reply::FileBaseline {
+                baseline,
+                path: observed,
+                bytes,
+            },
+        ) if *baseline == id
+            && id != 0
+            && path == observed
+            && valid_edit_path(path)
+            && *bytes <= MAX_COMPARE_FILE as u64 => {}
+        (Request::ReleaseFile { baseline }, Reply::Released) if (1..id).contains(baseline) => {}
+        (
             Request::Baseline { paths },
             Reply::Review {
                 baseline,
@@ -2364,6 +2440,8 @@ fn call_framed(
         (
             Request::Preview { .. }
             | Request::Page { .. }
+            | Request::SeekPage { .. }
+            | Request::CompareFile { .. }
             | Request::ReadReview { .. }
             | Request::RecoverReview { .. },
             Reply::Preview {
@@ -2382,6 +2460,22 @@ fn call_framed(
                 Request::Page {
                     cursor: previous, ..
                 } => (1..id).contains(previous) && valid_edit_path(path),
+                Request::SeekPage {
+                    cursor: previous,
+                    at,
+                } => {
+                    (1..id).contains(previous)
+                        && valid_edit_path(path)
+                        && *offset <= *at
+                        && *at < *total
+                        && *at - *offset < MAX_TEXT as u64
+                }
+                Request::CompareFile { baseline } => {
+                    (1..id).contains(baseline)
+                        && *offset == 0
+                        && *total <= MAX_TEXT as u64
+                        && valid_edit_path(path)
+                }
                 Request::ReadReview { .. } => *offset == 0 && valid_edit_path(path),
                 _ => unreachable!(),
             };
@@ -2392,9 +2486,12 @@ fn call_framed(
                 .map_err(incomplete)?;
             if bytes.contains(&0)
                 || (bytes.is_empty() && *total != 0)
+                || matches!(request, Request::SeekPage { at, .. } if at - *offset >= bytes.len() as u64)
                 || (matches!(
                     request,
-                    Request::ReadReview { .. } | Request::RecoverReview { .. }
+                    Request::ReadReview { .. }
+                        | Request::RecoverReview { .. }
+                        | Request::CompareFile { .. }
                 ) && bytes.len() as u64 != *total)
             {
                 return Err(ErrorKind::InvalidData.into());
@@ -2435,16 +2532,39 @@ pub fn receive(input: &mut impl Read, id: u64) -> io::Result<Request> {
 }
 
 pub fn respond(out: &mut impl Write, id: u64, reply: Reply) -> io::Result<()> {
-    send(out, id, &reply, MAX_REPLY)?;
-    match reply {
-        Reply::Viewport { text, .. } => write_block(out, text.as_bytes(), TURN_PAGE),
+    let (text, limit) = match &reply {
+        Reply::Viewport { text, .. } => (text, TURN_PAGE),
         Reply::Preview { text, .. }
         | Reply::ReviewBundle { text, .. }
         | Reply::DraftApproval { text, .. }
-        | Reply::EditPreview { text, .. } => write_block(out, text.as_bytes(), MAX_TEXT),
-        _ => Ok(()),
+        | Reply::EditPreview { text, .. } => (text, MAX_TEXT),
+        _ => return send(out, id, &reply, MAX_REPLY),
+    };
+    if text.len() > limit {
+        return Err(ErrorKind::InvalidData.into());
     }
+    let frame = encode(id, &reply, MAX_REPLY)?.ok_or(ErrorKind::InvalidData)?;
+    let size = (text.len() as u32).to_be_bytes();
+    // Two independent length-prefixed frames, usually one syscall. A short
+    // write may stop inside either header or the body. Never restart a frame.
+    let mut parts = &mut [
+        io::IoSlice::new(&frame),
+        io::IoSlice::new(&size),
+        io::IoSlice::new(text.as_bytes()),
+    ][..];
+    while !parts.is_empty() {
+        match out.write_vectored(parts) {
+            Ok(0) => return Err(ErrorKind::WriteZero.into()),
+            Ok(n) => io::IoSlice::advance_slices(&mut parts, n),
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }
+
+#[cfg(all(test, unix))]
+mod body_tests;
 
 #[cfg(all(test, unix))]
 mod session_replies_tests;
@@ -2582,6 +2702,76 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_diff_rejects_substituted_files_invalid_generations_and_partial_bodies() {
+        let capture = || Request::BaselineFile {
+            path: "src/file".into(),
+        };
+        let observed = |baseline, path: &str, bytes| Reply::FileBaseline {
+            baseline,
+            path: path.into(),
+            bytes,
+        };
+        let cap = MAX_COMPARE_FILE as u64;
+        assert!(matches!(
+            exchange(capture(), observed(7, "src/file", cap)),
+            Ok(Reply::FileBaseline { .. })
+        ));
+        rejects(exchange(capture(), observed(7, "src/other", cap)));
+        rejects(exchange(capture(), observed(6, "src/file", 0)));
+        rejects(exchange(capture(), observed(7, "src/file", cap + 1)));
+        let diff = |baseline, offset, total| {
+            exchange(
+                Request::CompareFile { baseline },
+                Reply::Preview {
+                    path: "src/file".into(),
+                    offset,
+                    total,
+                    cursor: 7,
+                    text: "a".into(),
+                },
+            )
+        };
+        assert!(matches!(diff(3, 0, 1), Ok(Reply::Preview { text, .. }) if text == "a"));
+        for baseline in [0, 7, u64::MAX] {
+            rejects(diff(baseline, 0, 1));
+            rejects(exchange(Request::ReleaseFile { baseline }, Reply::Released));
+        }
+        rejects(diff(3, 1, 2));
+        rejects(diff(3, 0, 2));
+        rejects(diff(3, 0, MAX_TEXT as u64 + 1));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_seek_reply_must_cover_the_requested_byte_in_the_returned_frame() {
+        let read = |cursor, at| Request::SeekPage { cursor, at };
+        let page = |offset, total| Reply::Preview {
+            path: "src/view".into(),
+            text: "한".into(),
+            cursor: 7,
+            offset,
+            total,
+        };
+        let start = MAX_TEXT as u64;
+        assert!(matches!(
+            exchange(read(5, start + 2), page(start, start + 3)),
+            Ok(Reply::Preview { text, .. }) if text == "한"
+        ));
+        for (cursor, at) in [
+            (0, start),
+            (7, start),
+            (5, start - 1),
+            (5, start + 3),
+            (5, start + 100),
+            (5, u64::MAX),
+        ] {
+            rejects(exchange(read(cursor, at), page(start, start + 100)));
+        }
+        rejects(exchange(read(5, start), page(start, start + 2)));
     }
 
     #[cfg(unix)]
@@ -3601,6 +3791,64 @@ mod tests {
                     },
                 },
             ));
+        }
+
+        #[test]
+        fn match_pages_require_ordered_disjoint_hits_and_an_exact_continuation() {
+            let query = || TextQuery::FindPage {
+                from: 1,
+                query: "é".into(),
+            };
+            let reply = |offsets, next| Reply::TextHits { offsets, next };
+            let full = || (0..BLOCK_PAGE as u64).map(|i| 1 + i * 2).collect();
+            let end = 1 + 2 * BLOCK_PAGE as u64;
+            assert!(matches!(
+                exchange(text(query()), reply(full(), Some(end))),
+                Ok(Reply::TextHits { .. })
+            ));
+            for bad in [
+                reply(vec![0], None),
+                reply(vec![1, 2], None),
+                reply(vec![3, 1], None),
+                reply(vec![1, 3], Some(5)),
+                reply(vec![MAX_DOCUMENT - 1], None),
+                reply(vec![u64::MAX], None),
+                reply(full(), None),
+                reply(full(), Some(end - 1)),
+                reply(
+                    (0..=BLOCK_PAGE as u64).map(|i| 1 + i * 2).collect(),
+                    Some(end + 2),
+                ),
+            ] {
+                rejects(exchange(text(query()), bad));
+            }
+            for source in [
+                TextSource::Turn {
+                    session: "s".into(),
+                    version: 2,
+                },
+                TextSource::Transcript { document: 7 },
+                TextSource::Piece {
+                    document: 1,
+                    index: MAX_BLOCKS,
+                },
+                TextSource::TurnPin { pin: 1, bytes: 2 },
+            ] {
+                rejects(exchange(
+                    Request::Text {
+                        source,
+                        query: query(),
+                    },
+                    reply(vec![1], None),
+                ));
+            }
+            rejects(exchange(
+                text(query()),
+                Reply::TextMatch {
+                    range: Some((1, 3)),
+                },
+            ));
+            assert!(serde_json::from_str::<Reply>(r#"{"TextHits":{"offsets":[1,3]}}"#).is_err());
         }
 
         #[test]

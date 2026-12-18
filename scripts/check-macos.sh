@@ -111,7 +111,18 @@ require_passed \
     case_aliases_neither_continue_nor_start_a_stream \
     long_unicode_names_carry_over_between_pages_without_loss \
     fork_selection_preserves_raw_bytes_and_scopes_snapshots_to_one_window \
+    catalog_last_line_tip_is_not_implicit_in_a_fork_or_forest \
+    catalog_single_tip_allows_implicit_open_in_another_window \
     transcript_viewports_emit_matching_metadata_and_unmodified_text \
+    search_pages_cross_message_boundaries_and_resume_after_the_last_match \
+    shared_pins_recheck_locks_and_reject_oversize_without_losing_old_text \
+    seek_page_lands_on_sequential_pages_and_spares_live_cursors \
+    failed_preview_spares_cursor_until_successful_single_page_preview \
+    file_comparison_accepts_two_mib_and_preserves_crlf \
+    file_comparison_rejects_excess_lines_and_patch_then_recovers \
+    file_comparison_isolated_by_window_root_and_review_kind \
+    file_comparison_v2_native_client \
+    seek_v2_native_client review_v2_native_client branches_v2_native_client \
     partial_history_never_becomes_a_contiguous_transcript \
     probe::receipt::storage::batch_names_cannot_resolve_through_an_alias_or_escape_the_directory \
     oversized_requests_keep_review_state_and_request_ids \
@@ -127,7 +138,9 @@ require_passed \
     schema_two_adds_only_static_limits_and_diagnostic_policies \
     discovery_rejects_invalid_schema_and_extra_arguments \
     the_launcher_refuses_every_role_and_receipt_discovery_omits \
-    files_v2_native_client recovery_v2_native_client viewport_v2_native_client
+    project::review::failed_final_root_check_keeps_only_the_original_baseline \
+    files_v2_native_client files_v2_native_client_backpressure \
+    recovery_v2_native_client viewport_v2_native_client
 
 cargo_native build -p cataly-host --bin cataly-host --example offline_review --example offline_recovery
 built=$CARGO_TARGET_DIR/$native/debug
@@ -137,6 +150,10 @@ if [ -n "$feature" ]; then
     run_tests -p cataly-host --features "$feature" --bin cataly-host \
         --test host_launch --test desktop --test native_wire --test macos_probe --test capabilities
     require_passed engine_v2_native_client \
+        file_comparison_v2_native_client \
+        probe::sessions::startup_tests::early_close_retains_partial_marker_and_requires_the_rest \
+        probe::sessions::startup_tests::unresponsive_launcher_uses_the_close_budget_and_is_reaped \
+        seek_v2_native_client review_v2_native_client branches_v2_native_client \
         workspace_v2_native_client_without_hints \
         workspace_v2_native_client_failed_session_with_hints \
         session_watch_is_available_without_starting_a_worker \

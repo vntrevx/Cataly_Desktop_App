@@ -90,6 +90,11 @@ fn recovery_is_read_only_and_keeps_startup_status() {
             cursor: None,
         },
         Request::CloseDirectory { cursor: 1 },
+        Request::BaselineFile {
+            path: "missing.txt".into(),
+        },
+        Request::CompareFile { baseline: 1 },
+        Request::ReleaseFile { baseline: 1 },
         Request::TurnUsage {
             session: CONFIRMED.into(),
             version: 1,

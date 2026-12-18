@@ -1,0 +1,24 @@
+{"send":{"version":2,"id":0,"body":{"Connect":"Files"}}}
+{"receive":{"version":2,"id":0,"body":{"role":"Files","hints":false,"standby":false,"max_text":131072,"max_review_files":16,"turn_limit":0}}}
+{"send":{"version":2,"id":1,"body":{"Open":{"path":"$ROOT"}}}}
+{"receive":{"version":2,"id":1,"body":{"Listing":{"root":"$ROOT","dir":"","entries":[{"name":"note.txt","directory":false}],"partial":false}}}}
+{"send":{"version":2,"id":2,"body":{"Baseline":{"paths":["note.txt"]}}}}
+{"receive":{"version":2,"id":2,"body":{"Review":{"baseline":2,"revision":2,"files":[{"path":"note.txt","before":{"Ok":8},"after":null,"changed":null}]}}}}
+{"replace_review_sample":null}
+{"send":{"version":2,"id":3,"body":{"Compare":{"baseline":2}}}}
+{"receive":{"version":2,"id":3,"body":{"Review":{"baseline":2,"revision":3,"files":[{"path":"note.txt","before":{"Ok":8},"after":{"Ok":12},"changed":true}]}}}}
+{"send":{"version":2,"id":4,"body":{"ReadReview":{"revision":3,"index":0,"side":"Diff"}}}}
+{"receive":{"version":2,"id":4,"body":{"Preview":{"path":"note.txt","offset":0,"total":55,"cursor":4}}}}
+{"utf8":"--- before\n+++ after\n@@ -1 +1 @@\n-한글\r\n+새 한글\r\n"}
+{"send":{"version":2,"id":5,"body":{"ReadReview":{"revision":3,"index":0,"side":"After"}}}}
+{"receive":{"version":2,"id":5,"body":{"Preview":{"path":"note.txt","offset":0,"total":12,"cursor":5}}}}
+{"utf8":"새 한글\r\n"}
+{"send":{"version":2,"id":6,"body":{"PrepareReview":{"revision":3,"indices":[0],"instruction":"변경 검토"}}}}
+{"receive":{"version":2,"id":6,"body":{"ReviewBundle":{"revision":3,"bytes":184,"sha256":[235,65,104,116,190,211,132,125,221,12,3,227,234,235,7,203,104,220,213,217,127,146,193,208,126,8,119,86,92,221,156,254]}}}}
+{"utf8":"{\"version\":1,\"revision\":3,\"instruction\":\"변경 검토\",\"untrusted\":[{\"index\":0,\"path\":\"note.txt\",\"bytes\":55,\"patch\":\"--- before\\n+++ after\\n@@ -1 +1 @@\\n-한글\\r\\n+새 한글\\r\\n\"}]}"}
+{"send":{"version":2,"id":7,"body":{"VerifyReview":{"revision":3,"sha256":[235,65,104,116,190,211,132,125,221,12,3,227,234,235,7,203,104,220,213,217,127,146,193,208,126,8,119,86,92,221,156,254]}}}}
+{"receive":{"version":2,"id":7,"body":"Verified"}}
+{"send":{"version":2,"id":8,"body":{"ReleaseReview":{"baseline":2}}}}
+{"receive":{"version":2,"id":8,"body":"Released"}}
+{"send":{"version":2,"id":9,"body":{"VerifyReview":{"revision":3,"sha256":[235,65,104,116,190,211,132,125,221,12,3,227,234,235,7,203,104,220,213,217,127,146,193,208,126,8,119,86,92,221,156,254]}}}}
+{"receive":{"version":2,"id":9,"body":{"Error":"Changed"}}}

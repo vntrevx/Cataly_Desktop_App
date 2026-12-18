@@ -1,15 +1,15 @@
 use std::fmt::{self, Write};
 use std::time::Duration;
 
-use cataly_protocol::{Fault, MAX_TEXT};
+use cataly_protocol::{Fault, MAX_COMPARE_FILE, MAX_TEXT};
 use similar::TextDiff;
 
 const MAX_LINES: usize = 8192;
 
 // Bound tokenization before similar allocates line slices. Count line starts
 // so CRLF counts once and an unterminated last line still counts.
-fn check_input(text: &str) -> Result<(), Fault> {
-    if text.len() > MAX_TEXT {
+fn check_input(text: &str, limit: usize) -> Result<(), Fault> {
+    if text.len() > limit {
         return Err(Fault::TooLarge);
     }
     let mut lines = 0;
@@ -38,12 +38,30 @@ impl Write for BoundedDiff {
     }
 }
 
+/// Bounds one side of a single-file comparison as `render_file` will.
+pub(super) fn check_file(text: &str) -> Result<(), Fault> {
+    check_input(text, MAX_COMPARE_FILE)
+}
+
 pub(super) fn render(before: &str, after: &str) -> Result<String, Fault> {
-    check_input(before)?;
-    check_input(after)?;
+    check_input(before, MAX_TEXT)?;
+    check_input(after, MAX_TEXT)?;
     if before == after {
         return Ok(String::new());
     }
+    unified(before, after)
+}
+
+/// Like `render`, for one file of up to `MAX_COMPARE_FILE` bytes per side,
+/// from a baseline that already passed `check_file` to a different `after`,
+/// the only side bounded here. The line cap, time budget and `MAX_TEXT`
+/// output bound are unchanged.
+pub(super) fn render_file(before: &str, after: &str) -> Result<String, Fault> {
+    check_input(after, MAX_COMPARE_FILE)?;
+    unified(before, after)
+}
+
+fn unified(before: &str, after: &str) -> Result<String, Fault> {
     let diff = TextDiff::configure()
         .timeout(Duration::from_millis(100))
         .diff_lines(before, after);
@@ -97,5 +115,39 @@ mod tests {
         assert_eq!(output.strip_prefix(prefix), Some(added.as_str()));
         added.insert(0, 'a');
         assert_eq!(render("", &added), Err(Fault::TooLarge));
+    }
+
+    #[test]
+    fn file_inputs_widen_only_the_input_byte_bound() {
+        // 8192 lines of 254 B plus CRLF: 2 MiB exactly, past MAX_TEXT.
+        // Unique endpoints keep the only minimal alignment in place.
+        let line = "a".repeat(254) + "\r\n";
+        let (old_first, old_last) = ("x".to_owned() + &line[1..], "y".to_owned() + &line[1..]);
+        let before = format!("{old_first}{}{old_last}", line.repeat(MAX_LINES - 2));
+        assert_eq!(before.len(), MAX_COMPARE_FILE);
+        assert_eq!(render(&before, &before), Err(Fault::TooLarge));
+        // Same-length edits: a 3 B Hangul character replaces 3 B on the first
+        // line and one byte changes on the last, keeping exactly 2 MiB.
+        let first = "끝".to_owned() + &line[3..];
+        let last = "b".to_owned() + &line[1..];
+        let after = format!("{first}{}{last}", line.repeat(MAX_LINES - 2));
+        assert_eq!(after.len(), MAX_COMPARE_FILE);
+        let context = format!(" {line}").repeat(3);
+        assert_eq!(
+            render_file(&before, &after).unwrap(),
+            format!(
+                "--- before\n+++ after\n@@ -1,4 +1,4 @@\n-{old_first}+{first}{context}\
+                 @@ -8189,4 +8189,4 @@\n{context}-{old_last}+{last}"
+            )
+        );
+        assert!(check_file(&before).is_ok());
+        assert_eq!(check_file(&(before.clone() + "x")), Err(Fault::TooLarge));
+        let lines = "\n".repeat(MAX_LINES + 1);
+        assert_eq!(check_file(&lines), Err(Fault::TooLarge));
+        assert_eq!(render_file("", &lines), Err(Fault::TooLarge));
+        let bytes = before.clone() + "x";
+        assert_eq!(render_file(&before, &bytes), Err(Fault::TooLarge));
+        // A diff larger than MAX_TEXT is rejected, never truncated.
+        assert_eq!(render_file(&before, ""), Err(Fault::TooLarge));
     }
 }

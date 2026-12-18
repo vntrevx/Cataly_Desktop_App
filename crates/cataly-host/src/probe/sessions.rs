@@ -6,6 +6,8 @@
 pub(super) mod changes;
 #[cfg(target_os = "linux")]
 mod scratch;
+#[cfg(test)]
+mod startup_tests;
 #[cfg(target_os = "macos")]
 use super::darwin::CONFINED;
 #[cfg(target_os = "linux")]
@@ -298,6 +300,10 @@ pub(crate) fn serve(
                     | Request::CloseDirectory { .. }
                     | Request::Preview { .. }
                     | Request::Page { .. }
+                    | Request::SeekPage { .. }
+                    | Request::BaselineFile { .. }
+                    | Request::CompareFile { .. }
+                    | Request::ReleaseFile { .. }
                     | Request::Baseline { .. }
                     | Request::Compare { .. }
                     | Request::ReadReview { .. }
@@ -310,7 +316,7 @@ pub(crate) fn serve(
                 if matches!(request, Request::RecoverReview { .. }) {
                     return Err(Fault::Denied);
                 }
-                crate::ipc::files(project, request, id)
+                crate::ipc::read_only_files(project, request, id)
             });
         }
         // Arm before even collecting finished tasks. A concurrent transition
@@ -726,16 +732,32 @@ async fn drive(
 ) -> Result<(), Failure> {
     let mut input = child.stdin.take();
     let mut reader = BufReader::new(child.stdout.take().ok_or(Failure::Spawn)?);
+    let mut deadline = Some(startup);
     if control.registry.workspace || cfg!(target_os = "macos") {
-        timeout_at(startup, supervise::expect_marker(&mut reader, CONFINED))
-            .await
-            .map_err(|_| Failure::Deadline)??;
+        // A close can arrive while the launcher is still establishing
+        // confinement. Keep the partly consumed marker and the earlier
+        // deadline; EOF alone is never evidence of a confined launch.
+        let marker = supervise::expect_marker(&mut reader, CONFINED);
+        tokio::pin!(marker);
+        tokio::select! {
+            biased;
+            _ = control.wake.notified() => {
+                if control.lock().phase() != Phase::Closing {
+                    return Err(Failure::Protocol);
+                }
+                drop(input.take());
+                let until = startup.min(Instant::now() + CLOSE_BUDGET);
+                deadline = Some(until);
+                timeout_at(until, marker).await
+            }
+            outcome = timeout_at(startup, &mut marker) => outcome,
+        }
+        .map_err(|_| Failure::Deadline)??;
     }
     let mut line = Vec::new();
     let mut ready = false;
     let mut pending = String::new();
     let mut request = String::new();
-    let mut deadline = Some(startup);
     loop {
         if deadline.is_some_and(|d| Instant::now() >= d) {
             return Err(Failure::Deadline);

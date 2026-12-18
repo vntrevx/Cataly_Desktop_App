@@ -552,6 +552,26 @@ fn native_selection(client: &mut Connection, session: &str, version: u64, raw: &
         panic!("missing pin")
     };
     let source = || TextSource::TurnPin { pin, bytes };
+    let search = |source| Request::Text {
+        source,
+        query: TextQuery::FindPage {
+            from: 0,
+            query: raw.into(),
+        },
+    };
+    assert!(matches!(
+        client
+            .call(search(TextSource::Turn {
+                session: session.into(),
+                version
+            }))
+            .unwrap(),
+        Reply::Error(Fault::Unsupported)
+    ));
+    assert!(matches!(
+        call(client, search(source())),
+        Reply::TextHits { offsets, next: None } if offsets == [0]
+    ));
     let Reply::TextRange { from, to } = call(client, read(source())) else {
         panic!("missing pinned range")
     };
@@ -562,6 +582,10 @@ fn native_selection(client: &mut Connection, session: &str, version: u64, raw: &
     assert!(matches!(call(client, pin_turn()), Reply::TurnPin { .. }));
     assert!(matches!(
         client.call(read(source())).unwrap(),
+        Reply::Error(Fault::Changed)
+    ));
+    assert!(matches!(
+        client.call(search(source())).unwrap(),
         Reply::Error(Fault::Changed)
     ));
 }

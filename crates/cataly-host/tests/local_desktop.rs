@@ -65,6 +65,18 @@ fn history_is_explicit_and_standby_cannot_reopen_the_project() {
             client.call(page()).unwrap(),
             Reply::DirectoryPage { entries, next: None, skipped: false, .. } if entries.is_empty()
         ));
+        for request in [
+            Request::BaselineFile {
+                path: "missing.txt".into(),
+            },
+            Request::CompareFile { baseline: 1 },
+            Request::ReleaseFile { baseline: 1 },
+        ] {
+            assert!(matches!(
+                client.call(request).unwrap(),
+                Reply::Error(Fault::Denied)
+            ));
+        }
         drop(client);
         let (mut observer, snapshot) = wire::Connection::resume(backup, TIMEOUT).unwrap();
         assert!(matches!(snapshot, Reply::Turns(t) if t.is_empty()));
@@ -195,7 +207,7 @@ impl Drop for Host {
     }
 }
 
-fn changed_review(host: &mut Host, root: &Path) -> u64 {
+fn changed_review(host: &mut Host, root: &Path) -> (u64, u64) {
     fs::write(root.join(FILE), BEFORE).unwrap();
     host.open(root);
     let Reply::Review { baseline, .. } = host.call(Request::Baseline {
@@ -214,11 +226,11 @@ fn changed_review(host: &mut Host, root: &Path) -> u64 {
     assert_eq!(files.len(), 1);
     assert_eq!(files[0].path, FILE);
     assert_eq!(files[0].changed, Some(true));
-    revision
+    (baseline, revision)
 }
 
-fn offer(host: &mut Host, root: &Path) -> (String, String) {
-    let revision = changed_review(host, root);
+fn prepared_review(host: &mut Host, root: &Path) -> (u64, u64, [u8; 32]) {
+    let (baseline, revision) = changed_review(host, root);
     let Reply::ReviewBundle {
         revision: prepared,
         sha256,
@@ -232,7 +244,11 @@ fn offer(host: &mut Host, root: &Path) -> (String, String) {
         panic!("expected a prepared review bundle");
     };
     assert_eq!(prepared, revision);
+    (baseline, revision, sha256)
+}
 
+fn offer(host: &mut Host, root: &Path) -> (String, String) {
+    let (_, revision, sha256) = prepared_review(host, root);
     let Reply::TurnOffer {
         session,
         phrase,
@@ -585,7 +601,7 @@ fn wrong_phrase_consumes_offer() {
 fn offer_before_prepare_is_denied() {
     let project = tempdir().unwrap();
     let mut host = Host::spawn();
-    let revision = changed_review(&mut host, project.path());
+    let (_, revision) = changed_review(&mut host, project.path());
 
     assert!(matches!(
         host.call(Request::OfferTurn {
@@ -593,6 +609,31 @@ fn offer_before_prepare_is_denied() {
             sha256: [0; 32],
         }),
         Reply::Error(Fault::Changed)
+    ));
+    host.assert_no_receipt();
+}
+
+#[test]
+fn failed_compare_prevents_offering_a_previously_prepared_review() {
+    let workspace = tempdir().unwrap();
+    let root = workspace.path().join("project");
+    let moved = workspace.path().join("moved");
+    fs::create_dir(&root).unwrap();
+    let mut host = Host::spawn();
+    let (baseline, revision, sha256) = prepared_review(&mut host, &root);
+    fs::rename(&root, &moved).unwrap();
+    assert!(matches!(
+        host.call(Request::Compare { baseline }),
+        Reply::Error(Fault::Changed)
+    ));
+    fs::rename(moved, &root).unwrap();
+    assert!(matches!(
+        host.call(Request::OfferTurn { revision, sha256 }),
+        Reply::Error(Fault::Changed)
+    ));
+    assert!(matches!(
+        host.call(Request::Compare { baseline }),
+        Reply::Review { revision: fresh, .. } if fresh != revision
     ));
     host.assert_no_receipt();
 }

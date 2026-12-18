@@ -161,12 +161,13 @@ pub(crate) fn snapshot(area: HubArea, path: &Path) -> Result<HubReport, Fault> {
     if !path.is_absolute() || path.extension().is_none_or(|s| s != "json") {
         return Err(Fault::InvalidPath);
     }
-    let bytes = storage::read(path, LIMIT).map_err(|e| match e.kind() {
-        io::ErrorKind::WouldBlock => Fault::Busy,
-        io::ErrorKind::FileTooLarge => Fault::TooLarge,
-        io::ErrorKind::NotFound => Fault::Missing,
-        _ => Fault::Denied,
-    })?;
+    let (bytes, _) =
+        storage::read_input(path, LIMIT, |input| input.bytes()).map_err(|e| match e.kind() {
+            io::ErrorKind::WouldBlock => Fault::Busy,
+            io::ErrorKind::FileTooLarge => Fault::TooLarge,
+            io::ErrorKind::NotFound => Fault::Missing,
+            _ => Fault::Denied,
+        })?;
     project(area, &bytes)
 }
 

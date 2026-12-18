@@ -137,6 +137,20 @@ impl<B: AsRef<str>> Document<B> {
         Self::search::<false>(query, from, first, rest)
     }
 
+    /// Non-overlapping matches, in source bytes. Stop consuming the iterator
+    /// at the caller's page limit; don't scan for an extra match.
+    pub fn matches_from<'a>(
+        &'a self,
+        query: &'a str,
+        mut from: u64,
+    ) -> impl Iterator<Item = Range<u64>> + 'a {
+        std::iter::from_fn(move || {
+            let hit = self.find(query, from)?;
+            from = hit.end;
+            Some(hit)
+        })
+    }
+
     pub fn find_previous(&self, query: &str, before: u64) -> Option<Range<u64>> {
         if query.is_empty() || query.len() as u64 > before {
             return None;

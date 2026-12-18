@@ -1,0 +1,21 @@
+{"send":{"version":2,"id":0,"body":{"Connect":"Files"}}}
+{"receive":{"version":2,"id":0,"body":{"role":"Files","hints":false,"standby":false,"max_text":131072,"max_review_files":16,"turn_limit":0}}}
+{"send":{"version":2,"id":1,"body":{"Open":{"path":"$ROOT"}}}}
+{"receive":{"version":2,"id":1,"body":{"Listing":{"root":"$ROOT","dir":"","entries":[{"name":"note.txt","directory":false}],"partial":false}}}}
+{"send":{"version":2,"id":2,"body":{"BaselineFile":{"path":"note.txt"}}}}
+{"receive":{"version":2,"id":2,"body":{"FileBaseline":{"baseline":2,"path":"note.txt","bytes":8}}}}
+{"send":{"version":2,"id":3,"body":{"CompareFile":{"baseline":2}}}}
+{"receive":{"version":2,"id":3,"body":{"Preview":{"path":"note.txt","offset":0,"total":0,"cursor":3}}}}
+{"utf8":""}
+{"send":{"version":2,"id":4,"body":{"BaselineFile":{"path":"missing.txt"}}}}
+{"receive":{"version":2,"id":4,"body":{"Error":"Busy"}}}
+{"send":{"version":2,"id":5,"body":{"CompareFile":{"baseline":3}}}}
+{"receive":{"version":2,"id":5,"body":{"Error":"Changed"}}}
+{"replace_review_sample":null}
+{"send":{"version":2,"id":6,"body":{"CompareFile":{"baseline":2}}}}
+{"receive":{"version":2,"id":6,"body":{"Preview":{"path":"note.txt","offset":0,"total":55,"cursor":6}}}}
+{"utf8":"--- before\n+++ after\n@@ -1 +1 @@\n-한글\r\n+새 한글\r\n"}
+{"send":{"version":2,"id":7,"body":{"ReleaseFile":{"baseline":2}}}}
+{"receive":{"version":2,"id":7,"body":"Released"}}
+{"send":{"version":2,"id":8,"body":{"CompareFile":{"baseline":2}}}}
+{"receive":{"version":2,"id":8,"body":{"Error":"Changed"}}}

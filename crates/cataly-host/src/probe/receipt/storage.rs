@@ -1,7 +1,7 @@
 use std::fs::File;
 #[cfg(target_os = "linux")]
 use std::io::Write;
-use std::io::{self, ErrorKind, Read};
+use std::io::{self, ErrorKind, Read, Seek};
 use std::os::fd::OwnedFd;
 use std::path::Path;
 #[cfg(target_os = "linux")]
@@ -197,6 +197,53 @@ pub(in crate::probe) fn read(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
     Ok(buf)
 }
 
+/// A locked, size-checked input. Never share the descriptor with a client or
+/// keep it across requests. A matching stamp is a hint, not proof of content.
+pub(in crate::probe) struct Input<'a> {
+    file: &'a File,
+    size: usize,
+    pub(in crate::probe) version: &'a Stat,
+}
+
+impl Input<'_> {
+    pub(in crate::probe) fn bytes(self) -> io::Result<Vec<u8>> {
+        let mut buf = Vec::with_capacity(self.size + 1);
+        self.file.take(self.size as u64 + 1).read_to_end(&mut buf)?;
+        if buf.len() != self.size {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        Ok(buf)
+    }
+
+    /// Revalidate a possible display-cache hit without buffering the file.
+    /// A same-stamp rewrite still needs a new decode from the locked inode.
+    pub(in crate::probe) fn matches(&mut self, expected: &[u8; 32]) -> io::Result<bool> {
+        let cap = self.size as u64 + 1;
+        let mut input = self.file.take(cap);
+        let digest = cataly_protocol::bounded_digest(&mut input, cap)?;
+        if input.limit() != 1 {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        if digest == *expected {
+            return Ok(true);
+        }
+        self.file.rewind()?;
+        Ok(false)
+    }
+}
+
+/// Display-only sources distinguish excess input from damaged receipts.
+pub(in crate::probe) fn read_input<T>(
+    path: &Path,
+    limit: usize,
+    inspect: impl FnOnce(Input<'_>) -> io::Result<T>,
+) -> io::Result<(T, Stat)> {
+    let (dir, _, name) = pin(path)?;
+    let (value, st) = inspect_at(&dir, name, limit, ErrorKind::FileTooLarge, inspect)?;
+    check_name(path, &st)?;
+    Ok((value, st))
+}
+
 // A batch reader must recheck every name and the directory binding before
 // accepting the batch. Never resolve an absolute path between entries.
 pub(in crate::probe) fn read_at(
@@ -204,6 +251,18 @@ pub(in crate::probe) fn read_at(
     name: &str,
     limit: usize,
 ) -> io::Result<(Vec<u8>, Stat)> {
+    inspect_at(dir, name, limit, ErrorKind::InvalidData, |input| {
+        input.bytes()
+    })
+}
+
+fn inspect_at<T>(
+    dir: &OwnedFd,
+    name: &str,
+    limit: usize,
+    oversized: ErrorKind,
+    inspect: impl FnOnce(Input<'_>) -> io::Result<T>,
+) -> io::Result<(T, Stat)> {
     #[cfg(target_os = "linux")]
     let node = {
         let flags = OFlags::PATH | OFlags::CLOEXEC | OFlags::NOFOLLOW;
@@ -232,15 +291,17 @@ pub(in crate::probe) fn read_at(
     file.try_lock_shared().map_err(io::Error::from)?;
     let size = usize::try_from(st.st_size).map_err(|_| ErrorKind::InvalidData)?;
     if size > limit {
+        return Err(oversized.into());
+    }
+    let value = inspect(Input {
+        file: &file,
+        size,
+        version: &st,
+    })?;
+    if !same_receipt(&st, &fstat(&file)?) {
         return Err(ErrorKind::InvalidData.into());
     }
-    let cap = size as u64 + 1;
-    let mut buf = Vec::with_capacity(size + 1);
-    (&file).take(cap).read_to_end(&mut buf)?;
-    if buf.len() != size || !same_receipt(&st, &fstat(&file)?) {
-        return Err(io::Error::from(ErrorKind::InvalidData));
-    }
-    Ok((buf, st))
+    Ok((value, st))
 }
 
 #[cfg(target_os = "macos")]

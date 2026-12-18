@@ -103,6 +103,10 @@ fn partial_history_never_becomes_a_contiguous_transcript() {
             for query in [
                 page(),
                 native(0, 0, 0, 0),
+                TextQuery::FindPage {
+                    from: 0,
+                    query: "CANARY".into(),
+                },
                 TextQuery::Copy { from: 0, to: 1 },
                 TextQuery::Find {
                     from: 0,
@@ -422,6 +426,70 @@ fn fork_selection_preserves_raw_bytes_and_scopes_snapshots_to_one_window() {
 }
 
 #[test]
+fn shared_pins_recheck_locks_and_reject_oversize_without_losing_old_text() {
+    let rows = format!(
+        "{HEADER}{}\n",
+        r#"{"type":"message","id":"00000001","parentId":null,"message":{"role":"user","content":"원문"}}"#
+    );
+    with_host(&rows, |client, path| {
+        let list = || Request::ListBranches { path: path.into() };
+        let open = || Request::OpenTranscript {
+            path: path.into(),
+            leaf: None,
+        };
+        let Reply::Branches {
+            catalog, digest, ..
+        } = client.call(list()).unwrap()
+        else {
+            panic!()
+        };
+        let pick = || Request::OpenBranch {
+            catalog,
+            digest,
+            leaf: "00000001".into(),
+        };
+        let Reply::Transcript { document, .. } = client.call(pick()).unwrap() else {
+            panic!()
+        };
+        let current = || text(document, TextQuery::Page { from: 0 });
+        let file = fs::File::options()
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap();
+        file.try_lock().unwrap();
+        for request in [list(), open(), pick()] {
+            assert!(matches!(
+                client.call(request).unwrap(),
+                Reply::Error(Fault::Busy)
+            ));
+        }
+        file.unlock().unwrap();
+        file.set_len((16 << 20) + 1).unwrap();
+        for request in [
+            list(),
+            open(),
+            pick(),
+            Request::OpenExcerpts {
+                path: path.into(),
+                leaf: None,
+            },
+        ] {
+            assert!(matches!(
+                client.call(request).unwrap(),
+                Reply::Error(Fault::TooLarge)
+            ));
+        }
+        assert!(
+            matches!(client.call(current()).unwrap(), Reply::Preview { text, .. } if text == "원문")
+        );
+        assert!(
+            matches!(client.call(Request::BranchPage { catalog, first: 0 }).unwrap(), Reply::Branches { digest: held, .. } if held == digest)
+        );
+    });
+}
+
+#[test]
 fn branch_pages_pin_selection_but_not_the_open_document() {
     let mut jsonl = String::from(HEADER);
     jsonl.push_str(
@@ -575,6 +643,180 @@ fn branch_pages_pin_selection_but_not_the_open_document() {
         assert!(matches!(
             client.call(read()).unwrap(),
             Reply::Preview { text, .. } if text == "rootchosen"
+        ));
+    });
+}
+
+#[test]
+fn catalog_last_line_tip_is_not_implicit_in_a_fork_or_forest() {
+    use cataly_protocol::{Coverage, PieceKind};
+
+    const ROOT: &str = r#"{"type":"message","id":"00000001","parentId":null,"message":{"role":"user","content":"한글\r"}}
+"#;
+    const TIP: &str = r#"{"type":"message","id":"00000003","parentId":"00000001","message":{"role":"assistant","content":[{"type":"text","text":"\n\ud840\udc00"},{"type":"text","text":"끝"}]}}
+"#;
+    for (case, sibling) in [
+        (
+            "fork with unsupported sibling",
+            r#"{"type":"message","id":"00000002","parentId":"00000001","message":{"role":"assistant","content":[{"type":"image"}]}}"#,
+        ),
+        (
+            "two-root forest",
+            r#"{"type":"message","id":"00000002","parentId":null,"message":{"role":"user","content":"other root"}}"#,
+        ),
+    ] {
+        with_host(
+            &format!("{HEADER}{ROOT}{sibling}\n{TIP}"),
+            |client, path| {
+                let Reply::Branches {
+                    catalog,
+                    digest,
+                    total: 2,
+                    ..
+                } = client
+                    .call(Request::ListBranches { path: path.into() })
+                    .unwrap()
+                else {
+                    panic!("{case}: expected two tips");
+                };
+                let selected = "00000003";
+                let Reply::Transcript { document, leaf, .. } = client
+                    .call(Request::OpenBranch {
+                        catalog,
+                        digest,
+                        leaf: selected.into(),
+                    })
+                    .unwrap()
+                else {
+                    panic!("{case}: expected the selected transcript");
+                };
+                assert_eq!(leaf, selected);
+
+                let Reply::Window { window } = client.call(Request::OpenWindow).unwrap() else {
+                    panic!("expected another window");
+                };
+                let other = |request| Request::InWindow {
+                    window,
+                    request: Box::new(request),
+                };
+                let reply = client
+                    .call(other(Request::OpenTranscript {
+                        path: path.into(),
+                        leaf: None,
+                    }))
+                    .unwrap();
+                assert!(
+                    matches!(reply, Reply::Error(Fault::Protocol)),
+                    "{case}: implicit transcript returned {reply:?}"
+                );
+                assert!(matches!(
+                    client.call(text(document, TextQuery::Page { from: 0 })).unwrap(),
+                    Reply::Preview { text, .. } if text == "한글\r\n\u{20000}끝"
+                ));
+
+                let Reply::Excerpts {
+                    document,
+                    leaf,
+                    coverage: Coverage::TextOnly,
+                    ..
+                } = client
+                    .call(Request::OpenBranchExcerpts {
+                        catalog,
+                        digest,
+                        leaf: selected.into(),
+                    })
+                    .unwrap()
+                else {
+                    panic!("{case}: expected text-only excerpts");
+                };
+                assert_eq!(leaf, selected);
+                let reply = client
+                    .call(other(Request::OpenExcerpts {
+                        path: path.into(),
+                        leaf: None,
+                    }))
+                    .unwrap();
+                assert!(
+                    matches!(reply, Reply::Error(Fault::Protocol)),
+                    "{case}: implicit excerpts returned {reply:?}"
+                );
+                let Reply::Pieces { entries, .. } =
+                    client.call(Request::Pieces { document, first: 0 }).unwrap()
+                else {
+                    panic!("{case}: expected the original excerpts");
+                };
+                assert!(entries.iter().map(|p| (p.id.as_str(), p.kind)).eq([
+                    ("00000001", PieceKind::User),
+                    (selected, PieceKind::Assistant),
+                    (selected, PieceKind::Assistant),
+                ]));
+                for (index, expected) in [(0, "한글\r"), (1, "\n\u{20000}"), (2, "끝")] {
+                    assert!(matches!(
+                        client
+                            .call(Request::Text {
+                                source: TextSource::Piece { document, index },
+                                query: TextQuery::Page { from: 0 },
+                            })
+                            .unwrap(),
+                        Reply::Preview { text, .. } if text == expected
+                    ));
+                }
+            },
+        );
+    }
+}
+
+#[test]
+fn catalog_single_tip_allows_implicit_open_in_another_window() {
+    let rows = format!(
+        r#"{HEADER}{{"type":"message","id":"00000001","parentId":null,"message":{{"role":"user","content":"one"}}}}
+{{"type":"message","id":"00000002","parentId":"00000001","message":{{"role":"user","content":"two"}}}}
+"#
+    );
+    with_host(&rows, |client, path| {
+        let Reply::Branches {
+            catalog, digest, ..
+        } = client
+            .call(Request::ListBranches { path: path.into() })
+            .unwrap()
+        else {
+            panic!("expected branch catalog");
+        };
+        assert!(matches!(
+            client
+                .call(Request::OpenBranch {
+                    catalog,
+                    digest,
+                    leaf: "00000002".into(),
+                })
+                .unwrap(),
+            Reply::Transcript { .. }
+        ));
+
+        let Reply::Window { window } = client.call(Request::OpenWindow).unwrap() else {
+            panic!("expected another window");
+        };
+        let other = |request| Request::InWindow {
+            window,
+            request: Box::new(request),
+        };
+        let open = |leaf: Option<&str>| {
+            other(Request::OpenTranscript {
+                path: path.into(),
+                leaf: leaf.map(str::to_owned),
+            })
+        };
+        let Reply::Transcript { document, leaf, .. } = client.call(open(None)).unwrap() else {
+            panic!("expected the implicit tip");
+        };
+        assert_eq!(leaf, "00000002");
+        assert!(matches!(
+            client.call(open(Some("ffffffff"))).unwrap(),
+            Reply::Error(Fault::Missing)
+        ));
+        assert!(matches!(
+            client.call(other(text(document, TextQuery::Page { from: 0 }))).unwrap(),
+            Reply::Preview { text, .. } if text == "onetwo"
         ));
     });
 }
@@ -741,6 +983,81 @@ fn viewports_are_maximal_lossless_and_scoped_to_overlapping_blocks() {
             (before, _) = viewport(true, before, before);
         }
         assert_eq!(before, 0);
+    });
+}
+
+#[test]
+fn search_pages_cross_message_boundaries_and_resume_after_the_last_match() {
+    let mut jsonl = String::from(HEADER);
+    let mut parent = "null".to_owned();
+    for id in 0..cataly_protocol::MAX_BLOCKS {
+        let content = ["가", "가", "가", "나"][id as usize % 4];
+        writeln!(jsonl, r#"{{"type":"message","id":"{id:08x}","parentId":{parent},"message":{{"role":"user","content":"{content}"}}}}"#).unwrap();
+        parent = format!(r#""{id:08x}""#);
+    }
+    with_host(&jsonl, |client, path| {
+        let Reply::Transcript {
+            document, bytes, ..
+        } = client
+            .call(Request::OpenTranscript {
+                path: path.into(),
+                leaf: None,
+            })
+            .unwrap()
+        else {
+            panic!("expected transcript")
+        };
+        let page = |from, query: &str| {
+            text(
+                document,
+                TextQuery::FindPage {
+                    from,
+                    query: query.into(),
+                },
+            )
+        };
+        for invalid in [
+            page(0, ""),
+            page(1, "가"),
+            page(0, "\0"),
+            page(0, &"x".repeat(4097)),
+            page(bytes + 1, "가"),
+        ] {
+            assert!(matches!(
+                client.call(invalid).unwrap(),
+                Reply::Error(Fault::InvalidPath)
+            ));
+        }
+        let mut from = 0;
+        for first in (0..bytes).step_by(BLOCK_PAGE * 12) {
+            let Reply::TextHits { offsets, next } = client.call(page(from, "가가")).unwrap()
+            else {
+                panic!("expected hits");
+            };
+            assert!(
+                offsets
+                    .into_iter()
+                    .eq((0..BLOCK_PAGE as u64).map(|i| first + 12 * i))
+            );
+            from = first + BLOCK_PAGE as u64 * 12 - 6;
+            assert_eq!(next, Some(from));
+        }
+        assert!(matches!(
+            client.call(page(from, "가가")).unwrap(),
+            Reply::TextHits { offsets, next: None } if offsets.is_empty()
+        ));
+        assert!(matches!(
+            client.call(page(bytes - 21, "가가")).unwrap(),
+            Reply::TextHits { offsets, next: None } if offsets == [bytes - 21, bytes - 12]
+        ));
+        assert!(matches!(
+            client.call(Request::CloseTranscript { document }).unwrap(),
+            Reply::Released
+        ));
+        assert!(matches!(
+            client.call(page(0, "가가")).unwrap(),
+            Reply::Error(Fault::Changed)
+        ));
     });
 }
 

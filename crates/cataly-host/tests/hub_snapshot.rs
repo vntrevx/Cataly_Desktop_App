@@ -136,6 +136,14 @@ fn only_files_can_summarize_jobs_and_it_rechecks_privacy_on_each_read() {
                 errors: 1,
             })
         );
+        let file = fs::File::options().write(true).open(&path).unwrap();
+        let original = file.metadata().unwrap().len();
+        file.set_len((1 << 20) + 1).unwrap();
+        assert!(matches!(
+            conn.call(jobs(&path)).unwrap(),
+            Reply::Error(Fault::TooLarge)
+        ));
+        file.set_len(original).unwrap();
         let link = dir.path().join("private-link.json");
         symlink(&path, &link).unwrap();
         assert!(matches!(conn.call(jobs(&link)).unwrap(), Reply::Error(_)));

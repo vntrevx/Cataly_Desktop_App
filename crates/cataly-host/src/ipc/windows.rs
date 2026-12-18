@@ -3,18 +3,22 @@
 use crate::probe::local::history;
 use cataly_core::text::Document;
 use cataly_protocol::{self as wire, Fault, Reply, Request, TextBlock, TextQuery, TextSource};
+use rustix::fs::Stat;
 use std::path::Path;
 use std::rc::Rc;
 
 struct Pinned {
     id: u64,
     snapshot: Rc<Snapshot>,
+    // Receipt-backed pins always go through full receipt validation instead.
+    source: Option<Stat>,
 }
 
 struct Directory {
     id: u64,
     path: String,
     catalog: Rc<history::Catalog>,
+    source: Stat,
 }
 
 enum Snapshot {
@@ -27,6 +31,41 @@ enum Snapshot {
 }
 
 impl Snapshot {
+    fn identity(&self, excerpts: bool) -> Option<&history::Identity> {
+        match self {
+            Self::Text { identity, .. } if !excerpts => Some(identity),
+            Self::Excerpts(data) if excerpts => Some(&data.identity),
+            _ => None,
+        }
+    }
+
+    fn open<T>(
+        views: &[View<T>],
+        path: &str,
+        leaf: Option<&str>,
+        proof: Option<history::Proof<'_>>,
+        excerpts: bool,
+    ) -> Result<(Rc<Self>, Stat), Fault> {
+        history::Source::read(
+            Path::new(path),
+            leaf,
+            |version| {
+                views.iter().find_map(|view| {
+                    let pin = view.transcript.as_ref()?;
+                    let identity = pin.snapshot.identity(excerpts)?;
+                    (crate::project::unchanged(pin.source.as_ref()?, version)
+                        && identity.selects(leaf)
+                        && proof.is_none_or(|proof| proof.digest() == identity.digest))
+                    .then(|| (identity.digest, Rc::clone(&pin.snapshot)))
+                })
+            },
+            |source| match proof {
+                Some(proof) => Self::load(views, source.proven(proof)?, excerpts),
+                None => Self::load(views, source, excerpts),
+            },
+        )
+    }
+
     fn load<T>(
         views: &[View<T>],
         source: history::Source<'_>,
@@ -35,12 +74,11 @@ impl Snapshot {
         // Never upgrade a partial projection to a complete transcript on a
         // cache hit. Both modes still verify the private file before lookup.
         for pin in views.iter().filter_map(|v| v.transcript.as_ref()) {
-            let identity = match pin.snapshot.as_ref() {
-                Self::Text { identity, .. } if !excerpts => identity,
-                Self::Excerpts(data) if excerpts => &data.identity,
-                _ => continue,
-            };
-            if source.matches(identity) {
+            if pin
+                .snapshot
+                .identity(excerpts)
+                .is_some_and(|identity| source.matches(identity))
+            {
                 return Ok(Rc::clone(&pin.snapshot));
             }
         }
@@ -241,18 +279,29 @@ pub(crate) fn query_text<B: AsRef<str>>(
     query: TextQuery,
 ) -> Result<Reply, Fault> {
     let backwards = matches!(query, TextQuery::FindPrevious { .. });
+    let paged = matches!(query, TextQuery::FindPage { .. });
     let (offset, text) = match query {
         TextQuery::Find { from, ref query }
+        | TextQuery::FindPage { from, ref query }
         | TextQuery::FindPrevious {
             before: from,
             ref query,
         } => {
-            if !doc.is_boundary(from)
-                || query.is_empty()
-                || query.len() > 4096
-                || query.contains('\0')
-            {
+            if !doc.is_boundary(from) || !wire::valid_search_query(query) {
                 return Err(Fault::InvalidPath);
+            }
+            if paged {
+                let mut end = from;
+                let offsets: Vec<_> = doc
+                    .matches_from(query, from)
+                    .take(wire::BLOCK_PAGE)
+                    .map(|hit| {
+                        end = hit.end;
+                        hit.start
+                    })
+                    .collect();
+                let next = (offsets.len() == wire::BLOCK_PAGE).then_some(end);
+                return Ok(Reply::TextHits { offsets, next });
             }
             let found = if backwards {
                 doc.find_previous(query, from)
@@ -438,17 +487,14 @@ impl<T: Default> Windows<T> {
         self.0.iter_mut().map(|view| &mut view.data)
     }
 
-    fn pin(
-        &mut self,
-        pos: usize,
-        id: u64,
-        source: history::Source<'_>,
-        excerpts: bool,
-    ) -> Result<Reply, Fault> {
-        let snapshot = Snapshot::load(&self.0, source, excerpts)?;
+    fn pin(&mut self, pos: usize, id: u64, snapshot: Rc<Snapshot>, source: Option<Stat>) -> Reply {
         let reply = snapshot.reply(id);
-        self.0[pos].transcript = Some(Pinned { id, snapshot });
-        Ok(reply)
+        self.0[pos].transcript = Some(Pinned {
+            id,
+            snapshot,
+            source,
+        });
+        reply
     }
 
     pub(crate) fn dispatch(
@@ -510,18 +556,27 @@ impl<T: Default> Windows<T> {
         );
         match request {
             Request::ListBranches { path } => {
-                let source = history::Source::read(Path::new(&path), None)?;
-                let cached = self
-                    .0
-                    .iter()
-                    .filter_map(|v| v.directory.as_ref())
-                    .find(|d| d.catalog.digest == source.digest());
-                let catalog = match cached {
-                    Some(d) => Rc::clone(&d.catalog),
-                    None => Rc::new(source.catalog()?),
-                };
+                let directories = || self.0.iter().filter_map(|v| v.directory.as_ref());
+                let (catalog, source) = history::Source::read(
+                    Path::new(&path),
+                    None,
+                    |version| {
+                        directories()
+                            .find(|d| crate::project::unchanged(&d.source, version))
+                            .map(|d| (d.catalog.digest(), Rc::clone(&d.catalog)))
+                    },
+                    |source| match directories().find(|d| d.catalog.digest() == source.digest()) {
+                        Some(d) => Ok(Rc::clone(&d.catalog)),
+                        None => source.catalog().map(Rc::new),
+                    },
+                )?;
                 let reply = catalog.page(id, 0)?;
-                self.0[pos].directory = Some(Directory { id, path, catalog });
+                self.0[pos].directory = Some(Directory {
+                    id,
+                    path,
+                    catalog,
+                    source,
+                });
                 Ok(reply)
             }
             Request::BranchPage { catalog, first } => {
@@ -543,19 +598,15 @@ impl<T: Default> Windows<T> {
                 digest,
             } => {
                 let pin = self.0[pos].directory(catalog)?;
-                if pin.catalog.digest != digest {
+                if pin.catalog.digest() != digest {
                     return Err(Fault::Changed);
                 }
-                if !pin.catalog.contains(&leaf) {
-                    return Err(Fault::Missing);
-                }
+                let proof = pin.catalog.tip(&leaf).ok_or(Fault::Missing)?;
                 // Recheck ownership, permissions and bytes before even a shared
                 // snapshot hit. A failed selection must not replace the old pin.
-                let source = history::Source::read(Path::new(&pin.path), Some(&leaf))?;
-                if source.digest() != digest {
-                    return Err(Fault::Changed);
-                }
-                self.pin(pos, id, source, excerpts)
+                let (snapshot, source) =
+                    Snapshot::open(&self.0, &pin.path, Some(&leaf), Some(proof), excerpts)?;
+                Ok(self.pin(pos, id, snapshot, Some(source)))
             }
             Request::OpenReviewTranscript { path } | Request::OpenReviewExcerpts { path } => {
                 if self.1 != wire::HostRole::Files {
@@ -564,15 +615,14 @@ impl<T: Default> Windows<T> {
                 // Revalidate even when another window has already pinned the
                 // same transcript. Only replace this pin after every check.
                 let source = crate::probe::local::review_source(Path::new(&path))?;
-                self.pin(pos, id, source, excerpts)
+                let snapshot = Snapshot::load(&self.0, source, excerpts)?;
+                Ok(self.pin(pos, id, snapshot, None))
             }
-            Request::OpenTranscript { path, leaf } | Request::OpenExcerpts { path, leaf } => self
-                .pin(
-                    pos,
-                    id,
-                    history::Source::read(Path::new(&path), leaf.as_deref())?,
-                    excerpts,
-                ),
+            Request::OpenTranscript { path, leaf } | Request::OpenExcerpts { path, leaf } => {
+                let (snapshot, source) =
+                    Snapshot::open(&self.0, &path, leaf.as_deref(), None, excerpts)?;
+                Ok(self.pin(pos, id, snapshot, Some(source)))
+            }
             Request::Pieces { document, first } => {
                 self.0[pos].snapshot(document)?.pieces(document, first)
             }
