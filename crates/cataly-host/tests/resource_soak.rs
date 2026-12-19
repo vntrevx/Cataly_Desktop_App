@@ -2,16 +2,13 @@
 //! Prefix with CATALY_SOAK_CYCLES=2 for a short run after warm-up.
 #![cfg(target_os = "linux")]
 
-use cataly_protocol::{Connection, Fault, HostRole, Reply, Request, TextQuery, TextSource};
+use cataly_protocol::{Connection, Fault, HostLaunch, Reply, Request, TextQuery, TextSource};
 use std::fs::{self, Permissions};
 use std::io::Write;
 use std::num::NonZeroUsize;
-use std::os::fd::OwnedFd;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
-use std::time::Duration;
+use std::process::Child;
 
 const NOTE: &str = "note.txt";
 const TRANSCRIPT: &str = r#"{"type":"title","v":1}
@@ -240,30 +237,22 @@ fn local_host_resource_soak() {
             .unwrap();
     }
 
-    let (control, peer) = UnixStream::pair().unwrap();
-    let (_hints, notify) = UnixStream::pair().unwrap();
-    let role = HostRole::Local;
-    let child = Command::new(env!("CARGO_BIN_EXE_cataly-host"))
-        .env_clear()
-        .current_dir(dir.path())
-        .args([
-            "connect",
-            role.argument(),
-            "/bin/false",
-            "/bin/false",
-            "11434",
-            "synthetic",
-        ])
-        .arg(&records)
-        .stdin(Stdio::from(OwnedFd::from(peer)))
-        .stdout(Stdio::from(OwnedFd::from(notify)))
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let host = Host(child);
+    let inert = Path::new("/bin/false");
+    let launched = HostLaunch::Local {
+        guard: inert,
+        engine: inert,
+        port: "11434",
+        model: "synthetic",
+        records: &records,
+        keep_history: false,
+        standby: false,
+    }
+    .spawn(Path::new(env!("CARGO_BIN_EXE_cataly-host")))
+    .unwrap();
+    let host = Host(launched.child);
     let proc = Path::new("/proc").join(host.0.id().to_string());
-    let mut client = Connection::new(control, role, Duration::from_secs(10));
-    assert!(client.negotiate().unwrap().hints);
+    let mut client = launched.connection;
+    assert!(client.negotiate().unwrap().hints && launched.hints.is_some());
     for _ in 0..3 {
         cycle(&mut client, &project, &transcript);
     }

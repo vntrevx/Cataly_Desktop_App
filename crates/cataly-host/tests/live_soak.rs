@@ -2,10 +2,9 @@
 #![cfg(target_os = "linux")]
 
 use cataly_protocol::{
-    CallError, CheckPhase, Connection, ContextSource, Fault, HostLaunch, HostRole, MAX_RELAY_BODY,
-    ProviderHold, RecordEvidence, RecordKind, RecordState, RecoveryRecord, Reply, Request,
-    SpawnedHost, TextQuery, TextSource, TurnInfo, TurnOutcome, TurnPhase, read_session_change,
-    review_digest,
+    CallError, CheckPhase, Connection, ContextSource, Fault, HostLaunch, HostRole, ProviderHold,
+    RecordEvidence, RecordKind, RecordState, RecoveryRecord, Reply, Request, SpawnedHost,
+    TextQuery, TextSource, TurnInfo, TurnOutcome, TurnPhase, read_session_change, review_digest,
 };
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::Errno;
@@ -13,7 +12,7 @@ use rustix::process::{
     Pid, PidfdFlags, Resource, Rlimit, Signal, pidfd_open, pidfd_send_signal, prlimit,
 };
 use std::fs::{self, Permissions};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, Read};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::num::NonZeroUsize;
 use std::os::fd::OwnedFd;
@@ -25,8 +24,11 @@ use std::process::{Child, Command};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[path = "support/openai_loopback.rs"]
+mod openai_loopback;
+use openai_loopback::{MODEL, Sse, read_post};
+
 const TIMEOUT: Duration = Duration::from_secs(10);
-const MODEL: &str = "synthetic";
 
 fn executable(name: &str) -> PathBuf {
     let path = PathBuf::from(std::env::var_os(name).unwrap_or_else(|| panic!("set {name}")));
@@ -320,7 +322,7 @@ struct ScratchWrite<'a> {
 struct Response<'a> {
     step: usize,
     text: &'a str,
-    events: String,
+    sse: Sse,
     previous: Option<(&'a str, &'a str)>,
     writes: &'a [ScratchWrite<'a>],
     reject_second: bool,
@@ -331,18 +333,20 @@ impl<'a> Response<'a> {
         Self::stream(step, text, &[])
     }
 
+    fn chunked(step: usize, text: &'a str) -> Self {
+        Self::with_sse(
+            step,
+            text,
+            &[],
+            Sse::chunked_chat(&format!("chatcmpl-{step}"), text),
+        )
+    }
+
     fn stream(step: usize, text: &'a str, writes: &'a [ScratchWrite<'a>]) -> Self {
-        let chunk = |delta: serde_json::Value, finish: Option<&str>| {
-            serde_json::json!({
-                "id": format!("chatcmpl-{step}"),
-                "object": "chat.completion.chunk",
-                "created": 1,
-                "model": MODEL,
-                "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]
-            })
-        };
-        let draft = !writes.is_empty();
-        let delta = if draft {
+        let id = format!("chatcmpl-{step}");
+        let sse = if writes.is_empty() {
+            Sse::chat(&id, text)
+        } else {
             let calls: Vec<_> = writes
                 .iter()
                 .enumerate()
@@ -356,20 +360,20 @@ impl<'a> Response<'a> {
                     })
                 })
                 .collect();
-            serde_json::json!({"role":"assistant","tool_calls":calls})
-        } else {
-            serde_json::json!({"role": "assistant", "content": text})
+            Sse::completion(
+                &id,
+                serde_json::json!({"role":"assistant","tool_calls":calls}),
+                "tool_calls",
+            )
         };
-        let content = chunk(delta, None);
-        let stop = chunk(
-            serde_json::json!({}),
-            Some(if draft { "tool_calls" } else { "stop" }),
-        );
-        let events = format!("data: {content}\n\ndata: {stop}\n\ndata: [DONE]\n\n");
+        Self::with_sse(step, text, writes, sse)
+    }
+
+    fn with_sse(step: usize, text: &'a str, writes: &'a [ScratchWrite<'a>], sse: Sse) -> Self {
         Self {
             step,
             text,
-            events,
+            sse,
             previous: None,
             writes,
             reject_second: false,
@@ -473,44 +477,8 @@ fn message_text(message: &serde_json::Value) -> &serde_json::Value {
 
 // Reads and checks one complete POST; returns its body length.
 fn receive_post(stream: &mut TcpStream, prompt: &str, response: &Response<'_>) -> usize {
-    let deadline = Instant::now() + TIMEOUT;
-    let mut buf = vec![0; 16 * 1024];
-    let mut filled = 0;
-    let (head, length) = loop {
-        stream
-            .set_read_timeout(Some(deadline - Instant::now()))
-            .unwrap();
-        let n = stream.read(&mut buf[filled..]).unwrap();
-        assert!(n > 0, "missing or oversize HTTP headers");
-        filled += n;
-        let mut headers = [httparse::EMPTY_HEADER; 32];
-        let mut req = httparse::Request::new(&mut headers);
-        if let httparse::Status::Complete(head) = req.parse(&buf[..filled]).unwrap() {
-            assert!(req.method == Some("POST") && req.path == Some("/v1/chat/completions"));
-            let mut length = None;
-            for header in req.headers.iter() {
-                assert!(!header.name.eq_ignore_ascii_case("authorization"));
-                if header.name.eq_ignore_ascii_case("content-length") {
-                    assert!(length.is_none());
-                    let value = std::str::from_utf8(header.value).unwrap();
-                    length = Some(value.parse::<usize>().unwrap());
-                }
-            }
-            break (head, length.expect("missing content length"));
-        }
-    };
-    assert!((1..=MAX_RELAY_BODY).contains(&length) && filled <= head + length);
-    buf.resize(head + length, 0);
-    while filled < buf.len() {
-        stream
-            .set_read_timeout(Some(deadline - Instant::now()))
-            .unwrap();
-        let n = stream.read(&mut buf[filled..]).unwrap();
-        assert!(n > 0, "truncated POST");
-        filled += n;
-    }
-    let body: serde_json::Value = serde_json::from_slice(&buf[head..]).unwrap();
-    assert!(body["model"] == MODEL && body["stream"] == true);
+    let post = read_post(stream, Instant::now() + TIMEOUT);
+    let body = &post.json;
     if !response.writes.is_empty() {
         assert_eq!(body["tools"].as_array().unwrap().len(), 1);
         assert_eq!(body["tools"][0]["function"]["name"], "write");
@@ -528,21 +496,12 @@ fn receive_post(stream: &mut TcpStream, prompt: &str, response: &Response<'_>) -
         user["role"] == "user" && message_text(user) == prompt,
         "wrong approved turn"
     );
-    length
-}
-
-fn write_sse(stream: &mut TcpStream, length: usize, initial: &str) {
-    stream.set_write_timeout(Some(TIMEOUT)).unwrap();
-    write!(
-        stream,
-        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{initial}"
-    )
-    .unwrap();
+    post.body().len()
 }
 
 fn serve_post(mut stream: TcpStream, prompt: &str, response: &Response<'_>) -> u64 {
     let length = receive_post(&mut stream, prompt, response);
-    write_sse(&mut stream, response.events.len(), &response.events);
+    response.sse.write_to(&mut stream, Instant::now() + TIMEOUT);
     // The host requests Connection: close. No pipelined second request.
     assert_eq!(stream.read(&mut [0]).unwrap(), 0);
     length as u64
@@ -620,10 +579,9 @@ fn answer(
         session: session.into(),
         version,
     };
-    assert!(matches!(
-        call(client, usage),
-        Reply::TurnUsage { attempted_body_bytes: Some(bytes), .. } if Some(bytes) == posted
-    ));
+    response
+        .sse
+        .assert_usage(call(client, usage), posted.expect("missing approved POST"));
     if response.reject_second {
         return version;
     }
@@ -704,7 +662,7 @@ fn local_chat_live_soak() {
     let repeated = "a".repeat(4096);
     let answers = [
         Response::new(0, &repeated),
-        Response::new(1, "안녕하세요. 오늘은 날씨가 맑습니다."),
+        Response::chunked(1, "안녕하세요. 오늘은 날씨가 맑습니다."),
         Response::new(2, "가까운 공원에서 산책하는 건 어떨까요?"),
         Response::new(3, "좋아요. 다음에 또 만나요."),
     ];
@@ -1854,8 +1812,12 @@ fn live_successful_http_status_cannot_mask_a_payment_error() {
     let mut live = Live::start();
     let first = live.chat(None, "local payment fence");
     call(&mut live.client, first.decide(first.phrase.clone()));
-    let mut response = Response::new(0, "not confirmed");
-    response.events = "data: {\"error\":{\"code\":\"billing_hard_limit_reached\"}}\n\n".into();
+    let response = Response::with_sse(
+        0,
+        "not confirmed",
+        &[],
+        Sse::Fixed("data: {\"error\":{\"code\":\"billing_hard_limit_reached\"}}\n\n".into()),
+    );
     let mut fds = [PollFd::new(&live.listener, PollFlags::IN)];
     assert_eq!(
         poll(&mut fds, Some(&Timespec::try_from(TIMEOUT).unwrap())).unwrap(),
@@ -1977,13 +1939,10 @@ fn partial_response(live: &mut Live, offer: &Offer, text: &str) -> (TcpStream, T
     live.approve_once(offer);
     let response = Response::new(0, text);
     let mut upstream = pending_post(live, offer, &response);
-    let first = response.events.split_once("\n\n").unwrap().0.len() + 2;
     // Keep the connection open and withhold the finish event and [DONE].
-    write_sse(
-        &mut upstream,
-        response.events.len(),
-        &response.events[..first],
-    );
+    response
+        .sse
+        .write_first_event(&mut upstream, Instant::now() + TIMEOUT);
     let turn = await_turn(
         &mut live.client,
         &mut live.hints,
@@ -2536,7 +2495,9 @@ fn live_host_sigkill_with_pending_draft_write_leaves_original_and_blocks_replay(
     let response = Response::stream(0, draft, &writes);
     live.approve_once(&offer);
     let mut upstream = pending_post(&mut live, &offer, &response);
-    write_sse(&mut upstream, response.events.len(), &response.events);
+    response
+        .sse
+        .write_to(&mut upstream, Instant::now() + TIMEOUT);
     let pending_write = await_turn(
         &mut live.client,
         &mut live.hints,

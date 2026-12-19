@@ -1,16 +1,22 @@
 use std::fmt::{self, Write};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cataly_protocol::{Fault, MAX_COMPARE_FILE, MAX_TEXT};
-use similar::TextDiff;
+use similar::{DiffableStr, TextDiff};
 
 const MAX_LINES: usize = 8192;
+const SEARCH_BUDGET: Duration = Duration::from_millis(100);
 
 // Bound tokenization before similar allocates line slices. Count line starts
 // so CRLF counts once and an unterminated last line still counts.
 fn check_input(text: &str, limit: usize) -> Result<(), Fault> {
     if text.len() > limit {
         return Err(Fault::TooLarge);
+    }
+    // Every line consumes at least one byte. Small inputs don't need an
+    // extra scan before tokenization.
+    if text.len() <= MAX_LINES {
+        return Ok(());
     }
     let mut lines = 0;
     let mut previous = b'\n';
@@ -49,7 +55,7 @@ pub(super) fn render(before: &str, after: &str) -> Result<String, Fault> {
     if before == after {
         return Ok(String::new());
     }
-    unified(before, after)
+    unified(before, after, SEARCH_BUDGET)
 }
 
 /// Like `render`, for one file of up to `MAX_COMPARE_FILE` bytes per side,
@@ -58,13 +64,61 @@ pub(super) fn render(before: &str, after: &str) -> Result<String, Fault> {
 /// output bound are unchanged.
 pub(super) fn render_file(before: &str, after: &str) -> Result<String, Fault> {
     check_input(after, MAX_COMPARE_FILE)?;
-    unified(before, after)
+    unified(before, after, SEARCH_BUDGET)
 }
 
-fn unified(before: &str, after: &str) -> Result<String, Fault> {
-    let diff = TextDiff::configure()
-        .timeout(Duration::from_millis(100))
-        .diff_lines(before, after);
+// Myers searches the middle after peeling equal ends. Replacing mismatched
+// pairs and inserting/deleting the unpaired tail gives an upper bound on D.
+// Skip the clock for bounded work: a full 512-line replacement or up to
+// 32 scattered replacements in an 8192-line file. Larger edits still get
+// the search budget, not a new size limit.
+fn small_search(mut a: &[&str], mut b: &[&str]) -> bool {
+    const WORK: usize = 1 << 20;
+    if (a.len() + b.len()).pow(2) <= WORK {
+        return true;
+    }
+    let prefix = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    a = &a[prefix..];
+    b = &b[prefix..];
+    let suffix = a
+        .iter()
+        .rev()
+        .zip(b.iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    a = &a[..a.len() - suffix];
+    b = &b[..b.len() - suffix];
+    if a.is_empty() || b.is_empty() {
+        return true;
+    }
+
+    let span = a.len() + b.len();
+    let mut edits = a.len().abs_diff(b.len());
+    for (x, y) in a.iter().zip(b) {
+        if x != y {
+            edits += 2;
+            if span * edits > WORK {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn unified(before: &str, after: &str, budget: Duration) -> Result<String, Fault> {
+    let old = before.tokenize_lines();
+    let new = after.tokenize_lines();
+    let mut config = TextDiff::configure();
+    let deadline = (!small_search(&old, &new)).then(|| Instant::now() + budget);
+    if let Some(end) = deadline {
+        config.deadline(end);
+    }
+    let diff = config.newline_terminated(true).diff_slices(&old, &new);
+    // similar can return a coarse delete/insert on timeout. Never let
+    // scheduling change the displayed patch or a saved proposal's digest.
+    if deadline.is_some_and(|end| Instant::now() >= end) {
+        return Err(Fault::TooLarge);
+    }
     let mut unified = diff.unified_diff();
     unified.context_radius(3).header("before", "after");
     let mut output = BoundedDiff(String::new());
@@ -115,6 +169,24 @@ mod tests {
         assert_eq!(output.strip_prefix(prefix), Some(added.as_str()));
         added.insert(0, 'a');
         assert_eq!(render("", &added), Err(Fault::TooLarge));
+    }
+
+    #[test]
+    fn expired_search_never_substitutes_a_different_patch() {
+        let middle = "같음\r\n".repeat(MAX_LINES - 2);
+        let before = format!("first\r\n{middle}last");
+        let after = format!("처음\r\n{middle}끝");
+        let patch = unified(&before, &after, Duration::ZERO).unwrap();
+        assert_eq!(patch, render(&before, &after).unwrap());
+        assert!(patch.contains("-first\r\n+처음\r\n"));
+        assert!(patch.contains("-last\n\\ No newline at end of file\n+끝\n"));
+
+        let before = "old\nkeep\n".repeat(1024);
+        let after = "new\nkeep\n".repeat(1024);
+        assert_eq!(
+            unified(&before, &after, Duration::ZERO),
+            Err(Fault::TooLarge)
+        );
     }
 
     #[test]

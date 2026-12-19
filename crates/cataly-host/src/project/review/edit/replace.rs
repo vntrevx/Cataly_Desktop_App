@@ -6,6 +6,35 @@ use cataly_protocol::{ApplyStatus, Fault};
 use rustix::fs::{self, AtFlags, FileType, Mode, OFlags, RenameFlags, Stat};
 use std::{fs::File, io::Write};
 
+/// flock belongs to the open file description, and a worker forked by
+/// another thread holds a CLOEXEC duplicate of it until exec. Each lease
+/// therefore ends explicitly with this operation, never with that child.
+/// A failed attempt holds nothing, so it never unlocks a competitor's lease.
+struct Lease {
+    file: File,
+    held: bool,
+}
+
+impl Lease {
+    fn new(file: File) -> Self {
+        Self { file, held: false }
+    }
+
+    fn lock(&mut self) -> Result<(), Fault> {
+        self.file.try_lock().map_err(|_| Fault::Busy)?;
+        self.held = true;
+        Ok(())
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        if self.held {
+            let _ = self.file.unlock();
+        }
+    }
+}
+
 fn regular(st: &Stat) -> bool {
     FileType::from_raw_mode(st.st_mode) == FileType::RegularFile
         && st.st_nlink == 1
@@ -84,7 +113,7 @@ fn matches_file(
     Ok(())
 }
 
-fn pin(project: &Project, change: &Change, dir: &File, name: &str) -> Result<File, Fault> {
+fn pin(project: &Project, change: &Change, dir: &File, name: &str) -> Result<Lease, Fault> {
     let pin = project.beneath(&change.path, OFlags::PATH)?;
     let old = fs::fstat(&pin).map_err(|_| Fault::Changed)?;
     if !unchanged(&old, &change.version) {
@@ -93,17 +122,17 @@ fn pin(project: &Project, change: &Change, dir: &File, name: &str) -> Result<Fil
     if !regular(&old) {
         return Err(Fault::Denied);
     }
-    let file = File::from(
+    let mut lease = Lease::new(File::from(
         fs::open(
             proc_path(&pin),
             OFlags::RDWR | OFlags::NOCTTY | OFlags::NONBLOCK | OFlags::CLOEXEC,
             Mode::empty(),
         )
         .map_err(|_| Fault::Denied)?,
-    );
-    file.try_lock().map_err(|_| Fault::Busy)?;
-    matches_file(&file, dir, name, &old, change.before.as_bytes())?;
-    Ok(file)
+    ));
+    lease.lock()?;
+    matches_file(&lease.file, dir, name, &old, change.before.as_bytes())?;
+    Ok(lease)
 }
 
 pub(super) fn check(project: &Project, change: &Change) -> Result<(), Fault> {
@@ -129,29 +158,34 @@ pub(super) fn apply(
         }
         let flags =
             OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::RDWR;
-        let mut new = File::from(
+        // Both leases outlive the final rechecks and the cleanup below.
+        let mut new = Lease::new(File::from(
             fs::openat(&dir, temporary, flags, Mode::RUSR | Mode::WUSR)
                 .map_err(|_| Fault::Storage)?,
-        );
+        ));
         retained = true;
         let result = (|| {
-            new.try_lock().map_err(|_| Fault::Busy)?;
-            let created = stat(&new)?;
+            new.lock()?;
+            let created = stat(&new.file)?;
             if created.st_gid != change.version.st_gid
-                || fs::flistxattr_query(&new).map_err(|_| Fault::Unsupported)? != 0
+                || fs::flistxattr_query(&new.file).map_err(|_| Fault::Unsupported)? != 0
             {
                 return Err(Fault::Unsupported);
             }
-            new.write_all(change.after.as_bytes())
+            new.file
+                .write_all(change.after.as_bytes())
                 .map_err(|_| Fault::Storage)?;
-            fs::fchmod(&new, Mode::from_raw_mode(change.version.st_mode & 0o777))
-                .map_err(|_| Fault::Storage)?;
-            new.sync_all().map_err(|_| Fault::Storage)?;
-            let staged = stat(&new)?;
+            fs::fchmod(
+                &new.file,
+                Mode::from_raw_mode(change.version.st_mode & 0o777),
+            )
+            .map_err(|_| Fault::Storage)?;
+            new.file.sync_all().map_err(|_| Fault::Storage)?;
+            let staged = stat(&new.file)?;
             if staged.st_mode != change.version.st_mode {
                 return Err(Fault::Denied);
             }
-            matches_file(&new, &dir, temporary, &staged, change.after.as_bytes())?;
+            matches_file(&new.file, &dir, temporary, &staged, change.after.as_bytes())?;
             if !valid() {
                 return Err(Fault::Denied);
             }
@@ -169,14 +203,14 @@ pub(super) fn apply(
                 .map_err(|_| Fault::Storage)?;
             exchanged = true;
             dir.sync_all().map_err(|_| Fault::Storage)?;
-            matches_file(&new, &dir, name, &staged, change.after.as_bytes())?;
+            matches_file(&new.file, &dir, name, &staged, change.after.as_bytes())?;
             project.verify()?;
             let current = project.beneath(&change.path, OFlags::PATH)?;
             if !same(&staged, &fs::fstat(&current).map_err(|_| Fault::Changed)?) {
                 return Err(Fault::Changed);
             }
             matches_file(
-                &old,
+                &old.file,
                 &dir,
                 temporary,
                 &change.version,
@@ -185,7 +219,7 @@ pub(super) fn apply(
             Ok(())
         })();
         if !exchanged || result.is_ok() {
-            let displaced = if exchanged { &old } else { &new };
+            let displaced = if exchanged { &old.file } else { &new.file };
             if !same(&stat(displaced)?, &named(&dir, temporary)?) {
                 return Err(Fault::Changed);
             }
@@ -208,5 +242,83 @@ pub(super) fn apply(
             },
         },
         Err(e) => ApplyStatus::Failed(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs::TryLockError, os::unix::fs::PermissionsExt};
+
+    fn private_dir() -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")
+            .unwrap()
+    }
+
+    // `try_clone` shares the open file description, as a CLOEXEC descriptor
+    // inherited by a worker forked between our open and its exec does.
+    #[test]
+    fn a_duplicate_neither_extends_nor_breaks_a_source_lease() {
+        let root = private_dir();
+        let path = root.path().canonicalize().unwrap();
+        std::fs::write(path.join("a"), "before").unwrap();
+        let proposal = Project::open(path.to_str().unwrap())
+            .unwrap()
+            .stage_drafts(vec!["a".into()], vec!["after".into()])
+            .unwrap();
+        let (project, change) = (&proposal.project, &*proposal.changes[0]);
+        let dir = parent(project, "a").unwrap();
+
+        let lease = pin(project, change, &dir, "a").unwrap();
+        let inherited = lease.file.try_clone().unwrap();
+        assert_eq!(check(project, change), Err(Fault::Busy));
+        drop(lease);
+        check(project, change).unwrap();
+
+        let lease = pin(project, change, &dir, "a").unwrap();
+        assert!(matches!(
+            inherited.try_lock(),
+            Err(TryLockError::WouldBlock)
+        ));
+        drop(inherited);
+        assert_eq!(check(project, change), Err(Fault::Busy));
+        drop(lease);
+
+        assert_eq!(
+            apply(project, change, ".cataly-test", &|| true),
+            ApplyStatus::Applied
+        );
+        assert_eq!(std::fs::read(path.join("a")).unwrap(), b"after");
+    }
+
+    // The staged output's guard: release despite a duplicate, and a failed
+    // attempt leaves the competing owner's exclusion intact.
+    #[test]
+    fn a_staged_lease_ends_with_its_owner_and_spares_a_competitor() {
+        let root = private_dir();
+        let path = root.path().join("staged");
+        std::fs::write(&path, b"").unwrap();
+        let open = || File::open(&path).unwrap();
+
+        let mut staged = Lease::new(open());
+        staged.lock().unwrap();
+        let inherited = staged.file.try_clone().unwrap();
+        drop(staged);
+
+        let mut owner = Lease::new(open());
+        owner.lock().unwrap();
+        assert!(matches!(
+            inherited.try_lock(),
+            Err(TryLockError::WouldBlock)
+        ));
+        drop(inherited);
+        let mut competitor = Lease::new(open());
+        assert_eq!(competitor.lock(), Err(Fault::Busy));
+        drop(competitor);
+        assert_eq!(Lease::new(open()).lock(), Err(Fault::Busy));
+        drop(owner);
+        Lease::new(open()).lock().unwrap();
     }
 }

@@ -1,9 +1,9 @@
 #![cfg(all(target_os = "macos", feature = "macos-local"))]
 
 use cataly_protocol::{
-    Connection, ContextSource, Deadline, Fault, HostLaunch, HostRole, MAX_RELAY_BODY, ProviderHold,
-    RecordEvidence, RecordKind, RecordState, RecoveryRecord, Reply, Request, SpawnedHost, TurnInfo,
-    TurnOutcome, TurnPhase, read_session_change, review_digest, trusted_executable,
+    Connection, ContextSource, Deadline, Fault, HostLaunch, HostRole, ProviderHold, RecordEvidence,
+    RecordKind, RecordState, RecoveryRecord, Reply, Request, SpawnedHost, TurnInfo, TurnOutcome,
+    TurnPhase, read_session_change, review_digest, trusted_executable,
 };
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use serde_json::{Value, json};
@@ -21,11 +21,14 @@ use std::time::{Duration, Instant};
 
 #[path = "support/host_path.rs"]
 mod host_path;
+#[path = "support/openai_loopback.rs"]
+mod openai_loopback;
 use host_path::{installed_host, test_host};
+use openai_loopback::{MODEL, Sse, read_post, remaining};
 
 const GUARD: &str = "/usr/bin/sandbox-exec";
 const INERT: &str = "/usr/bin/false";
-const MODEL: &str = "synthetic";
+const COMPLETION_ID: &str = "chatcmpl-synthetic";
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 const TURN_TIMEOUT: Duration = Duration::from_secs(60);
 const PRIVATE: &str = "test-private-";
@@ -336,14 +339,15 @@ impl Local {
         consent: &Consent,
         messages: &[(&str, &str)],
         answer: &str,
+        sse: Sse,
     ) -> TurnInfo {
         self.approve(consent);
         let deadline = Instant::now() + TURN_TIMEOUT;
         let (mut stream, posted, ()) = self.posted(consent, messages, deadline, |_| ());
         let io = deadline.min(Instant::now() + IO_TIMEOUT);
-        send_answer(&mut stream, answer, io);
+        sse.write_to(&mut stream, io);
         assert_closed(&mut stream, io);
-        self.completed_answer(consent, posted, answer, deadline)
+        self.completed_answer(consent, posted, answer, &sse, deadline)
     }
 
     fn completed_answer(
@@ -351,6 +355,7 @@ impl Local {
         consent: &Consent,
         posted: u64,
         answer: &str,
+        sse: &Sse,
         deadline: Instant,
     ) -> TurnInfo {
         let turn = self
@@ -363,10 +368,13 @@ impl Local {
             self.call(Request::ReadTurn { session: turn.session.clone(), version: turn.version, offset: 0 }),
             Reply::Preview { text, offset: 0, total, .. } if text == answer && total == turn.bytes
         ));
-        assert!(matches!(
-            self.call(Request::TurnUsage { session: turn.session.clone(), version: turn.version }),
-            Reply::TurnUsage { attempted_body_bytes: Some(bytes), .. } if bytes == posted
-        ));
+        sse.assert_usage(
+            self.call(Request::TurnUsage {
+                session: turn.session.clone(),
+                version: turn.version,
+            }),
+            posted,
+        );
         self.reject(consent.decision(&consent.phrase), Fault::Denied);
         turn
     }
@@ -406,61 +414,17 @@ impl Drop for Local {
     }
 }
 
-fn remaining(deadline: Instant) -> Duration {
-    let time = deadline.saturating_duration_since(Instant::now());
-    assert!(!time.is_zero(), "loopback or turn deadline expired");
-    time
-}
-
 fn receive_post<T>(
     stream: &mut TcpStream,
     expected: &[(&str, &str)],
     deadline: Instant,
     inspect_workspace: impl FnOnce(&str) -> T,
 ) -> (u64, T) {
-    // Use an existing parser and a fixed header ceiling, just like the relay.
-    let mut buf = vec![0; 16 * 1024];
-    let mut filled = 0;
-    let (head, length) = loop {
-        stream.set_read_timeout(Some(remaining(deadline))).unwrap();
-        let size = stream.read(&mut buf[filled..]).unwrap();
-        assert_ne!(size, 0, "missing, truncated or oversized HTTP header");
-        filled += size;
-        let mut headers = [httparse::EMPTY_HEADER; 32];
-        let mut request = httparse::Request::new(&mut headers);
-        let status = request.parse(&buf[..filled]).expect("invalid HTTP header");
-        if let httparse::Status::Complete(head) = status {
-            assert!(request.method == Some("POST"), "expected POST");
-            assert!(
-                request.path == Some("/v1/chat/completions"),
-                "unexpected provider path"
-            );
-            let mut length = None;
-            for header in request.headers {
-                assert!(!header.name.eq_ignore_ascii_case("authorization"));
-                if header.name.eq_ignore_ascii_case("content-length") {
-                    assert!(length.is_none());
-                    let value = std::str::from_utf8(header.value).unwrap();
-                    length = Some(value.parse::<usize>().unwrap());
-                }
-            }
-            break (head, length.expect("missing Content-Length"));
-        }
-    };
-    assert!((1..=MAX_RELAY_BODY).contains(&length) && filled <= head + length);
-    buf.resize(head + length, 0);
-    while filled < buf.len() {
-        stream.set_read_timeout(Some(remaining(deadline))).unwrap();
-        let size = stream.read(&mut buf[filled..]).unwrap();
-        assert_ne!(size, 0, "truncated POST body");
-        filled += size;
-    }
-    let body: Value = serde_json::from_slice(&buf[head..]).unwrap();
-    assert!(body["model"] == MODEL, "unexpected provider model");
-    assert!(body["stream"] == Value::Bool(true), "expected streaming");
+    let post = read_post(stream, deadline);
+    let body = &post.json;
     assert!(body.get("tools").is_none());
     assert_eq!(
-        buf[head..]
+        post.body()
             .windows(PRIVATE.len())
             .filter(|part| *part == PRIVATE.as_bytes())
             .count(),
@@ -504,7 +468,7 @@ fn receive_post<T>(
     }
 
     (
-        length as u64,
+        post.body().len() as u64,
         inspect_workspace(workspace.expect("missing OMP workspace")),
     )
 }
@@ -512,25 +476,6 @@ fn receive_post<T>(
 fn text_part(part: &Value) -> &str {
     assert!(part["type"] == "text", "expected a textual part");
     part["text"].as_str().unwrap()
-}
-
-fn send_answer(stream: &mut TcpStream, answer: &str, deadline: Instant) {
-    let chunk = |delta: Value, finish: Option<&str>| {
-        json!({
-            "id": "chatcmpl-synthetic", "object": "chat.completion.chunk", "created": 1,
-            "model": MODEL, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]
-        })
-    };
-    let content = chunk(json!({"role": "assistant", "content": answer}), None);
-    let stop = chunk(json!({}), Some("stop"));
-    let events = format!("data: {content}\n\ndata: {stop}\n\ndata: [DONE]\n\n");
-    stream.set_write_timeout(Some(remaining(deadline))).unwrap();
-    write!(
-        stream,
-        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{events}",
-        events.len(),
-    )
-    .unwrap();
 }
 
 fn assert_closed(stream: &mut TcpStream, deadline: Instant) {
@@ -746,7 +691,12 @@ fn macos_local_live_omp() {
     let mut local = Local::start(&engine, &records_path);
 
     let (conversation, first) = local.chat(None, FIRST);
-    let first_turn = local.confirmed(&first, &[("user", FIRST)], FIRST_ANSWER);
+    let first_turn = local.confirmed(
+        &first,
+        &[("user", FIRST)],
+        FIRST_ANSWER,
+        Sse::chat(COMPLETION_ID, FIRST_ANSWER),
+    );
     let (same, next) = local.chat(Some(&first), NEXT);
     assert_eq!(same, conversation);
     assert_ne!(next.session, first.session);
@@ -754,6 +704,7 @@ fn macos_local_live_omp() {
         &next,
         &[("user", FIRST), ("assistant", FIRST_ANSWER), ("user", NEXT)],
         NEXT_ANSWER,
+        Sse::chunked_chat(COMPLETION_ID, NEXT_ANSWER),
     );
     local.end_chat(&conversation);
 
@@ -796,7 +747,12 @@ fn macos_local_live_omp() {
     ] {
         local.reject(request, Fault::Unsupported);
     }
-    local.confirmed(&review, &[("user", &bundle)], REVIEW_ANSWER);
+    local.confirmed(
+        &review,
+        &[("user", &bundle)],
+        REVIEW_ANSWER,
+        Sse::chat(COMPLETION_ID, REVIEW_ANSWER),
+    );
     local.finish();
 
     assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
@@ -920,7 +876,8 @@ fn macos_local_cancel_is_scoped() {
         "{requested:?}"
     );
     let io = deadline.min(Instant::now() + IO_TIMEOUT);
-    send_answer(&mut kept_stream, ANSWER, io);
+    let kept_answer = Sse::chat(COMPLETION_ID, ANSWER);
+    kept_answer.write_to(&mut kept_stream, io);
     assert_closed(&mut stopped_stream, io);
     assert_closed(&mut kept_stream, io);
     let stopped = local
@@ -942,7 +899,7 @@ fn macos_local_cancel_is_scoped() {
         Reply::TurnUsage { attempted_body_bytes: Some(bytes), .. } if bytes == stopped_bytes
     ));
     local.reject(stop.decision(&stop.phrase), Fault::Denied);
-    local.completed_answer(&keep, kept_bytes, ANSWER, deadline);
+    local.completed_answer(&keep, kept_bytes, ANSWER, &kept_answer, deadline);
 
     // Cancellation closes its own conversation; the other still needs an
     // explicit close. Observe both validated homes, without touching them.
@@ -1125,7 +1082,7 @@ fn macos_packaged_terminal_approves_once() {
     stream.set_nonblocking(false).unwrap();
     let io = deadline.min(Instant::now() + IO_TIMEOUT);
     let (_, scratch) = receive_post(&mut stream, &[("user", QUESTION)], io, Scratch::validate);
-    send_answer(&mut stream, ANSWER, io);
+    Sse::chat(COMPLETION_ID, ANSWER).write_to(&mut stream, io);
     assert_closed(&mut stream, io);
     assert!(
         terminal.child.wait().unwrap().success(),
