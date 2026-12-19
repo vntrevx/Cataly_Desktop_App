@@ -204,7 +204,7 @@ fn relay_command(
     let mut command = bindings(host, engine, home, natives);
     command
         .arg("-D")
-        .arg(format!("RELAY=localhost:{port}"))
+        .arg(format!("RELAY=127.0.0.1:{port}"))
         .arg("-p")
         .arg(LOCAL)
         .arg(host);
