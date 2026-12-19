@@ -7,10 +7,12 @@ use std::io::ErrorKind;
 use std::path::Path;
 use std::process::{Command, Output};
 
-const HOST: &str = env!("CARGO_BIN_EXE_cataly-host");
+#[path = "support/host_path.rs"]
+mod host_path;
+use host_path::test_host;
 
 fn host(args: &[&str]) -> Output {
-    Command::new(HOST)
+    Command::new(test_host().as_os_str())
         .env_clear()
         .current_dir("/")
         .args(args)
@@ -190,7 +192,7 @@ fn the_launcher_refuses_every_role_and_receipt_discovery_omits() {
         }
         for launch in refused {
             // Refused before any executable, path or socket is examined.
-            let kind = launch.spawn(Path::new(HOST)).err().map(|e| e.kind());
+            let kind = launch.spawn(test_host().as_ref()).err().map(|e| e.kind());
             assert_eq!(kind, Some(ErrorKind::Unsupported), "{argument}");
         }
     }

@@ -2,7 +2,7 @@
 
 OMP에 코딩 작업을 맡기고 변경 사항을 검토하는 네이티브 데스크톱 앱을 만들고 있습니다.
 
-[Mac 프론트 개발](#mac에서-프론트-개발-시작하기) · [호스트 연결](#새-화면에서-호스트-연결하기) · [네이티브 IPC](#rust를-직접-호출하지-않는-네이티브-클라이언트) · [Linux 설치](#linux-로컬-설치)
+[Mac 백엔드 패키지](#mac-백엔드-패키지) · [Mac 프론트 개발](#mac에서-프론트-개발-시작하기) · [호스트 연결](#새-화면에서-호스트-연결하기) · [네이티브 IPC](#rust를-직접-호출하지-않는-네이티브-클라이언트) · [Linux 설치](#linux-로컬-설치)
 
 ## 우리가 지키는 세 가지 원칙
 
@@ -34,6 +34,26 @@ cargo test --frozen -p cataly-core -p cataly-protocol -p cataly-host --tests
 패키지 간 의존성 규칙은 `python3 scripts/check-boundaries.py`로 별도 검사합니다.
 
 `offline_review`는 임시 폴더에서 한글과 CRLF가 포함된 파일의 기준선을 잡고, 변경분과 수정 요청에 들어갈 원문을 따로 확인합니다. 링크 접근을 거절하고, 파일을 다시 바꾸면 검토 자료가 `Changed`로 거절되는지 확인합니다. `offline_recovery`는 임시 영수증으로 미결 상태와 파일별 반영 결과를 읽습니다. 두 예제 모두 종료할 때 임시 폴더를 제거하며 개인 프로젝트를 수정하지 않습니다.
+
+### Mac 백엔드 패키지
+
+화면이 없는 **백엔드 전용** 묶음입니다. Apple Silicon은 `cataly-backend-aarch64-apple-darwin.tar.gz`, Intel은 `cataly-backend-x86_64-apple-darwin.tar.gz`를 사용하세요. 서로 다른 아키텍처의 파일을 섞지 마세요. Rosetta 실행은 검증 대상이 아닙니다.
+
+Apple Developer ID 서명과 공증이 없어 다운로드한 실행 파일을 macOS가 차단할 수 있습니다. Apple Silicon에서 링커가 만드는 임시 서명은 개발자 인증이 아닙니다. 차단되면 보안 설정을 낮추지 말고 아래 절차로 신뢰하는 소스에서 직접 빌드하세요. 이 패키지는 App Sandbox 배포 앱이 아닙니다.
+
+- 압축 파일과 옆의 `.sha256` 파일을 같은 폴더에 두고 `shasum -a 256 -c 파일명.tar.gz.sha256`으로 확인하세요. Finder에서 개인 홈 아래의 새 폴더에 풀고, 묶음 안에서 `shasum -a 256 -c SHA256SUMS`로 각 파일을 확인할 수 있습니다. 체크섬은 손상 여부를 알려 줄 뿐 제작자를 인증하지 않습니다.
+- `./cataly-host capabilities --schema 3`으로 지원하는 연결과 요청 이름을 조회하세요. 화면에는 이 호스트의 절대 경로를 지정합니다. 파일 검토와 복구에는 OMP나 모델이 필요 없습니다.
+- 로컬 대화는 `local_chat`으로 실행합니다. [로컬 AI 연결](#mac에서-로컬-ai에-질문하거나-변경분-검토-요청하기-선택) 예제에서 클라이언트와 호스트 경로만 `./local_chat`과 `"$PWD/cataly-host"`로 바꾸세요. `macos-local` 기능은 포함하지만 OMP·네이티브 모듈·모델은 동봉하지 않습니다.
+- 업데이트할 때는 실행 중인 파일을 바꾸지 말고 새 폴더에 푼 다음 호스트를 종료하고 경로를 전환하세요. 기존 기록 폴더는 그대로 사용합니다.
+
+**패키지 만들기:** 해당 아키텍처의 Mac에서 Xcode Command Line Tools, Rust, Python 3.9 이상, 신뢰하는 OMP와 아키텍처에 맞는 네이티브 모듈을 준비하세요. 아래에서 마지막 인수는 테스트용 OMP 실행 파일입니다. 기록이나 실제 모델 서버를 지정하지 않습니다. 패키지에 넣을 Rust 표준 라이브러리의 저작권 고지(`COPYRIGHT-library.html`)가 설치된 도구 체인이 필요합니다.
+
+```sh
+cargo fetch --locked --target "$(rustc -vV | awk '/^host:/ {print $2}')"
+./scripts/check-macos.sh --package "$HOME/Cataly-Release-$(uname -m)" /absolute/omp
+```
+
+기본 빌드 검증 후 실제 압축을 푼 호스트와 터미널 클라이언트로 IPC·복구·로컬 응답기와의 대화를 검사합니다. 모두 통과해야 새 출력 폴더에 압축 파일과 체크섬을 만듭니다. 기존 출력 경로는 덮어쓰지 않습니다. GitHub에 자동 게시하지 않습니다.
 
 ### Mac에서 프론트 개발 시작하기
 

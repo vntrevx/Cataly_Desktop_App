@@ -17,12 +17,17 @@ const OTHER: &str = if cfg!(target_arch = "aarch64") {
 const ADDON: &[u8] = b"cataly inert natives fixture\n";
 
 #[cfg(test)]
+#[path = "support/host_path.rs"]
+mod host_path;
+
+#[cfg(test)]
 mod tests {
-    use super::CANARY;
+    use super::{CANARY, host_path::test_host};
     use cataly_protocol::{
         Connection, Deadline, Fault, HostLaunch, HostRole, Reply, Request, SessionInfo,
         SessionPhase, SpawnedHost, read_session_change,
     };
+    use std::borrow::Cow;
     use std::fs::{self, Permissions};
     use std::io::{ErrorKind, Read};
     use std::os::fd::OwnedFd;
@@ -36,9 +41,10 @@ mod tests {
     use std::time::{Duration, Instant};
 
     fn host() -> PathBuf {
-        Path::new(env!("CARGO_BIN_EXE_cataly-host"))
-            .canonicalize()
-            .unwrap()
+        match test_host() {
+            Cow::Borrowed(cargo_host) => cargo_host.canonicalize().unwrap(),
+            Cow::Owned(installed) => installed,
+        }
     }
 
     fn exchange(engine: &Path, request: Request) -> Reply {

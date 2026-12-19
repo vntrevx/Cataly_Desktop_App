@@ -9,13 +9,20 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use serde_json::{Value, json};
 use std::fs::{self, Permissions};
 use std::io::{ErrorKind, Read, Write};
-use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-const HOST: &str = env!("CARGO_BIN_EXE_cataly-host");
+#[path = "support/host_path.rs"]
+mod host_path;
+use host_path::{installed_host, test_host};
+
 const GUARD: &str = "/usr/bin/sandbox-exec";
 const INERT: &str = "/usr/bin/false";
 const MODEL: &str = "synthetic";
@@ -50,6 +57,12 @@ fn call(client: &mut Connection, request: Request) -> Reply {
     client.call(request).expect("Local IPC transport failed")
 }
 
+fn loopback_listener() -> TcpListener {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    listener
+}
+
 fn no_post(listener: &TcpListener) {
     assert!(
         matches!(listener.accept(), Err(e) if e.kind() == ErrorKind::WouldBlock),
@@ -70,6 +83,15 @@ impl Consent {
             input: input.into(),
         }
     }
+
+    fn receipt(&self, revision: Option<u64>, end: End) -> Receipt<'_> {
+        Receipt {
+            session: &self.session,
+            bundle: self.bundle,
+            revision,
+            end,
+        }
+    }
 }
 
 struct Local {
@@ -79,11 +101,9 @@ struct Local {
 
 impl Local {
     fn start(engine: &Path, records: &Path) -> Self {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        listener.set_nonblocking(true).unwrap();
         let mut local = Self {
             host: None,
-            listener,
+            listener: loopback_listener(),
         };
         local.launch(engine, records);
         local
@@ -101,7 +121,7 @@ impl Local {
             keep_history: false,
             standby: false,
         }
-        .spawn(Path::new(HOST))
+        .spawn(test_host().as_ref())
         .unwrap();
         let host = self.host.insert(host);
         let caps = host.connection.negotiate().unwrap();
@@ -408,9 +428,13 @@ fn receive_post<T>(
         filled += size;
         let mut headers = [httparse::EMPTY_HEADER; 32];
         let mut request = httparse::Request::new(&mut headers);
-        if let httparse::Status::Complete(head) = request.parse(&buf[..filled]).unwrap() {
-            assert_eq!(request.method, Some("POST"));
-            assert_eq!(request.path, Some("/v1/chat/completions"));
+        let status = request.parse(&buf[..filled]).expect("invalid HTTP header");
+        if let httparse::Status::Complete(head) = status {
+            assert!(request.method == Some("POST"), "expected POST");
+            assert!(
+                request.path == Some("/v1/chat/completions"),
+                "unexpected provider path"
+            );
             let mut length = None;
             for header in request.headers {
                 assert!(!header.name.eq_ignore_ascii_case("authorization"));
@@ -432,8 +456,8 @@ fn receive_post<T>(
         filled += size;
     }
     let body: Value = serde_json::from_slice(&buf[head..]).unwrap();
-    assert_eq!(body["model"], MODEL);
-    assert_eq!(body["stream"], Value::Bool(true));
+    assert!(body["model"] == MODEL, "unexpected provider model");
+    assert!(body["stream"] == Value::Bool(true), "expected streaming");
     assert!(body.get("tools").is_none());
     assert_eq!(
         buf[head..]
@@ -448,10 +472,10 @@ fn receive_post<T>(
     );
     let messages = body["messages"].as_array().unwrap();
     assert_eq!(messages.len(), expected.len() + 1);
-    assert_eq!(messages[0]["role"], "system");
+    assert!(messages[0]["role"] == "system", "expected system message");
     let mut workspace = None;
     for (message, (role, approved)) in messages[1..].iter().zip(expected) {
-        assert_eq!(message["role"], *role);
+        assert!(message["role"] == *role, "unexpected provider message role");
         let actual = match &message["content"] {
             Value::String(text) => text,
             Value::Array(parts) => {
@@ -465,15 +489,18 @@ fn receive_post<T>(
                         let path = path
                         .strip_suffix("'. Do not repeat this information in your reply.\n</system-reminder>")
                         .expect("invalid OMP workspace reminder");
-                        assert_eq!(path, *workspace.get_or_insert(path));
+                        assert!(path == *workspace.get_or_insert(path), "workspace changed");
                         text_part(part)
                     }
-                    _ => panic!("unexpected provider message parts: {parts:?}"),
+                    _ => panic!("unexpected provider message parts"),
                 }
             }
-            other => panic!("unexpected provider message content: {other:?}"),
+            _ => panic!("unexpected provider message content"),
         };
-        assert_eq!(actual, *approved);
+        assert!(
+            actual == *approved,
+            "provider message differs from approved text"
+        );
     }
 
     (
@@ -483,7 +510,7 @@ fn receive_post<T>(
 }
 
 fn text_part(part: &Value) -> &str {
-    assert_eq!(part["type"], "text");
+    assert!(part["type"] == "text", "expected a textual part");
     part["text"].as_str().unwrap()
 }
 
@@ -523,23 +550,49 @@ enum End {
 }
 
 struct Receipt<'a> {
-    consent: &'a Consent,
+    session: &'a str,
+    bundle: [u8; 32],
     revision: Option<u64>,
     end: End,
 }
 
 fn recover(records: &Path, expected: &[Receipt<'_>]) -> Vec<RecoveryRecord> {
+    inspect_recovery(records, |reader, rows| {
+        assert_receipts(reader, records, rows, expected);
+    })
+}
+
+fn inspect_recovery(
+    records: &Path,
+    inspect: impl FnOnce(&mut Connection, &[RecoveryRecord]),
+) -> Vec<RecoveryRecord> {
     let mut reader = HostLaunch::Recovery { records }
-        .spawn(Path::new(HOST))
+        .spawn(test_host().as_ref())
         .unwrap();
-    let reply = call(&mut reader.connection, Request::Recovery);
-    let Reply::Recovery(rows) = reply else {
-        panic!("missing reopened receipt inventory: {reply:?}");
-    };
-    assert_eq!(rows.len(), expected.len(), "{rows:?}");
+    let checked = catch_unwind(AssertUnwindSafe(|| {
+        let Reply::Recovery(rows) = call(&mut reader.connection, Request::Recovery) else {
+            panic!("missing reopened receipt inventory");
+        };
+        inspect(&mut reader.connection, &rows);
+        rows
+    }));
+    let status = reader.shutdown();
+    let rows = checked.unwrap_or_else(|panic| resume_unwind(panic));
+    assert!(status.unwrap().success());
+    rows
+}
+
+fn assert_receipts(
+    reader: &mut Connection,
+    records: &Path,
+    rows: &[RecoveryRecord],
+    expected: &[Receipt<'_>],
+) {
+    assert_eq!(rows.len(), expected.len());
     assert_eq!(fs::read_dir(records).unwrap().count(), expected.len());
     for Receipt {
-        consent,
+        session,
+        bundle,
         revision,
         end,
     } in expected
@@ -551,37 +604,37 @@ fn recover(records: &Path, expected: &[Receipt<'_>]) -> Vec<RecoveryRecord> {
             End::Unknown(cause) => (RecordState::Unknown, Some((true, false, Some(cause)))),
         };
         let row = RecoveryRecord {
-            session: consent.session.clone(),
+            session: (*session).into(),
             kind: RecordKind::Review,
             state,
             archived: false,
         };
         assert!(rows.contains(&row), "missing {row:?} in {rows:?}");
         let reply = call(
-            &mut reader.connection,
+            reader,
             Request::RecordDetail {
-                session: consent.session.clone(),
+                session: row.session.clone(),
                 kind: RecordKind::Review,
             },
         );
         let Reply::RecordDetail(detail) = reply else {
-            panic!("missing reopened receipt evidence: {reply:?}");
+            panic!("missing reopened receipt evidence");
         };
         assert_eq!(detail.record, row);
         let RecordEvidence::Review {
             revision: recovered_revision,
-            bundle,
+            bundle: recovered_bundle,
             target,
             missing_from: None,
         } = detail.evidence
         else {
-            panic!("wrong receipt evidence: {:?}", detail.evidence);
+            panic!("wrong receipt evidence");
         };
-        assert_eq!(bundle, consent.bundle);
+        assert_eq!(recovered_bundle, *bundle);
         if let Some(revision) = revision {
             assert_eq!(recovered_revision, *revision);
         }
-        let path = records.join(format!("{}.review", consent.session));
+        let path = records.join(format!("{session}.review"));
         let meta = path.symlink_metadata().unwrap();
         assert!(meta.is_file());
         assert_eq!(meta.permissions().mode() & 0o7777, 0o600);
@@ -589,27 +642,26 @@ fn recover(records: &Path, expected: &[Receipt<'_>]) -> Vec<RecoveryRecord> {
         assert!(!raw.contains(PRIVATE));
         let mut lines = raw.lines();
         let start: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
-        assert_eq!(
-            start,
-            json!({
-                "session": consent.session, "revision": recovered_revision,
-                "bundle": bundle, "target": target
-            })
+        assert!(
+            start
+                == json!({
+                    "session": session, "revision": recovered_revision,
+                    "bundle": bundle, "target": target
+                }),
+            "unexpected receipt start fields"
         );
         if let Some((started, confirmed, cause)) = terminal {
             let end: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
-            assert_eq!(
-                end,
-                json!({
-                    "session": consent.session, "started": started,
+            assert!(
+                end == json!({
+                    "session": session, "started": started,
                     "cause": cause, "confirmed": confirmed
-                })
+                }),
+                "unexpected terminal receipt fields"
             );
         }
         assert!(lines.next().is_none());
     }
-    assert!(reader.shutdown().unwrap().success());
-    rows
 }
 
 #[test]
@@ -675,11 +727,7 @@ fn macos_local_failed_start_recovers_as_not_sent() {
     local.finish();
     recover(
         &path,
-        &[Receipt {
-            consent: &consent,
-            revision: None,
-            end: End::NotSent(turn.cause.unwrap()),
-        }],
+        &[consent.receipt(None, End::NotSent(turn.cause.unwrap()))],
     );
 }
 
@@ -757,21 +805,9 @@ fn macos_local_live_omp() {
     recover(
         &records_path,
         &[
-            Receipt {
-                consent: &first,
-                revision: None,
-                end: End::Confirmed,
-            },
-            Receipt {
-                consent: &next,
-                revision: None,
-                end: End::Confirmed,
-            },
-            Receipt {
-                consent: &review,
-                revision: Some(revision),
-                end: End::Confirmed,
-            },
+            first.receipt(None, End::Confirmed),
+            next.receipt(None, End::Confirmed),
+            review.receipt(Some(revision), End::Confirmed),
         ],
     );
 }
@@ -801,14 +837,7 @@ fn macos_local_controller_loss_does_not_replay() {
 
     let receipt = path.join(format!("{}.review", interrupted.session));
     let saved = fs::read(&receipt).unwrap();
-    let evidence = recover(
-        &path,
-        &[Receipt {
-            consent: &interrupted,
-            revision: None,
-            end: End::Pending,
-        }],
-    );
+    let evidence = recover(&path, &[interrupted.receipt(None, End::Pending)]);
 
     // Keep the same listener and records directory so an automatic resend
     // or a new authorization would have to cross the same observed boundary.
@@ -925,18 +954,202 @@ fn macos_local_cancel_is_scoped() {
     recover(
         &path,
         &[
-            Receipt {
-                consent: &stop,
-                revision: None,
-                end: End::Unknown(cause),
-            },
-            Receipt {
-                consent: &keep,
-                revision: None,
-                end: End::Confirmed,
-            },
+            stop.receipt(None, End::Unknown(cause)),
+            keep.receipt(None, End::Confirmed),
         ],
     );
+}
+
+// Only the readiness/continue byte leaves the driver; the terminal text and
+// its one-shot phrase stay in the PTY. Closing the control socket aborts a
+// driver waiting for either terminal output or permission to type.
+const TERMINAL_DRIVER: &str = r#"
+import os, pty, re, select, subprocess, sys, termios, time
+
+limit, question, answer, destination, *command = sys.argv[1:]
+question, answer, destination = (text.encode("utf-8") for text in (question, answer, destination))
+deadline = time.monotonic() + float(limit)
+prompt = b"Question (Enter to end): "
+master, slave = pty.openpty()
+client = None
+stage = "launch"
+
+def remaining():
+    return max(0, deadline - time.monotonic())
+
+def readable(*fds):
+    ready, _, _ = select.select(fds, [], [], remaining())
+    if not ready:
+        raise TimeoutError
+    return ready
+
+screen = bytearray()
+
+def expect(pattern):
+    while remaining():
+        match = re.search(pattern, screen)
+        if match:
+            captured = match.group(1) if match.lastindex else None
+            del screen[:match.end()]
+            return captured
+        if 0 in readable(0, master):
+            raise RuntimeError
+        data = os.read(master, 4096)
+        if not data or len(screen) + len(data) > 16384:
+            raise RuntimeError
+        screen.extend(data)
+    raise TimeoutError
+
+def type_line(text):
+    if os.write(master, text + b"\n") != len(text) + 1:
+        raise RuntimeError
+
+try:
+    settings = termios.tcgetattr(slave)
+    settings[3] &= ~termios.ECHO
+    termios.tcsetattr(slave, termios.TCSANOW, settings)
+    client = subprocess.Popen(command, stdin=slave, stdout=slave, stderr=slave, env={})
+    os.close(slave)
+    slave = None
+    stage = "question prompt"
+    expect(re.escape(prompt))
+    type_line(question)
+    stage = "approval prompt"
+    expect(re.escape(b'Question: "' + question + b'"\r\n'))
+    expect(re.escape(b'Destination: "' + destination))
+    phrase = expect(rb"Type (CHAT-ONCE [0-9a-f]{8}) to send once, or Enter to decline\.\r\n> ")
+    os.write(1, b"+")
+    readable(0)
+    if os.read(0, 1) != b"+":
+        raise RuntimeError
+    type_line(phrase)
+    stage = "confirmed answer"
+    expect(re.escape(b'Answer: "' + answer + b'"\r\n'))
+    expect(re.escape(prompt))
+    type_line(b"")
+    stage = "clean client exit"
+    if client.wait(timeout=remaining()) != 0:
+        raise RuntimeError
+except (OSError, RuntimeError, subprocess.TimeoutExpired):
+    sys.exit("packaged terminal failed at " + stage)
+finally:
+    os.close(master)
+    if slave is not None:
+        os.close(slave)
+    if client is not None and client.poll() is None:
+        client.kill()
+        client.wait()
+"#;
+
+struct TerminalDriver {
+    child: Child,
+    control: UnixStream,
+}
+
+impl Drop for TerminalDriver {
+    fn drop(&mut self) {
+        let _ = self.control.shutdown(Shutdown::Both);
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+#[ignore = "requires an installed backend, Python 3 and trusted native OMP via CATALY_OMP"]
+fn macos_packaged_terminal_approves_once() {
+    const QUESTION: &str = "설치한 터미널의 질문입니다. test-private-terminal-question";
+    const ANSWER: &str = "설치한 터미널의 응답입니다. test-private-terminal-answer";
+
+    let host = installed_host().expect("set CATALY_TEST_MACOS_HOST to the installed host");
+    let client = host.with_file_name("local_chat");
+    trusted_executable(&client).expect("missing or untrusted installed local_chat");
+    let engine = real_omp();
+    let records = private_dir();
+    let path = records.path().canonicalize().unwrap();
+    let listener = loopback_listener();
+    let address = listener.local_addr().unwrap();
+    let (control, driver) = UnixStream::pair().unwrap();
+    let deadline = Instant::now() + TURN_TIMEOUT;
+    let child = Command::new("python3")
+        .args(["-I", "-S", "-c", TERMINAL_DRIVER])
+        .args([
+            TURN_TIMEOUT.as_secs().to_string(),
+            QUESTION.into(),
+            ANSWER.into(),
+            format!("{address} · {MODEL} ·"),
+        ])
+        .arg(client)
+        .arg(host)
+        .arg(GUARD)
+        .arg(engine)
+        .arg(address.port().to_string())
+        .arg(MODEL)
+        .arg(&path)
+        .stdin(Stdio::from(OwnedFd::from(driver.try_clone().unwrap())))
+        .stdout(Stdio::from(OwnedFd::from(driver)))
+        .spawn()
+        .expect("could not start the Python 3 PTY driver");
+    let mut terminal = TerminalDriver { child, control };
+
+    terminal
+        .control
+        .set_read_timeout(Some(remaining(deadline)))
+        .unwrap();
+    let mut ready = [0];
+    terminal
+        .control
+        .read_exact(&mut ready)
+        .expect("terminal did not reach approval");
+    assert_eq!(ready, *b"+");
+    no_post(&listener);
+    terminal
+        .control
+        .set_write_timeout(Some(remaining(deadline)))
+        .unwrap();
+    terminal.control.write_all(b"+").unwrap();
+
+    let mut fds = [
+        PollFd::new(&listener, PollFlags::IN),
+        PollFd::new(&terminal.control, PollFlags::IN),
+    ];
+    let timeout = Timespec::try_from(remaining(deadline)).unwrap();
+    assert!(
+        poll(&mut fds, Some(&timeout)).unwrap() > 0,
+        "no terminal POST"
+    );
+    assert!(
+        fds[1].revents().is_empty(),
+        "terminal stopped before its POST"
+    );
+    let (mut stream, peer) = listener.accept().unwrap();
+    assert_eq!(peer.ip(), Ipv4Addr::LOCALHOST);
+    stream.set_nonblocking(false).unwrap();
+    let io = deadline.min(Instant::now() + IO_TIMEOUT);
+    let (_, scratch) = receive_post(&mut stream, &[("user", QUESTION)], io, Scratch::validate);
+    send_answer(&mut stream, ANSWER, io);
+    assert_closed(&mut stream, io);
+    assert!(
+        terminal.child.wait().unwrap().success(),
+        "terminal did not complete"
+    );
+    no_post(&listener);
+    scratch.await_removal(Instant::now() + IO_TIMEOUT);
+
+    inspect_recovery(&path, |reader, rows| {
+        let [row] = rows else {
+            panic!("the terminal must leave exactly one receipt");
+        };
+        assert_receipts(
+            reader,
+            &path,
+            rows,
+            &[Receipt {
+                session: &row.session,
+                bundle: review_digest(QUESTION.as_bytes()),
+                revision: None,
+                end: End::Confirmed,
+            }],
+        );
+    });
 }
 
 struct Scratch {
@@ -955,7 +1168,10 @@ impl Scratch {
         // OMP may spell the system temporary directory as /tmp. Compare
         // text exactly, then observe only the independently constructed path.
         let spelling = workspace.strip_prefix("/private").unwrap_or(workspace);
-        assert_eq!(spelling, format!("/tmp/{label}/workspace"));
+        assert!(
+            spelling == format!("/tmp/{label}/workspace"),
+            "unexpected OMP workspace location"
+        );
         let home = Path::new("/private/tmp").join(label);
         let metadata = home.symlink_metadata().unwrap();
         assert!(metadata.is_dir());

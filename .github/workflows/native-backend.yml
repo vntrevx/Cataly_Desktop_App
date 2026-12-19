@@ -71,7 +71,7 @@ jobs:
           import sys
 
           gate = subprocess.run(
-              ["./scripts/check-macos.sh", "--local", sys.argv[1]],
+              ["./scripts/check-macos.sh", "--package", sys.argv[1] + ".release", sys.argv[1]],
               stdin=subprocess.DEVNULL, close_fds=True,
           )
           sys.exit(gate.returncode)

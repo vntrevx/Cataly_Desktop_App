@@ -1,23 +1,37 @@
 #!/bin/sh
-# Run the offline backend gate from an installed, native macOS toolchain.
+# Validate on a native Mac, optionally exporting the tested backend archive.
 set -eu
 
 fail() { printf '%s\n' "$*" >&2; exit 1; }
+usage() { fail "Usage: $0 [--probe|--probe-bundled|--local [/absolute/omp]] | --package /absolute/new-directory /absolute/omp"; }
+unset CATALY_TEST_MACOS_HOST
 feature=
 engine=
+output=
 live=no
 case ${1:-} in
     --probe) feature=macos-probe ;;
     --probe-bundled) feature=macos-bundled-omp ;;
     --local) feature=macos-local ;;
+    --package)
+        [ "$#" -eq 3 ] || usage
+        case $2 in /*) output=$2 ;; *) usage ;; esac
+        case $3 in /*) engine=$3 ;; *) usage ;; esac
+        while [ "$output" != "${output%/}" ]; do output=${output%/}; done
+        if [ -z "$output" ] || [ -e "$output" ] || [ -L "$output" ] || [ ! -d "${output%/*}/" ]; then
+            fail 'Package destination must be a new directory in an existing parent.'
+        fi
+        feature=macos-local
+        shift 3
+        ;;
 esac
-if [ -n "$feature" ]; then
+if [ -n "$feature" ] && [ -z "$output" ]; then
     shift
     case ${1:-} in
         /*) engine=$1; shift ;;
     esac
 fi
-[ "$#" -eq 0 ] || fail "Usage: $0 [--probe|--probe-bundled|--local [/absolute/omp]]"
+[ "$#" -eq 0 ] || usage
 [ "$(/usr/bin/uname -s)" = Darwin ] || fail 'This gate requires native macOS.'
 [ "$(/usr/bin/id -u)" != 0 ] || fail 'Run as an unprivileged developer account.'
 
@@ -151,8 +165,33 @@ require_passed \
 
 cargo_native build -p cataly-host --bin cataly-host --example offline_review --example offline_recovery
 built=$CARGO_TARGET_DIR/$native/debug
-"$built/examples/offline_review" "$built/cataly-host"
-"$built/examples/offline_recovery" "$built/cataly-host"
+offline_examples() {
+    (cd / && /usr/bin/env -i "$built/examples/offline_review" "$1" &&
+        /usr/bin/env -i "$built/examples/offline_recovery" "$1")
+}
+host=$built/cataly-host
+chat=$built/examples/local_chat
+offline_examples "$host"
+
+if [ -n "$output" ]; then
+    bundle=cataly-backend-$native
+    python3 scripts/package-macos.py "$native" "$scratch"
+    installed="$scratch/Install Root 한글/$bundle"
+    host=$installed/cataly-host
+    chat=$installed/local_chat
+    offline_examples "$host"
+    # Prove the independent wire harness does not silently test Cargo's
+    # debug binary when asked to run the extracted release host.
+    export CATALY_TEST_MACOS_HOST=/usr/bin/false
+    if cargo_native test -p cataly-host --features macos-local --test native_wire -- \
+            --exact files_v2_native_client --format pretty --color never >"$report" 2>&1 ||
+        ! /usr/bin/grep -Fxq 'test files_v2_native_client ... FAILED' "$report"; then
+        fail 'Could not prove the installed host selection.'
+    fi
+    export CATALY_TEST_MACOS_HOST="$host"
+    printf 'Testing extracted release binaries (%s).\n' "$native"
+fi
+
 if [ -n "$feature" ]; then
     run_tests -p cataly-host --features "$feature" --bin cataly-host \
         --test host_launch --test desktop --test native_wire --test macos_probe --test capabilities
@@ -169,8 +208,10 @@ if [ -n "$feature" ]; then
         probe::sessions::changes::tests::collapses_rearms_and_disables \
         probe::sessions::changes::tests::full_socket_disables_hints_without_waiting \
         probe::sessions::end_tests::losing_one_engine_keeps_the_other_rows_decodable \
+        files_v2_native_client recovery_v2_native_client \
         bare_discovery_preserves_schema_one_bytes \
         schema_two_adds_only_static_limits_and_diagnostic_policies \
+        schema_three_adds_request_decoder_tags_to_schema_two \
         discovery_rejects_invalid_schema_and_extra_arguments \
         the_launcher_refuses_every_role_and_receipt_discovery_omits \
         probe::darwin::tests::profile_refuses_network_fork_and_outside_files_in_a_real_child \
@@ -208,16 +249,18 @@ if [ -n "$feature" ]; then
         require_passed \
             connection::tests::macos_local_refuses_standby_before_reading_an_opening \
             connection::tests::macos_local_rejects_invalid_channel_capabilities
-        cargo_native build -p cataly-host --features macos-local --bin cataly-host --example local_chat
+        if [ -z "$output" ]; then
+            cargo_native build -p cataly-host --features macos-local --bin cataly-host --example local_chat
+        fi
         run_tests -p cataly-host --features macos-local --test macos_local
         require_passed macos_local_denials_leave_no_request_or_receipt \
             macos_local_failed_start_recovers_as_not_sent
         # Exercise the actual terminal path, not just the protocol. Decline
         # without a model installed; neither a POST nor a receipt is allowed.
-        python3 - "$built" "$scratch" <<'PY'
+        python3 - "$chat" "$host" "$scratch" <<'PY'
 import os, pathlib, pty, select, socket, subprocess, sys
 
-built, scratch = map(pathlib.Path, sys.argv[1:])
+chat, host, scratch = map(pathlib.Path, sys.argv[1:])
 records = scratch / "declined"
 records.mkdir(mode=0o700)
 with socket.socket() as peer:
@@ -225,7 +268,7 @@ with socket.socket() as peer:
     peer.listen()
     master, slave = pty.openpty()
     os.write(master, b"synthetic question\n\n\n")
-    subprocess.run([built / "examples/local_chat", built / "cataly-host",
+    subprocess.run([chat, host,
                     "/usr/bin/sandbox-exec", "/usr/bin/false", str(peer.getsockname()[1]),
                     "synthetic", records], stdin=slave, stdout=slave, check=True, timeout=15)
     screen = bytearray()
@@ -245,16 +288,36 @@ PY
         /bin/cat "$report"
         require_passed tests::macos_engine_check_live_omp
         if [ "$feature" = macos-local ]; then
+            set -- macos_local_live_omp macos_local_controller_loss_does_not_replay macos_local_cancel_is_scoped
+            if [ -n "$output" ]; then
+                set -- "$@" macos_packaged_terminal_approves_once
+            fi
             cargo_native test -p cataly-host --features macos-local --test macos_local -- \
-                --ignored --exact macos_local_live_omp macos_local_controller_loss_does_not_replay \
-                macos_local_cancel_is_scoped \
-                --format pretty --color never > "$report" ||
+                --ignored --exact "$@" --format pretty --color never > "$report" ||
                 { /bin/cat "$report" >&2; fail 'Confined local OMP turn failed.'; }
             /bin/cat "$report"
-            require_passed macos_local_live_omp macos_local_controller_loss_does_not_replay \
-                macos_local_cancel_is_scoped
+            require_passed "$@"
         fi
         live=yes
     fi
+fi
+if [ -n "$output" ]; then
+    probe_cli() {
+        if ! (cd / && /usr/bin/env -i "$host" "$1" "$engine") > "$report" 2>"$scratch/stderr" ||
+            [ -s "$scratch/stderr" ] || ! printf '%s\n' "$2" | /usr/bin/cmp -s - "$report"; then
+            fail "Installed $1 failed."
+        fi
+    }
+    probe_cli probe 'rpc-ui=verified session=ephemeral idle=true shutdown=confirmed'
+    probe_cli probe-setup 'rpc-ui=verified setup=acknowledged prompt=not-sent shutdown=confirmed'
+    # Nothing is exported until the installed host and client both passed.
+    # Never replace a prior release, even if it appeared during the tests.
+    (cd "$installed" && /usr/bin/shasum -a 256 -c SHA256SUMS)
+    archive=$bundle.tar.gz
+    /bin/mkdir "$output"
+    /bin/cp -n "$scratch/package/$archive" "$scratch/package/$archive.sha256" "$output/"
+    (cd "$output" && /usr/bin/shasum -a 256 -c "$archive.sha256" &&
+        /usr/bin/cmp -s "$archive" "$scratch/package/$archive")
+    printf 'Verified macOS backend package: %s (%s bytes).\n' "$archive" "$(/usr/bin/stat -f %z "$output/$archive")"
 fi
 printf 'Passed native macOS backend gate (%s, feature=%s, live=%s).\n' "$native" "${feature:-default}" "$live"

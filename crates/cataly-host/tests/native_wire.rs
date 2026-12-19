@@ -25,6 +25,10 @@ use std::{
     time::Duration,
 };
 
+#[path = "support/host_path.rs"]
+mod host_path;
+use host_path::test_host;
+
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Step<'a> {
@@ -82,7 +86,7 @@ fn start_host(role: &str, root: &Path) -> (UnixStream, Child) {
 }
 
 fn start_host_on(role: &str, root: &Path, peer: UnixStream) -> Child {
-    let mut host = Command::new(env!("CARGO_BIN_EXE_cataly-host"));
+    let mut host = Command::new(test_host().as_os_str());
     host.env_clear().current_dir("/").args(["connect", role]);
     if matches!(role, "engine" | "recovery") {
         host.arg(root);
@@ -523,7 +527,7 @@ fn workspace_v2_native_client_failed_session_with_hints() {
     let (mut client, peer) = control();
     let (mut hints, output) = UnixStream::pair().unwrap();
     hints.set_read_timeout(BUDGET).unwrap();
-    let child = Command::new(env!("CARGO_BIN_EXE_cataly-host"))
+    let child = Command::new(test_host().as_os_str())
         .env_clear()
         .current_dir("/")
         .args(["connect", "workspace", engine])
