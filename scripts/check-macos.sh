@@ -244,6 +244,7 @@ PY
         /bin/cat "$report"
         require_passed tests::macos_engine_check_live_omp
         if [ "$feature" = macos-local ]; then
+            export CATALY_NATIVE_STAGE=1
             cargo_native test -p cataly-host --features macos-local --test macos_local -- \
                 --ignored --exact macos_local_live_omp macos_local_controller_loss_does_not_replay \
                 macos_local_cancel_is_scoped \

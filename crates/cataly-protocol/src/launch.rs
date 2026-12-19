@@ -258,6 +258,13 @@ impl HostLaunch<'_> {
         }
         let (hints, output) = channel(role.uses_hints())?;
         let (standby, error) = channel(matches!(self, Self::Local { standby: true, .. }))?;
+        #[cfg(all(target_os = "macos", feature = "macos-local", debug_assertions))]
+        let error = if role == HostRole::Local && std::env::var_os("CATALY_NATIVE_STAGE").is_some()
+        {
+            Stdio::inherit()
+        } else {
+            error
+        };
         let budget = Duration::from_secs(if role == HostRole::Engine { 14 } else { 5 });
         let connection =
             Connection::new(socket, role, budget).with_channels(hints.is_some(), standby.is_some());

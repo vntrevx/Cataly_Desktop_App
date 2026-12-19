@@ -187,6 +187,20 @@ impl<'a> Message<'a> {
         };
         let reminder: TextPart<'_> = object(reminder)?;
         let approved: TextPart<'_> = object(approved)?;
+        #[cfg(all(target_os = "macos", debug_assertions))]
+        eprintln!(
+            "native stage: reminder parsed={} today={} cwd={} private={} short={} home={} ends={} suffix={}",
+            reminder_workspace(&reminder.text).is_some(),
+            reminder.text.starts_with("<system-reminder>\nToday: "),
+            reminder.text.contains("; current working directory: '"),
+            reminder.text.contains("'/private/tmp/cataly-probe-"),
+            reminder.text.contains("'/tmp/cataly-probe-"),
+            reminder.text.contains("'~/workspace'"),
+            reminder.text.contains("/workspace'"),
+            reminder
+                .text
+                .ends_with("'. Do not repeat this information in your reply.\n</system-reminder>")
+        );
         if reminder.kind != "text" || approved.kind != "text" || !matches(&reminder.text) {
             return Err(Failure::Denied);
         }
@@ -360,6 +374,8 @@ pub(super) fn validate(
         return Err(Failure::Denied);
     }
 
+    #[cfg(all(target_os = "macos", debug_assertions))]
+    eprintln!("native stage: matched route and options");
     let prior = history.as_ref().map_or(0, |h| h.stamps.len());
     #[cfg(target_os = "linux")]
     if prior != 0 && !matches!(mode, Operation::Normal) {
@@ -382,7 +398,13 @@ pub(super) fn validate(
     let current = payload.messages[prior.max(1)];
     let user: Message<'_> = object(current)?;
     if user.user_text(prior == 0, |r| {
-        reminder_workspace(r).is_some_and(|s| workspace.as_os_str() == s)
+        let exact = reminder_workspace(r).is_some_and(|s| workspace.as_os_str() == s);
+        #[cfg(all(target_os = "macos", debug_assertions))]
+        eprintln!(
+            "native stage: exact workspace={exact} contains={}",
+            workspace.to_str().is_some_and(|p| r.contains(p))
+        );
+        exact
     })? != text
     {
         return Err(Failure::Denied);
