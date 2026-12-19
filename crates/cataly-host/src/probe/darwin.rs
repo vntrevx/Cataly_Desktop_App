@@ -412,7 +412,14 @@ mod tests {
         }
         let home = std::env::current_dir().unwrap();
         private_home(&home).unwrap();
-        confinement(&home, &std::env::current_exe().unwrap()).unwrap();
+        // Exercise the same post-Seatbelt preflight as diagnostic-exec,
+        // not merely the network and filesystem controls that follow it.
+        let extra = extra_fds().expect("read confined descriptor table");
+        assert!(extra.is_empty(), "unexpected descriptors: {extra:?}");
+        let executable = host().expect("revalidate confined host");
+        let natives = bind(Path::new("/usr/bin/true"), &home).expect("revalidate confined engine");
+        assert!(natives.is_none());
+        confinement(&home, &executable).unwrap();
         // A readable root descriptor must not grant access to its children.
         use rustix::fs::{Mode, OFlags, openat};
         let root = File::open("/").unwrap();
