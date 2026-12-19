@@ -76,7 +76,11 @@ jobs:
             match($0, /deny\([0-9]+\) [a-zA-Z0-9_-]+/) {
               op = substr($0, RSTART, RLENGTH)
               category = "other"
-              if (/ \/usr\/lib\//) category = "library"
+              if (/file-read-data \/[[:space:]]*$/) category = "root-directory"
+              else if (/file-read-data <private>/) category = "redacted"
+              else if (/ \/usr\/lib\//) category = "library"
+              else if (/ \/private\/var\/db\/dyld/) category = "dyld-cache"
+              else if (/ \/private\/var\/db\//) category = "system-db"
               else if (/ \/System\//) category = "system"
               else if (/ \/private\/tmp\/cataly-probe-/) category = "scratch"
               else if (/ \/dev\//) category = "device"
