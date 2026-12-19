@@ -7,7 +7,6 @@ pub(super) mod hub;
 pub(super) mod local;
 #[cfg(any(target_os = "linux", feature = "macos-probe"))]
 mod memory;
-#[cfg(target_os = "linux")]
 pub(super) mod receipt;
 #[cfg(target_os = "linux")]
 mod review;
@@ -21,10 +20,6 @@ pub(super) mod setup;
 mod supervise;
 
 #[cfg(target_os = "macos")]
-mod receipt {
-    pub(super) mod storage;
-}
-#[cfg(target_os = "macos")]
 pub(super) mod local {
     mod apply_record;
     mod check {
@@ -35,8 +30,8 @@ pub(super) mod local {
     pub(crate) use apply_record::inspect_apply;
     pub(crate) use check::journal::inspect as inspect_check;
     pub(crate) use journal::{
-        inspect, inspect_records, record_detail, recover, recover_edits, recovery, review_source,
-        snapshot,
+        inspect, inspect_records, match_saved_edits, record_detail, recover, recover_edits,
+        recovery, review_source, snapshot,
     };
 }
 

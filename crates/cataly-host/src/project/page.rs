@@ -124,19 +124,41 @@ pub(super) fn whole_if_changed(
         return whole(file, total, limit).map(Some);
     }
     let mut scratch = [0; CHUNK];
-    for at in (0..same.len()).step_by(CHUNK) {
-        let read = &mut scratch[..CHUNK.min(same.len() - at)];
-        let end = at + read.len();
+    let Some(at) = first_changed_chunk(file, same, &mut scratch)? else {
+        return Ok(None);
+    };
+    let end = (at + CHUNK).min(same.len());
+    let mut buf = Vec::with_capacity(same.len());
+    buf.extend_from_slice(&same[..at]);
+    buf.extend_from_slice(&scratch[..end - at]);
+    buf.resize(same.len(), 0);
+    file.read_exact_at(&mut buf[end..], end as u64)
+        .map_err(|_| Fault::Changed)?;
+    validated(buf, None).map(Some)
+}
+
+// Callers pin the file and check its length and identity before and after
+// the read. Verification needs no new string, even for a late mismatch.
+pub(super) fn verify_bytes(file: &File, expected: &[u8]) -> Result<(), Fault> {
+    match first_changed_chunk(file, expected, &mut [0; CHUNK])? {
+        Some(_) => Err(Fault::Changed),
+        None => Ok(()),
+    }
+}
+
+// Keep the first differing block in scratch for callers capturing a new version.
+fn first_changed_chunk(
+    file: &File,
+    expected: &[u8],
+    scratch: &mut [u8; CHUNK],
+) -> Result<Option<usize>, Fault> {
+    for (i, part) in expected.chunks(CHUNK).enumerate() {
+        let at = i * CHUNK;
+        let read = &mut scratch[..part.len()];
         file.read_exact_at(read, at as u64)
             .map_err(|_| Fault::Changed)?;
-        if *read != same[at..end] {
-            let mut buf = Vec::with_capacity(same.len());
-            buf.extend_from_slice(&same[..at]);
-            buf.extend_from_slice(read);
-            buf.resize(same.len(), 0);
-            file.read_exact_at(&mut buf[end..], end as u64)
-                .map_err(|_| Fault::Changed)?;
-            return validated(buf, None).map(Some);
+        if read != part {
+            return Ok(Some(at));
         }
     }
     Ok(None)
@@ -370,6 +392,7 @@ mod tests {
             }
             assert_eq!(b.len(), n);
             assert_eq!(changed(&b, &b), Ok(None), "{n}");
+            assert_eq!(verify_bytes(&file(&b), &b), Ok(()), "{n}");
         }
         // ASCII lines ending in a short final chunk; each edit stays valid.
         let b = ("a".repeat(63) + "\n")
@@ -392,6 +415,7 @@ mod tests {
             }
             let text = String::from_utf8(now.clone()).unwrap();
             assert_eq!(changed(&b, &now), Ok(Some(text)), "{at:?}");
+            assert_eq!(verify_bytes(&file(&now), &b), Err(Fault::Changed), "{at:?}");
         }
         // Other sizes take the bounded whole read.
         let mut longer = b.clone();
@@ -404,6 +428,7 @@ mod tests {
         // A file shorter than its stated equal size cannot match.
         let short = whole_if_changed(&file(&b[..n - 1]), n as u64, n, &b);
         assert_eq!(short, Err(Fault::Changed));
+        assert_eq!(verify_bytes(&file(&b[..n - 1]), &b), Err(Fault::Changed));
     }
 
     #[test]

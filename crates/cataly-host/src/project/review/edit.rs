@@ -39,8 +39,7 @@ impl Project {
         if private(path) {
             return Err(Fault::Denied);
         }
-        let (version, _, before) = self.read_checked(path, 0, None, true)?;
-        Ok((version, before))
+        self.capture(path)
     }
 
     pub(crate) fn prepare_edit(

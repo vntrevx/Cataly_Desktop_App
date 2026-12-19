@@ -320,9 +320,7 @@ fn main() -> ExitCode {
         return project::review::cli(args.next(), args, Mode::Local(target));
     }
     let second = args.next();
-    #[cfg(target_os = "linux")]
-    let receipt = second.as_deref().map(std::path::Path::new);
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     if mode.as_deref() == Some("inspect-cancel".as_ref())
         && second.is_none()
         && let Some(path) = first.as_deref().map(std::path::Path::new)
@@ -336,6 +334,8 @@ fn main() -> ExitCode {
             }
         };
     }
+    #[cfg(target_os = "linux")]
+    let receipt = second.as_deref().map(std::path::Path::new);
     #[cfg(all(target_os = "macos", feature = "macos-probe"))]
     if mode.as_deref() == Some("diagnostic-exec".as_ref()) {
         if let (Some(engine), Some(session), None) = (
@@ -513,9 +513,9 @@ fn main() -> ExitCode {
             "       cataly-host probe /absolute/path/to/omp\n       cataly-host probe-setup /absolute/path/to/omp"
         );
         #[cfg(target_os = "linux")]
-        eprintln!(
-            "       cataly-host probe-cancel /absolute/path/to/omp [/private/new-receipt]\n       cataly-host inspect-cancel /private/receipt"
-        );
+        eprintln!("       cataly-host probe-cancel /absolute/path/to/omp [/private/new-receipt]");
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        eprintln!("       cataly-host inspect-cancel /private/receipt");
         return ExitCode::from(2);
     };
     let s = replay(io::stdin().lock(), session, request);

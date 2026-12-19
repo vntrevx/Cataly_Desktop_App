@@ -1,8 +1,10 @@
 //! The one edit exchange shared by a live turn and its archived receipt: the
 //! exact input structure, the answer parser and the proposal rendering. Text
-//! only; nothing here resolves a path or touches a project.
-use super::{bundle, check_rel, diff, private};
-use cataly_protocol::{Fault, MAX_REVIEW_FILES, MAX_TEXT, review_digest};
+//! only; nothing here resolves an archived path or reads a project file.
+use super::{Item, Project, bundle, check_rel, diff, private};
+use cataly_protocol::{
+    Fault, MAX_REVIEW_FILES, MAX_TEXT, SavedEditFile, SavedEditState, review_digest,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use std::{borrow::Cow, fmt::Write as _, io};
@@ -177,23 +179,105 @@ fn archived_input(text: &str) -> Result<Input<'_>, Fault> {
     Ok(input)
 }
 
-/// Renders an archived edit exchange as the proposal text its live turn
-/// displayed. Paths are labels only: nothing is resolved, read or granted.
-pub(crate) fn archived_edit(input: &str, revision: u64, answer: &str) -> Result<String, Fault> {
+/// An archived edit exchange as its live turn displayed it.
+struct Proposal<'i> {
+    sources: Vec<Source<'i>>,
+    /// `(source index, after)` in answer order, which is display order.
+    afters: Vec<(usize, String)>,
+    text: String,
+}
+
+fn archived_proposal<'i>(
+    input: &'i str,
+    revision: u64,
+    answer: &str,
+) -> Result<Proposal<'i>, Fault> {
     let input = archived_input(input)?;
     if input.revision != revision {
         return Err(Fault::Changed);
     }
-    let sources = &input.untrusted;
+    let sources = input.untrusted;
     let mut afters = Vec::with_capacity(sources.len());
     edits(answer, sources.len(), |index, after| {
         afters.push((index, after));
         Ok(())
     })?;
-    render(afters.iter().map(|(index, after)| {
+    let text = render(afters.iter().map(|(index, after)| {
         let source = &sources[*index];
         (&*source.path, &*source.text, after.as_str())
-    }))
+    }))?;
+    Ok(Proposal {
+        sources,
+        afters,
+        text,
+    })
+}
+
+/// Renders an archived edit exchange as the proposal text its live turn
+/// displayed. Paths are labels only: nothing is resolved, read or granted.
+pub(crate) fn archived_edit(input: &str, revision: u64, answer: &str) -> Result<String, Fault> {
+    archived_proposal(input, revision, answer).map(|proposal| proposal.text)
+}
+
+impl Project {
+    /// Classifies each edit of one archived proposal, in displayed order,
+    /// against only the original captures of this connection's existing
+    /// baseline: never a later comparison or the live project. `saved` runs
+    /// only for that baseline under the pinned root and yields the archived
+    /// `(input, revision, answer)`. Archived paths are matched by exact name
+    /// and never resolved; nothing is written, applied or granted.
+    pub(crate) fn match_saved_edits(
+        &self,
+        baseline: u64,
+        sha256: [u8; 32],
+        saved: impl FnOnce() -> Result<(String, u64, String), Fault>,
+    ) -> Result<Vec<SavedEditFile>, Fault> {
+        let items = &self
+            .review
+            .as_ref()
+            .filter(|r| r.baseline == baseline)
+            .ok_or(Fault::Changed)?
+            .items;
+        self.verify()?;
+        let (input, revision, answer) = saved()?;
+        let Proposal {
+            mut sources,
+            afters,
+            text,
+        } = archived_proposal(&input, revision, &answer)?;
+        if review_digest(text.as_bytes()) != sha256 {
+            return Err(Fault::Changed);
+        }
+        drop(text);
+        Ok(afters
+            .into_iter()
+            .map(|(index, after)| {
+                // `edits` uses each index at most once, so each path moves once.
+                let source = &mut sources[index];
+                let state = match items.iter().find(|item| item.path == *source.path) {
+                    None => SavedEditState::NotSelected,
+                    Some(Item {
+                        before: Err(fault), ..
+                    }) => SavedEditState::Unreadable(*fault),
+                    Some(Item {
+                        before: Ok(before), ..
+                    }) => {
+                        if *before == *source.text {
+                            SavedEditState::MatchesOriginal
+                        } else if *before == after {
+                            SavedEditState::MatchesProposal
+                        } else {
+                            SavedEditState::Different
+                        }
+                    }
+                };
+                SavedEditFile {
+                    path: std::mem::take(&mut source.path).into_owned(),
+                    state,
+                }
+            })
+            .collect())
+    }
 }
 
 #[cfg(test)]

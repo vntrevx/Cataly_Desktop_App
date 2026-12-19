@@ -4,7 +4,7 @@ use super::Change;
 use crate::project::{Project, proc_path, same, unchanged};
 use cataly_protocol::{ApplyStatus, Fault};
 use rustix::fs::{self, AtFlags, FileType, Mode, OFlags, RenameFlags, Stat};
-use std::{fs::File, io::Write, os::unix::fs::FileExt};
+use std::{fs::File, io::Write};
 
 fn regular(st: &Stat) -> bool {
     FileType::from_raw_mode(st.st_mode) == FileType::RegularFile
@@ -77,15 +77,7 @@ fn matches_file(
     if fs::flistxattr_query(file).map_err(|_| Fault::Unsupported)? != 0 {
         return Err(Fault::Unsupported);
     }
-    let mut block = [0; 8192];
-    for (i, part) in bytes.chunks(block.len()).enumerate() {
-        let offset = i * block.len();
-        file.read_exact_at(&mut block[..part.len()], offset as u64)
-            .map_err(|_| Fault::Changed)?;
-        if &block[..part.len()] != part {
-            return Err(Fault::Changed);
-        }
-    }
+    crate::project::page::verify_bytes(file, bytes)?;
     if !unchanged(&st, &stat(file)?) {
         return Err(Fault::Changed);
     }

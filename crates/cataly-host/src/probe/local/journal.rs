@@ -13,7 +13,8 @@ use super::history::{self, MAX_TURNS};
 use crate::probe::receipt::storage;
 #[cfg(target_os = "linux")]
 use crate::probe::receipt::storage::Pending;
-use cataly_protocol::{Fault, review_digest};
+use crate::project::Project;
+use cataly_protocol::{Fault, Reply, review_digest};
 use serde::{Deserialize, Serialize};
 use std::{
     io::{self, ErrorKind, Write},
@@ -343,13 +344,38 @@ pub(crate) fn recover(path: &Path) -> Result<String, Fault> {
 /// text its live preparation and answer rendered. No path is resolved, no
 /// project is opened and nothing confers apply authority.
 pub(crate) fn recover_edits(path: &Path) -> Result<String, Fault> {
+    let (input, revision, answer) = saved_edit(path)?;
+    crate::project::review::archived_edit(&input, revision, &answer)
+}
+
+/// Classifies a saved proposal, bound to the digest of its displayed diff,
+/// against the original captures of `project`'s existing `baseline`. A
+/// stale or absent baseline fails before the receipt is read; the archive
+/// paths are labels, never resolved, and nothing is applied or granted.
+pub(crate) fn match_saved_edits(
+    project: &Project,
+    path: String,
+    baseline: u64,
+    sha256: [u8; 32],
+) -> Result<Reply, Fault> {
+    let files = project.match_saved_edits(baseline, sha256, || saved_edit(Path::new(&path)))?;
+    Ok(Reply::SavedEditMatches {
+        path,
+        baseline,
+        sha256,
+        files,
+    })
+}
+
+/// The archived `(input, revision, answer)` of a confirmed single-turn receipt.
+fn saved_edit(path: &Path) -> Result<(String, u64, String), Fault> {
     let (archive, session) = selected(path)?;
     if archive.source.is_some() {
         return Err(Fault::Unsupported);
     }
     // The archive bytes are released before rendering.
     let (input, answer) = single_turn(&history_bytes(path)?, session, &archive.turn)?;
-    crate::project::review::archived_edit(&input, archive.revision, &answer)
+    Ok((input, archive.revision, answer))
 }
 
 /// Read-only review of the full conversation a selected receipt certifies.
@@ -507,7 +533,11 @@ mod tests {
             let id = if index == 0 { 0 } else { 3 + 5 * index } + offset;
             row["id"] = json!(format!("{id:08x}"));
             row["parentId"] = json!(id.checked_sub(1).map(|p| format!("{p:08x}")));
-            let runtime = if index == 0 { "19.8.1" } else { "19.8.2" };
+            let runtime = match index {
+                0 => "19.8.1",
+                1 => "19.8.2",
+                _ => "19.8.3",
+            };
             row["runtime"] = json!({"version":runtime});
             row["timestamp"] = json!("t");
         }
@@ -783,7 +813,9 @@ mod tests {
 
         for bytes in [
             bytes.replacen("19.8.1", "19.8.2", 1),
-            bytes.replace("19.8.1", "19.8.3"),
+            bytes.replacen("19.8.1", "19.8.3", 1),
+            bytes.replace("19.8.1", "19.8.4"),
+            bytes.replace("19.8.1", "19.8.3-rc.1"),
             bytes.replace(
                 r#""version":"19.8.1","wire""#,
                 r#""version":"19.8.2","wire""#,

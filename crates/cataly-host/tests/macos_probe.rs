@@ -458,6 +458,28 @@ mod tests {
         }
     }
 
+    fn await_session(
+        call: &mut dyn FnMut(Request) -> Reply,
+        hints: &SessionHints<'_>,
+        accepted: &SessionInfo,
+        expected: (SessionPhase, u64, Option<Fault>),
+    ) -> SessionInfo {
+        loop {
+            hints.consume();
+            let [row]: [SessionInfo; 1] = snapshot(call(Request::WatchSessions))
+                .try_into()
+                .expect("expected one session");
+            assert_eq!(row.id, accepted.id);
+            assert!(!row.cleanup_failed, "{row:?}");
+            if (row.phase, row.revision, row.cause) == expected {
+                return row;
+            }
+            // Completion may coalesce with acceptance or follow its hint.
+            // Only wait again if this watch still shows the accepted state.
+            assert_eq!(&row, accepted);
+        }
+    }
+
     fn assert_project_listing(role: HostRole, path: &str, reply: Reply) {
         if role == HostRole::Workspace {
             assert!(
@@ -683,6 +705,61 @@ mod tests {
             exercise_sessions(launch, role, Some(&project));
             assert_project_unchanged(&project);
         }
+    }
+
+    #[test]
+    fn macos_workspace_refresh_exit_preserves_cause_and_allows_another_session() {
+        use SessionPhase::{Checking, Closed, Closing, Lost, Opening, Ready};
+
+        let dir = tempfile::tempdir_in("/private/tmp").unwrap();
+        let engine = compile_peer(dir.path(), "refresh-exit-peer");
+        let project = create_project(dir.path());
+        let launch = HostLaunch::Workspace { engine: &engine };
+        with_session_host(launch, HostRole::Workspace, |call, hints| {
+            let mut previous = None;
+            for exits in [true, false] {
+                assert!(snapshot(call(Request::WatchSessions)).is_empty());
+                let opened = session(call(Request::OpenSession));
+                assert_eq!((opened.phase, opened.revision), (Opening, 0), "{opened:?}");
+                assert_ne!(previous.as_ref(), Some(&opened.id));
+                await_session(call, &hints, &opened, (Ready, 1, None));
+                let id = opened.id;
+                let checking = session(call(Request::RefreshSession { id: id.clone() }));
+                assert_eq!(checking.id, id);
+                assert_eq!(
+                    (checking.phase, checking.revision),
+                    (Checking, 1),
+                    "{checking:?}"
+                );
+                await_session(call, &hints, &checking, (Ready, 2, None));
+
+                let terminal = if exits {
+                    let checking = session(call(Request::RefreshSession { id: id.clone() }));
+                    assert_eq!(checking.id, id);
+                    assert_eq!(
+                        (checking.phase, checking.revision),
+                        (Checking, 2),
+                        "{checking:?}"
+                    );
+                    await_session(call, &hints, &checking, (Lost, 2, Some(Fault::Exited)))
+                } else {
+                    let closing = session(call(Request::CloseSession { id: id.clone() }));
+                    assert_eq!(closing.id, id);
+                    assert!(matches!(closing.phase, Closing | Closed), "{closing:?}");
+                    assert_eq!(closing.revision, 2, "{closing:?}");
+                    await_session(call, &hints, &closing, (Closed, 2, None))
+                };
+                let reply = call(Request::AcknowledgeSession(terminal));
+                assert!(
+                    matches!(&reply, Reply::Acknowledged { id: ack } if *ack == id),
+                    "{reply:?}"
+                );
+                hints.consume();
+                assert!(snapshot(call(Request::Sessions)).is_empty());
+                previous = Some(id);
+            }
+        });
+        assert_project_unchanged(&project);
     }
 
     fn install_natives(dir: &Path) -> PathBuf {
@@ -960,7 +1037,7 @@ fn main() {
         | "setup-peer"
         | "fail-setup-ack"
         | "fail-setup-persistence" => &["probe"],
-        "session-peer" => &["probe", "state-1"],
+        "session-peer" | "refresh-exit-peer" => &["probe", "state-1"],
         name => panic!("unknown peer fixture: {name}"),
     };
     for &id in ids {
@@ -1005,11 +1082,15 @@ fn main() {
         fs::remove_file(scratch).unwrap();
         return;
     }
-    assert_eq!(
-        stdin.read_line(&mut request).unwrap(),
-        0,
-        "unexpected RPC: {request:?}"
-    );
+    let read = stdin.read_line(&mut request).unwrap();
+    if fixture == "refresh-exit-peer" && read != 0 {
+        // The first refresh succeeds for every worker. Only a second refresh
+        // triggers the abnormal exit, so a replacement can refresh and close.
+        assert_eq!(request, "{\"type\":\"get_state\",\"id\":\"state-2\"}\n");
+        fs::remove_file(scratch).unwrap();
+        std::process::exit(13);
+    }
+    assert_eq!(read, 0, "unexpected RPC: {request:?}");
     fs::remove_file(scratch).unwrap();
     match fixture {
         "fail-drain" => writeln!(stdout, "{CANARY}").unwrap(),

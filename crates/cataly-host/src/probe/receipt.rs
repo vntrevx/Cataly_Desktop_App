@@ -3,22 +3,30 @@
 
 pub(super) mod storage;
 
+#[cfg(target_os = "linux")]
 use super::{Failure, Review, command_outcome};
-use cataly_core::{CancelCheck, Execution, Storage, valid_session};
+use cataly_core::valid_session;
+#[cfg(target_os = "linux")]
+use cataly_core::{CancelCheck, Execution, Storage};
 use cataly_protocol::CommandOutcome;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
+#[cfg(any(target_os = "linux", test))]
+use serde::Serialize;
 use std::io::{self, ErrorKind, Write};
 use std::path::Path;
+#[cfg(target_os = "linux")]
 pub(super) use storage::Pending;
 
 const LIMIT: usize = 1024;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
+#[cfg_attr(any(target_os = "linux", test), derive(Serialize))]
 enum Operation {
     Sleep2AbortV1,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
+#[cfg_attr(any(target_os = "linux", test), derive(Serialize))]
 #[serde(deny_unknown_fields)]
 struct Record<'a> {
     session: &'a str,
@@ -26,7 +34,8 @@ struct Record<'a> {
     state: State,
 }
 
-#[derive(Serialize, Deserialize, PartialEq, Debug)]
+#[derive(Deserialize, PartialEq, Debug)]
+#[cfg_attr(any(target_os = "linux", test), derive(Serialize))]
 #[serde(deny_unknown_fields)]
 enum State {
     Pending,
@@ -44,6 +53,7 @@ enum State {
     },
 }
 
+#[cfg(target_os = "linux")]
 impl State {
     fn observed(check: &CancelCheck, result: &Result<(), Failure>) -> Self {
         let snapshot = check.snapshot();
@@ -67,6 +77,7 @@ impl State {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn line(session: &str, state: State) -> io::Result<Vec<u8>> {
     let mut bytes = serde_json::to_vec(&Record {
         session,
@@ -77,6 +88,7 @@ fn line(session: &str, state: State) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+#[cfg(target_os = "linux")]
 pub(super) fn execute(
     engine: &Path,
     session: &str,
@@ -152,7 +164,11 @@ fn parse(bytes: &[u8]) -> io::Result<Record<'_>> {
 
 pub(crate) fn inspect(path: &Path) -> io::Result<bool> {
     let bytes = storage::read(path, LIMIT)?;
-    let Record { session, state, .. } = parse(&bytes)?;
+    let Record {
+        session,
+        operation: Operation::Sleep2AbortV1,
+        state,
+    } = parse(&bytes)?;
     let mut out = io::stdout().lock();
     write!(out, "session={session} retry=never ")?;
     match state {
@@ -236,6 +252,7 @@ mod tests {
         assert!(parse(&bytes).is_err());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn receipt_replacement_revokes_permission_before_send() {
         use std::{

@@ -309,7 +309,7 @@ impl<'a> Cursor<'a> {
         let mut runtime: Fields = entry.take("runtime")?;
         let version: &str = runtime.take("version")?;
         require(
-            matches!(version, "19.8.1" | "19.8.2")
+            matches!(version, "19.8.1" | "19.8.2" | "19.8.3")
                 && *self.runtime.get_or_insert(version) == version,
         )?;
         runtime.finish()?;

@@ -449,6 +449,11 @@ pub(super) async fn cleanup(child: &mut Child) -> Result<(), Failure> {
         let killed = match i32::try_from(raw).ok().and_then(Pid::from_raw) {
             Some(group) => match kill_process_group(group, OsSignal::KILL) {
                 Ok(()) => true,
+                // XNU skips zombies when signalling a group and can return
+                // EPERM. The launch chain execs in place and Seatbelt denies
+                // fork, so reaping the leader here confirms cleanup.
+                #[cfg(target_os = "macos")]
+                Err(Errno::PERM) if matches!(child.try_wait(), Ok(Some(_))) => return Ok(()),
                 Err(errno) => errno == Errno::SRCH,
             },
             None => false,
@@ -462,4 +467,42 @@ pub(super) async fn cleanup(child: &mut Child) -> Result<(), Failure> {
         Ok(Ok(_)) => result,
         _ => Err(Failure::Cleanup),
     }
+}
+
+#[tokio::test]
+async fn cleanup_reaps_an_exited_group_leader() {
+    use rustix::process::{WaitId, WaitIdOptions, waitid};
+    use std::sync::mpsc;
+    use std::thread;
+
+    let mut child = piped(Command::new("/usr/bin/true")).spawn().unwrap();
+    let id = child.id().unwrap();
+    let pid = Pid::from_raw(i32::try_from(id).unwrap()).unwrap();
+    let (notify, exit) = mpsc::channel();
+    let observed = thread::scope(|scope| {
+        scope.spawn(move || {
+            // Observe exit without consuming the status or releasing the PID.
+            let observed = rustix::io::retry_on_intr(|| {
+                waitid(
+                    WaitId::Pid(pid),
+                    WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
+                )
+            })
+            .map(|status| status.is_some());
+            let _ = notify.send(observed);
+        });
+        let observed = exit.recv_timeout(Duration::from_secs(5));
+        if !matches!(observed, Ok(Ok(true))) {
+            // Release a stuck observer while the leader's PID is still ours.
+            let _ = child.start_kill();
+        }
+        observed
+    });
+
+    let unreaped = child.id();
+    let result = cleanup(&mut child).await;
+    assert!(matches!(observed, Ok(Ok(true))), "waitid: {observed:?}");
+    assert_eq!(unreaped, Some(id));
+    result.unwrap();
+    assert_eq!(child.id(), None);
 }

@@ -83,7 +83,7 @@ impl Selection {
             if private(&path) || files.iter().any(|f| f.path() == path) {
                 return Err(Fault::Denied);
             }
-            let (version, _, text) = project.read_checked(&path, 0, None, true)?;
+            let (version, text) = project.capture(&path)?;
             if version.st_nlink != 1 || files.iter().any(|f| same(&version, f.version())) {
                 return Err(Fault::Denied);
             }
@@ -131,10 +131,7 @@ impl Selection {
                     version,
                     text,
                 } => {
-                    let (current, _, bytes) = project
-                        .read_checked(path, 0, Some(version), true)
-                        .map_err(|_| Fault::Changed)?;
-                    if current.st_nlink != 1 || bytes != *text {
+                    if project.verify_capture(path, version, text)?.st_nlink != 1 {
                         return Err(Fault::Changed);
                     }
                 }

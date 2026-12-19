@@ -15,8 +15,8 @@ mod journal;
 mod lease;
 pub(crate) use desk::serve;
 pub(crate) use journal::{
-    inspect, inspect_records, record_detail, recover, recover_edits, recovery, review_source,
-    snapshot,
+    inspect, inspect_records, match_saved_edits, record_detail, recover, recover_edits, recovery,
+    review_source, snapshot,
 };
 pub(crate) use lease::own_home;
 mod endpoint;

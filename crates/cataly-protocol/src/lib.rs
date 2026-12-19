@@ -285,6 +285,15 @@ pub enum Request {
     RecoverEdits {
         path: String,
     },
+    /// Files only. Classify each edit of a saved proposal, named by the digest
+    /// of its displayed diff, against the original captures of this window's
+    /// existing `Baseline`. Never the live project or a later comparison; it
+    /// applies, sends and grants nothing.
+    MatchSavedEdits {
+        path: String,
+        baseline: u64,
+        sha256: [u8; 32],
+    },
     /// Explicitly open the whole verified conversation, including approved
     /// inputs. Files only. The receipt determines the tip; no leaf override.
     OpenReviewTranscript {
@@ -596,6 +605,13 @@ pub enum Reply {
         files: Vec<ApplyFile>,
         storage_failed: bool,
     },
+    /// One entry per saved edit in displayed order: entry `i` is diff `[i + 1]`.
+    SavedEditMatches {
+        path: String,
+        baseline: u64,
+        sha256: [u8; 32],
+        files: Vec<SavedEditFile>,
+    },
     TurnOffer {
         session: String,
         phrase: String,
@@ -718,6 +734,47 @@ pub enum ApplyStatus {
     Failed(Fault),
     NotApplied,
     Uncertain { backup: String },
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SavedEditFile {
+    pub path: String,
+    pub state: SavedEditState,
+}
+
+/// Evidence about one original baseline capture, never about whether an
+/// edit was applied or what the project contains now.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SavedEditState {
+    MatchesOriginal,
+    MatchesProposal,
+    Different,
+    /// The baseline did not capture this exact path.
+    NotSelected,
+    Unreadable(Fault),
+}
+
+impl SavedEditFile {
+    fn valid(&self) -> bool {
+        self.path.len() <= MAX_EDIT_PATH
+            && valid_edit_path(&self.path)
+            && match self.state {
+                // Only faults a baseline capture can record.
+                SavedEditState::Unreadable(fault) => matches!(
+                    fault,
+                    Fault::Missing
+                        | Fault::Denied
+                        | Fault::Unsupported
+                        | Fault::Unavailable
+                        | Fault::InvalidPath
+                        | Fault::TooLarge
+                        | Fault::NotText
+                        | Fault::Changed
+                ),
+                _ => true,
+            }
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -1256,6 +1313,20 @@ fn valid_edit_path(path: &str) -> bool {
     !path.contains(char::is_control) && !path.split('/').any(|s| matches!(s, "" | "." | ".."))
 }
 
+/// The host's ceiling for one project-relative path.
+const MAX_EDIT_PATH: usize = 4096;
+
+/// An absolute `<session>.review` receipt name. The host still checks that
+/// the receipt names its own session.
+fn valid_receipt_path(path: &str) -> bool {
+    path.starts_with('/')
+        && path
+            .rsplit('/')
+            .next()
+            .and_then(|name| name.strip_suffix(".review"))
+            .is_some_and(check_session)
+}
+
 fn check_manifest(
     request: &Request,
     session: &str,
@@ -1535,13 +1606,7 @@ fn valid_selection(
         Request::OpenReviewTranscript { path } | Request::OpenReviewExcerpts { path } => {
             // A resumed receipt has a new filename but keeps the original
             // OMP session ID. Neither identifier can replace the other.
-            check_session(session)
-                && path.starts_with('/')
-                && path
-                    .rsplit('/')
-                    .next()
-                    .and_then(|name| name.strip_suffix(".review"))
-                    .is_some_and(check_session)
+            check_session(session) && valid_receipt_path(path)
         }
         Request::OpenTranscript { leaf: selected, .. }
         | Request::OpenExcerpts { leaf: selected, .. } => {
@@ -2365,6 +2430,27 @@ fn call_framed(
             },
         ) if s == session && (1..=MAX_REVIEW_FILES).contains(&files.len()) => {}
         (
+            Request::MatchSavedEdits {
+                path,
+                baseline,
+                sha256,
+            },
+            Reply::SavedEditMatches {
+                path: p,
+                baseline: b,
+                sha256: d,
+                files,
+            },
+        ) if p == path
+            && b == baseline
+            && d == sha256
+            && (1..id).contains(baseline)
+            && valid_receipt_path(path)
+            && (1..=MAX_REVIEW_FILES).contains(&files.len())
+            && files.iter().enumerate().all(|(i, file)| {
+                file.valid() && !files[..i].iter().any(|other| other.path == file.path)
+            }) => {}
+        (
             Request::OfferTurn { revision, sha256 },
             Reply::TurnOffer {
                 revision: r,
@@ -2873,6 +2959,95 @@ mod tests {
             Ok(Reply::Preview { text, .. }) if text == "끝"
         ));
         rejects(exchange(Request::CheckSetup, Reply::Checked));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saved_edit_matches_echo_one_prior_baseline_and_bounded_unique_files() {
+        use SavedEditState::*;
+        let path = "/records/12345678-0000-4000-8000-000000000000.review";
+        let request = |path: &str, baseline| Request::MatchSavedEdits {
+            path: path.into(),
+            baseline,
+            sha256: [3; 32],
+        };
+        let file = |path: &str, state| SavedEditFile {
+            path: path.into(),
+            state,
+        };
+        let reply = |path: &str, baseline, sha256, files| Reply::SavedEditMatches {
+            path: path.into(),
+            baseline,
+            sha256,
+            files,
+        };
+        let good = || {
+            vec![
+                file("b", MatchesProposal),
+                file("a/c", Unreadable(Fault::Missing)),
+            ]
+        };
+        assert!(matches!(
+            exchange(request(path, 3), reply(path, 3, [3; 32], good())),
+            Ok(Reply::SavedEditMatches { files, .. })
+                if files == good()
+        ));
+        let many: Vec<_> = (0..=MAX_REVIEW_FILES)
+            .map(|i| file(&format!("f{i}"), Different))
+            .collect();
+        for bad in [
+            reply(
+                "/records/22345678-0000-4000-8000-000000000000.review",
+                3,
+                [3; 32],
+                good(),
+            ),
+            reply(path, 4, [3; 32], good()),
+            reply(path, 3, [4; 32], good()),
+            reply(path, 3, [3; 32], vec![]),
+            reply(path, 3, [3; 32], many),
+            reply(
+                path,
+                3,
+                [3; 32],
+                vec![file("b", Different), file("b", NotSelected)],
+            ),
+            reply(path, 3, [3; 32], vec![file("../b", Different)]),
+            reply(path, 3, [3; 32], vec![file("/b", Different)]),
+            reply(path, 3, [3; 32], vec![file("a//b", Different)]),
+            reply(path, 3, [3; 32], vec![file("a\nb", Different)]),
+            reply(
+                path,
+                3,
+                [3; 32],
+                vec![file(&"a".repeat(MAX_EDIT_PATH + 1), Different)],
+            ),
+            reply(
+                path,
+                3,
+                [3; 32],
+                vec![file("b", Unreadable(Fault::Protocol))],
+            ),
+            Reply::Verified,
+        ] {
+            rejects(exchange(request(path, 3), bad));
+        }
+        for baseline in [0, 7, u64::MAX] {
+            rejects(exchange(
+                request(path, baseline),
+                reply(path, baseline, [3; 32], good()),
+            ));
+        }
+        for receipt in [
+            "records/12345678-0000-4000-8000-000000000000.review",
+            "/records/12345678-0000-4000-8000-000000000000.jsonl",
+            "/records/a.review",
+        ] {
+            rejects(exchange(
+                request(receipt, 3),
+                reply(receipt, 3, [3; 32], good()),
+            ));
+        }
     }
 
     #[cfg(unix)]

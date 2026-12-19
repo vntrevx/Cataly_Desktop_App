@@ -1,8 +1,8 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use cataly_protocol::{
-    Connection, Coverage, Fault, HostLaunch, PieceKind, Reply, Request, SpawnedHost, TextQuery,
-    TextSource, review_digest,
+    Connection, Coverage, Fault, HostLaunch, PieceKind, Reply, Request, SavedEditState,
+    SpawnedHost, TextQuery, TextSource, review_digest,
 };
 use serde_json::{Value, json};
 use std::fmt::Write as _;
@@ -172,6 +172,36 @@ fn saved_edit(question: &str, answer: &str) -> (String, [Value; 2]) {
 fn recover_edits(path: &Path) -> Request {
     Request::RecoverEdits {
         path: path.to_str().unwrap().into(),
+    }
+}
+
+fn match_edits(path: &Path, baseline: u64, sha256: [u8; 32]) -> Request {
+    Request::MatchSavedEdits {
+        path: path.to_str().unwrap().into(),
+        baseline,
+        sha256,
+    }
+}
+
+fn baseline(client: &mut Connection, request: Request) -> u64 {
+    match client.call(request).unwrap() {
+        Reply::Review { baseline, .. } => baseline,
+        other => panic!("expected baseline, got {other:?}"),
+    }
+}
+
+fn select(paths: &[&str]) -> Request {
+    Request::Baseline {
+        paths: paths.iter().map(|&path| path.into()).collect(),
+    }
+}
+
+fn matched(client: &mut Connection, request: Request) -> Vec<(String, SavedEditState)> {
+    match client.call(request).unwrap() {
+        Reply::SavedEditMatches { files, .. } => {
+            files.into_iter().map(|f| (f.path, f.state)).collect()
+        }
+        other => panic!("expected saved edit matches, got {other:?}"),
     }
 }
 
@@ -651,6 +681,176 @@ fn saved_edits_fail_closed_on_missing_or_incomplete_evidence_and_invalid_edits()
     assert!(host.shutdown().unwrap().success());
 }
 
+#[test]
+fn saved_edits_match_only_original_captures_of_the_same_window_baseline() {
+    use SavedEditState::*;
+    const ORIGINAL: &str = "첫\t줄\r\n";
+    const SECOND: &str = "둘\r\n";
+    const PROPOSED: &str = "둘\u{1b}!\r\n";
+    let (body, record) = saved_edit(EDIT_QUESTION, EDIT_ANSWER);
+    let record = lines(&record);
+    let fixture = Fixture::with_receipt(&body, &record);
+    let project = private_dir();
+    let file = |name: &str| project.path().join(name);
+    put(&file("한글.txt"), ORIGINAL);
+    put(&file("둘.txt"), PROPOSED);
+    put(&file("other.txt"), "x\n");
+    let digest = review_digest(EDIT_DIFF.as_bytes());
+    let request = |baseline, sha256| match_edits(&fixture.review, baseline, sha256);
+    // Displayed (answer) order, never source or baseline order.
+    let shown = |second: SavedEditState, first: SavedEditState| {
+        vec![
+            ("둘.txt".to_owned(), second),
+            ("한글.txt".to_owned(), first),
+        ]
+    };
+    let opened = || Request::Open {
+        path: project.path().to_str().unwrap().into(),
+    };
+    let mut host = spawn(HostLaunch::Files);
+    let client = &mut host.connection;
+    let other = window(client);
+    let pinned = transcript(
+        client,
+        wrapped(other, open(&fixture.review, false)),
+        &body,
+        TIP,
+        2,
+    );
+
+    fault(client, request(1, digest), Fault::Denied);
+    assert!(matches!(
+        client.call(opened()).unwrap(),
+        Reply::Listing { .. }
+    ));
+    fault(client, request(1, digest), Fault::Changed);
+    let first = baseline(client, select(&["other.txt", "한글.txt", "둘.txt"]));
+    assert_eq!(
+        matched(client, request(first, digest)),
+        shown(MatchesProposal, MatchesOriginal)
+    );
+    // Another window has neither this project nor this baseline.
+    fault(
+        client,
+        wrapped(other, request(first, digest)),
+        Fault::Denied,
+    );
+    let reply = client.call(wrapped(other, opened())).unwrap();
+    assert!(matches!(reply, Reply::Listing { .. }), "{reply:?}");
+    fault(
+        client,
+        wrapped(other, request(first, digest)),
+        Fault::Changed,
+    );
+    for (baseline, sha256) in [
+        (0, digest),
+        (first - 1, digest),
+        (u64::MAX, digest),
+        (first, review_digest(b"other")),
+        (first, review_digest(EDIT_ANSWER.as_bytes())),
+    ] {
+        fault(client, request(baseline, sha256), Fault::Changed);
+    }
+
+    // Later disk contents and the latest comparison are not the baseline;
+    // matching keeps the comparison, its prepared bundle and other pins.
+    put(&file("한글.txt"), "다른\n");
+    put(&file("둘.txt"), SECOND);
+    let revision = match client.call(Request::Compare { baseline: first }).unwrap() {
+        Reply::Review { revision, .. } => revision,
+        other => panic!("expected comparison, got {other:?}"),
+    };
+    let reply = client
+        .call(Request::PrepareReview {
+            revision,
+            indices: vec![1],
+            instruction: "Review the change.".into(),
+        })
+        .unwrap();
+    let Reply::ReviewBundle { sha256: bundle, .. } = reply else {
+        panic!("expected bundle, got {reply:?}");
+    };
+    assert_eq!(
+        matched(client, request(first, digest)),
+        shown(MatchesProposal, MatchesOriginal)
+    );
+    fault(
+        client,
+        request(first, review_digest(b"other")),
+        Fault::Changed,
+    );
+    assert!(matches!(
+        client
+            .call(Request::VerifyReview {
+                revision,
+                sha256: bundle
+            })
+            .unwrap(),
+        Reply::Verified
+    ));
+    let visible = format!("{EDIT_QUESTION}{EDIT_ANSWER}");
+    text(client, wrapped(other, page(pinned)), &visible);
+
+    // A replacement baseline retires the earlier handle.
+    let second = baseline(client, select(&["둘.txt", "한글.txt"]));
+    fault(client, request(first, digest), Fault::Changed);
+    assert_eq!(
+        matched(client, request(second, digest)),
+        shown(MatchesOriginal, Different)
+    );
+    fs::remove_file(file("둘.txt")).unwrap();
+    let third = baseline(client, select(&["둘.txt"]));
+    assert_eq!(
+        matched(client, request(third, digest)),
+        shown(Unreadable(Fault::Missing), NotSelected)
+    );
+    put(&file("한글.txt"), "a\0b");
+    let fourth = baseline(client, select(&["한글.txt"]));
+    assert_eq!(
+        matched(client, request(fourth, digest)),
+        shown(NotSelected, Unreadable(Fault::NotText))
+    );
+
+    // The receipt must still certify the same rendered proposal.
+    put(&fixture.history, &body.replace(META, "TAMPERED_METADATA"));
+    fault(client, request(fourth, digest), Fault::Changed);
+    for (answer, expected) in [
+        (EDIT_ANSWER.replace("새", "헌"), Fault::Changed),
+        (
+            r#"{"edits":[{"index":1,"text":"둘\r\n"}]}"#.to_owned(),
+            Fault::Protocol,
+        ),
+    ] {
+        let (body, record) = saved_edit(EDIT_QUESTION, &answer);
+        put(&fixture.history, &body);
+        put(&fixture.review, &lines(&record));
+        fault(client, request(fourth, digest), expected);
+    }
+    // A stale handle fails before the receipt is read at all.
+    fs::remove_file(&fixture.review).unwrap();
+    fault(client, request(fourth, digest), Fault::Storage);
+    fault(client, request(third, digest), Fault::Changed);
+    put(&fixture.review, &record);
+    put(&fixture.history, &body);
+    assert_eq!(
+        matched(client, request(fourth, digest)),
+        shown(NotSelected, Unreadable(Fault::NotText))
+    );
+    assert!(matches!(
+        client
+            .call(Request::ReleaseReview { baseline: fourth })
+            .unwrap(),
+        Reply::Released
+    ));
+    fault(client, request(fourth, digest), Fault::Changed);
+
+    assert_eq!(fs::read_dir(fixture.dir.path()).unwrap().count(), 2);
+    assert_eq!(fs::read_dir(project.path()).unwrap().count(), 2);
+    assert_eq!(fs::read(file("한글.txt")).unwrap(), b"a\0b");
+    text(client, wrapped(other, page(pinned)), &visible);
+    assert!(host.shutdown().unwrap().success());
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn saved_edits_use_the_exact_prepare_edit_bundle_without_sending_it() {
@@ -709,18 +909,18 @@ fn only_files_role_can_open_review_views_even_inside_a_window() {
         let client = &mut host.connection;
         let other = if supports_windows { window(client) } else { 1 };
         let review = &fixture.review;
-        for request in [
-            open(review, false),
-            open(review, true),
-            recover_edits(review),
-        ] {
+        let requests = || {
+            [
+                open(review, false),
+                open(review, true),
+                recover_edits(review),
+                match_edits(review, 1, review_digest(EDIT_DIFF.as_bytes())),
+            ]
+        };
+        for request in requests() {
             fault(client, request, Fault::Denied);
         }
-        for request in [
-            open(review, false),
-            open(review, true),
-            recover_edits(review),
-        ] {
+        for request in requests() {
             fault(client, wrapped(other, request), Fault::Denied);
         }
         if live {

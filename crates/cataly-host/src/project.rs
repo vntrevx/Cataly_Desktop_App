@@ -237,7 +237,8 @@ impl Project {
     /// file replaces it, and a single-page file leaves none to turn.
     pub(super) fn preview(&mut self, path: &str, id: u64) -> Result<Reply, Fault> {
         check_rel(path)?;
-        let (after, offset, text) = self.read_checked(path, 0, None, false)?;
+        let (after, (offset, text)) =
+            self.read_pinned(path, None, false, |file, total| page::read(file, total, 0))?;
         let total = after.st_size as u64;
         let more = offset + (text.len() as u64) < total;
         self.selected = more.then(|| Selection {
@@ -317,19 +318,6 @@ impl Project {
             total,
             cursor: id,
         })
-    }
-
-    fn read_checked(
-        &self,
-        path: &str,
-        index: u64,
-        expected: Option<&Stat>,
-        whole: bool,
-    ) -> Result<(Stat, u64, String), Fault> {
-        let (after, (offset, text)) = self.read_pinned(path, expected, whole, |file, total| {
-            page::read(file, total, index)
-        })?;
-        Ok((after, offset, text))
     }
 
     /// Runs `read` on `path` pinned beneath the root at `expected` (when

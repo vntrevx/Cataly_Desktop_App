@@ -9,8 +9,8 @@ mod proposal;
 #[cfg(target_os = "linux")]
 pub(crate) mod snapshot;
 
-use super::{Project, check_rel};
-use cataly_protocol::{Fault, MAX_REVIEW_FILES, Reply, ReviewFile, ReviewSide};
+use super::{Project, check_rel, page};
+use cataly_protocol::{Fault, MAX_REVIEW_FILES, MAX_TEXT, Reply, ReviewFile, ReviewSide};
 pub(super) use isolated::FileBaseline;
 pub(crate) use proposal::archived_edit;
 use std::ffi::OsString;
@@ -122,9 +122,10 @@ impl Review {
 }
 
 impl Project {
-    fn capture(&self, path: &str) -> Capture {
-        self.read_checked(path, 0, None, true)
-            .map(|(_, _, text)| text)
+    fn capture(&self, path: &str) -> Result<(rustix::fs::Stat, String), Fault> {
+        self.read_pinned(path, None, true, |file, total| {
+            page::whole(file, total, MAX_TEXT)
+        })
     }
 
     pub(crate) fn baseline(&mut self, paths: Vec<String>, id: u64) -> Result<Reply, Fault> {
@@ -147,7 +148,7 @@ impl Project {
         let items = paths
             .into_iter()
             .map(|path| Item {
-                before: self.capture(&path),
+                before: self.capture(&path).map(|(_, text)| text),
                 path,
                 after: None,
                 version: None,
@@ -174,16 +175,17 @@ impl Project {
         for item in &mut review.items {
             // Release the old comparison before allocating its replacement.
             item.clear_comparison();
-            let after = self
-                .read_checked(&item.path, 0, None, true)
-                .map(|(stat, _, text)| {
-                    item.version = Some(stat);
-                    text
+            let after =
+                self.read_pinned(&item.path, None, true, |file, total| match &item.before {
+                    Ok(before) => page::whole_if_changed(file, total, MAX_TEXT, before.as_bytes()),
+                    Err(_) => page::whole(file, total, MAX_TEXT).map(Some),
                 });
-            item.after = Some(if after.is_ok() && after == item.before {
-                Current::Same
-            } else {
-                Current::Captured(after)
+            item.after = Some(match after {
+                Ok((stat, text)) => {
+                    item.version = Some(stat);
+                    text.map_or(Current::Same, |s| Current::Captured(Ok(s)))
+                }
+                Err(fault) => Current::Captured(Err(fault)),
             });
         }
         self.finish_compare(review, id)
@@ -228,16 +230,31 @@ impl Project {
         })
     }
 
+    fn verify_capture(
+        &self,
+        path: &str,
+        version: &rustix::fs::Stat,
+        text: &str,
+    ) -> Result<rustix::fs::Stat, Fault> {
+        self.read_pinned(path, Some(version), true, |file, total| {
+            if total != text.len() as u64 {
+                return Err(Fault::Changed);
+            }
+            page::verify_bytes(file, text.as_bytes())
+        })
+        .map(|(current, ())| current)
+        .map_err(|_| Fault::Changed)
+    }
+
     fn check_selection(&self, review: &Review, indices: &[u32]) -> Result<(), Fault> {
         for &i in indices {
             let item = &review.items[i as usize];
             let stat = item.version.as_ref().ok_or(Fault::Changed)?;
-            let (_, _, text) = self
-                .read_checked(&item.path, 0, Some(stat), true)
-                .map_err(|_| Fault::Changed)?;
-            if item.after().and_then(|c| c.as_ref().ok()) != Some(&text) {
-                return Err(Fault::Changed);
-            }
+            let text = item
+                .after()
+                .and_then(|c| c.as_ref().ok())
+                .ok_or(Fault::Changed)?;
+            self.verify_capture(&item.path, stat, text)?;
         }
         Ok(())
     }

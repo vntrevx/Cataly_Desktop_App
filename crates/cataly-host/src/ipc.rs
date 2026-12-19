@@ -154,7 +154,7 @@ pub(super) fn serve(role: Role<'_>, connect: bool) -> io::Result<()> {
         }
         Role::Files => {
             open(HostRole::Files, false, false)?;
-            let mut views = windows::Windows::new(HostRole::Files);
+            let mut views = windows::Windows::<Option<Project>>::new(HostRole::Files);
             serve_requests(&channel, |request, id| {
                 views.dispatch(request, id, |current, _, request| match request {
                     // Not part of the shared project operations: a model host
@@ -165,6 +165,17 @@ pub(super) fn serve(role: Role<'_>, connect: bool) -> io::Result<()> {
                     Request::RecoverEdits { path } => {
                         recovered(path, id, probe::local::recover_edits)
                     }
+                    // Files only, and only against this window's own baseline.
+                    Request::MatchSavedEdits {
+                        path,
+                        baseline,
+                        sha256,
+                    } => probe::local::match_saved_edits(
+                        current.as_ref().ok_or(Fault::Denied)?,
+                        path,
+                        baseline,
+                        sha256,
+                    ),
                     request => read_only_files(current, request, id),
                 })
             })

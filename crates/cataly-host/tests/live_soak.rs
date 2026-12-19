@@ -2,10 +2,13 @@
 #![cfg(target_os = "linux")]
 
 use cataly_protocol::{
-    CheckPhase, Connection, ContextSource, Fault, HostRole, MAX_RELAY_BODY, Reply, Request,
+    CheckPhase, Connection, ContextSource, Fault, HostLaunch, HostRole, MAX_RELAY_BODY,
+    ProviderHold, RecordEvidence, RecordKind, RecordState, RecoveryRecord, Reply, Request,
     TextQuery, TextSource, TurnOutcome, TurnPhase, read_session_change, review_digest,
 };
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::io::Errno;
+use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open};
 use std::fs::{self, Permissions};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
@@ -13,6 +16,7 @@ use std::num::NonZeroUsize;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
@@ -29,14 +33,35 @@ fn executable(name: &str) -> PathBuf {
     path
 }
 
-struct Host(Child);
+struct Host {
+    child: Child,
+    // Set only by `crash`. Every other host must exit cleanly on its own.
+    crashed: bool,
+}
+
+impl Host {
+    /// SIGKILL: the host gets no chance to finish its receipt or clean up.
+    fn crash(&mut self) {
+        self.child.kill().unwrap();
+        let status = self.child.wait().unwrap();
+        self.crashed = true;
+        assert_eq!(
+            status.signal(),
+            Some(Signal::KILL.as_raw()),
+            "host exit: {status}"
+        );
+    }
+}
 
 impl Drop for Host {
     fn drop(&mut self) {
+        if self.crashed {
+            return;
+        }
         // The control connection drops first, including when a turn fails.
         let deadline = Instant::now() + TIMEOUT;
         while Instant::now() < deadline {
-            match self.0.try_wait() {
+            match self.child.try_wait() {
                 Ok(Some(status)) => {
                     assert!(
                         thread::panicking() || status.success(),
@@ -48,9 +73,133 @@ impl Drop for Host {
                 Err(_) => break,
             }
         }
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
         assert!(thread::panicking(), "host failed to shut down");
+    }
+}
+
+// Waits on a pidfd, so a recycled PID number can never stand in for it.
+fn exited(pidfd: &OwnedFd, deadline: Instant) -> bool {
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let mut fds = [PollFd::new(pidfd, PollFlags::IN)];
+        match poll(&mut fds, Some(&Timespec::try_from(remaining).unwrap())) {
+            Err(Errno::INTR) => continue,
+            result => return matches!(result, Ok(1)),
+        }
+    }
+}
+
+// A vanished process reads as missing; any other failure is a real error.
+fn read_proc(path: &str) -> Option<Vec<u8>> {
+    match fs::read(path) {
+        Ok(bytes) => Some(bytes),
+        Err(e)
+            if e.kind() == ErrorKind::NotFound
+                || e.raw_os_error() == Some(Errno::SRCH.raw_os_error()) =>
+        {
+            None
+        }
+        Err(e) => panic!("{path}: {e}"),
+    }
+}
+
+// The pidfd is only ever waited on, never signalled. Keep it if the process
+// it names is still a child of `parent` once opened.
+fn pin_child(pid: i32, parent: i32) -> Option<OwnedFd> {
+    let pidfd = match pidfd_open(Pid::from_raw(pid)?, PidfdFlags::empty()) {
+        Ok(fd) => fd,
+        Err(Errno::SRCH) => return None,
+        Err(e) => panic!("pidfd_open: {e}"),
+    };
+    let status = read_proc(&format!("/proc/{pid}/status"))?;
+    let ppid = String::from_utf8(status)
+        .unwrap()
+        .lines()
+        .find_map(|line| line.strip_prefix("PPid:"))
+        .map(|value| value.trim().parse::<i32>().unwrap())?;
+    (ppid == parent).then_some(pidfd)
+}
+
+/// Every process below the host, pinned by pidfd, and the private home its
+/// lease owner must remove after losing the host. Observation only: nothing
+/// here signals a process or deletes a path.
+struct Descendants {
+    pids: Vec<OwnedFd>,
+    home: Option<PathBuf>,
+}
+
+impl Descendants {
+    fn of(host: &Host) -> Self {
+        use std::os::unix::ffi::OsStrExt;
+        let mut tree = Self {
+            pids: Vec::new(),
+            home: None,
+        };
+        let mut owner = false;
+        let mut parents = vec![host.child.id() as i32];
+        while let Some(parent) = parents.pop() {
+            let tasks = match fs::read_dir(format!("/proc/{parent}/task")) {
+                Ok(tasks) => tasks,
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(e) => panic!("/proc/{parent}/task: {e}"),
+            };
+            for task in tasks {
+                let children = match fs::read_to_string(task.unwrap().path().join("children")) {
+                    Ok(children) => children,
+                    Err(e) if e.kind() == ErrorKind::NotFound => continue, // thread exited
+                    Err(e) => panic!("/proc/{parent}/task/*/children: {e}"),
+                };
+                for pid in children.split_whitespace() {
+                    let pid = pid.parse().unwrap();
+                    let Some(pidfd) = pin_child(pid, parent) else {
+                        continue;
+                    };
+                    let argv = read_proc(&format!("/proc/{pid}/cmdline")).unwrap_or_default();
+                    let argv: Vec<&[u8]> = argv.split(|&b| b == 0).collect();
+                    owner |= argv.get(1) == Some(&&b"own-review-home"[..]);
+                    // The host starts the guard as `run ... -w <home> ...`.
+                    if argv.get(1) == Some(&&b"run"[..])
+                        && let Some(at) = argv.iter().position(|arg| *arg == b"-w")
+                        && let Some(home) = argv.get(at + 1)
+                    {
+                        let home = PathBuf::from(std::ffi::OsStr::from_bytes(home));
+                        assert!(
+                            home.parent() == Some(Path::new("/tmp"))
+                                && home
+                                    .file_name()
+                                    .is_some_and(|n| n.as_bytes().starts_with(b"cataly-probe-")),
+                            "unexpected sandbox home"
+                        );
+                        let previous = tree.home.replace(home.clone());
+                        assert!(previous.is_none_or(|other| other == home), "two homes");
+                    }
+                    tree.pids.push(pidfd);
+                    parents.push(pid);
+                }
+            }
+        }
+        assert!(
+            owner && tree.home.is_some() && tree.pids.len() >= 2,
+            "missing lease owner or sandbox below the host"
+        );
+        tree
+    }
+
+    /// Without the host, its lease owner must kill the sandbox and remove
+    /// the home, and nothing it started may survive. A leak fails loudly and
+    /// is left in place for inspection.
+    fn settle(self) {
+        let deadline = Instant::now() + TIMEOUT;
+        for pidfd in &self.pids {
+            assert!(exited(pidfd, deadline), "a descendant outlived the host");
+        }
+        let home = self.home.as_deref().unwrap();
+        assert!(
+            matches!(fs::symlink_metadata(home), Err(e) if e.kind() == ErrorKind::NotFound),
+            "the sandbox home outlived its lease owner"
+        );
     }
 }
 
@@ -228,7 +377,8 @@ fn message_text(message: &serde_json::Value) -> &serde_json::Value {
     }
 }
 
-fn serve_post(mut stream: TcpStream, prompt: &str, response: &Response<'_>) -> u64 {
+// Reads and checks one complete POST; returns its body length.
+fn receive_post(stream: &mut TcpStream, prompt: &str, response: &Response<'_>) -> usize {
     let deadline = Instant::now() + TIMEOUT;
     let mut buf = vec![0; 16 * 1024];
     let mut filled = 0;
@@ -284,7 +434,11 @@ fn serve_post(mut stream: TcpStream, prompt: &str, response: &Response<'_>) -> u
         user["role"] == "user" && message_text(user) == prompt,
         "wrong approved turn"
     );
+    length
+}
 
+fn serve_post(mut stream: TcpStream, prompt: &str, response: &Response<'_>) -> u64 {
+    let length = receive_post(&mut stream, prompt, response);
     let events = &response.events;
     stream.set_write_timeout(Some(TIMEOUT)).unwrap();
     write!(
@@ -426,7 +580,7 @@ fn idle(client: &mut Connection, host: &Host) {
         );
         thread::sleep(Duration::from_millis(10));
     }
-    for task in fs::read_dir(format!("/proc/{}/task", host.0.id())).unwrap() {
+    for task in fs::read_dir(format!("/proc/{}/task", host.child.id())).unwrap() {
         match fs::read_to_string(task.unwrap().path().join("children")) {
             Err(e) if e.kind() == ErrorKind::NotFound => continue, // thread exited
             result => assert!(
@@ -493,8 +647,18 @@ fn private_dir() -> tempfile::TempDir {
 fn launch(sandlock: &Path, omp: &Path, role: HostRole) -> Live {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     listener.set_nonblocking(true).unwrap();
+    relaunch(sandlock, omp, role, listener, private_dir())
+}
+
+// A fresh host on an existing provider endpoint and receipt directory.
+fn relaunch(
+    sandlock: &Path,
+    omp: &Path,
+    role: HostRole,
+    listener: TcpListener,
+    records: tempfile::TempDir,
+) -> Live {
     let address = listener.local_addr().unwrap();
-    let records = private_dir();
     let (control, peer) = UnixStream::pair().unwrap();
     let (hints, events) = UnixStream::pair().unwrap();
     hints.set_read_timeout(Some(TIMEOUT)).unwrap();
@@ -511,7 +675,10 @@ fn launch(sandlock: &Path, omp: &Path, role: HostRole) -> Live {
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    let host = Host(child);
+    let host = Host {
+        child,
+        crashed: false,
+    };
     let mut client = Connection::new(control, role, TIMEOUT);
     assert!(client.negotiate().unwrap().hints);
     assert!(matches!(call(&mut client, Request::WatchTurns), Reply::Turns(t) if t.is_empty()));
@@ -1577,6 +1744,166 @@ fn live_successful_http_status_cannot_mask_a_payment_error() {
         message: "no follow-up".into(),
     });
     live.finish(1);
+}
+
+// Waits for the single approved POST and reads all of it, without answering.
+fn pending_post(live: &mut Live, offer: &Offer) -> TcpStream {
+    let deadline = Instant::now() + Duration::from_secs(150);
+    loop {
+        let mut fds = [
+            PollFd::new(&live.listener, PollFlags::IN),
+            PollFd::new(&live.hints, PollFlags::IN),
+        ];
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero(), "approved POST never arrived");
+        let timeout = Timespec::try_from(remaining).unwrap();
+        assert!(
+            poll(&mut fds, Some(&timeout)).unwrap() > 0,
+            "approved POST never arrived"
+        );
+        if !fds[0].revents().is_empty() {
+            let (mut stream, _) = live.listener.accept().unwrap();
+            receive_post(&mut stream, &offer.prompt, &Response::new(0, ""));
+            return stream;
+        }
+        read_session_change(&mut live.hints).unwrap();
+        let Reply::Turns(turns) = call(&mut live.client, Request::WatchTurns) else {
+            panic!("missing turn snapshot");
+        };
+        assert!(
+            turns.iter().all(|turn| turn.phase != TurnPhase::Finished),
+            "turn ended before its POST: {turns:?}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires trusted local OMP and Sandlock executables"]
+fn live_host_sigkill_after_full_post_leaves_unresolved_receipt_without_replay() {
+    let sandlock = executable("CATALY_SANDLOCK");
+    let omp = executable("CATALY_OMP");
+    let mut live = Live::start();
+    let port = live.listener.local_addr().unwrap().port();
+    let offer = live.chat(None, "synthetic crash probe: one approved request");
+    assert!(matches!(
+        call(&mut live.client, offer.decide(offer.phrase.clone())),
+        Reply::Turn(t) if t.session == offer.session
+    ));
+    let mut upstream = pending_post(&mut live, &offer);
+    // The host authorized and wrote the whole body; nothing has answered it.
+    no_post(&live.listener);
+    let Reply::Turns(turns) = call(&mut live.client, Request::WatchTurns) else {
+        panic!("missing turn snapshot");
+    };
+    assert!(
+        matches!(turns.as_slice(), [turn] if turn.session == offer.session
+            && turn.phase == TurnPhase::Sending
+            && turn.started
+            && !turn.success
+            && turn.bytes == 0),
+        "{turns:?}"
+    );
+
+    // Gather the tree first: until the kill, a failure still drops the
+    // control connection before the host and takes the normal cleanup path.
+    let tree = Descendants::of(&live.host);
+    live.host.crash();
+    let Live {
+        client,
+        hints,
+        host,
+        listener,
+        records,
+    } = live;
+    drop((client, hints, host));
+    // The relay connection ends with the host: no response, no further bytes.
+    upstream.set_read_timeout(Some(TIMEOUT)).unwrap();
+    let end = upstream.read(&mut [0]);
+    assert!(
+        matches!(end, Ok(0)),
+        "relay connection after host exit: {end:?}"
+    );
+    tree.settle();
+    no_post(&listener);
+
+    let receipt = records.path().join(format!("{}.review", offer.session));
+    let saved = fs::read(&receipt).unwrap();
+    let mut reader = HostLaunch::Recovery {
+        records: records.path(),
+    }
+    .spawn(Path::new(env!("CARGO_BIN_EXE_cataly-host")))
+    .unwrap();
+    let listed = reader.connection.call(Request::Recovery);
+    let described = reader.connection.call(Request::RecordDetail {
+        session: offer.session.clone(),
+        kind: RecordKind::Review,
+    });
+    assert!(reader.shutdown().unwrap().success());
+    let Ok(Reply::Recovery(rows)) = listed else {
+        panic!("missing recovery rows: {listed:?}");
+    };
+    // An unanswered send is never a success and never "not sent".
+    assert!(
+        matches!(rows.as_slice(), [RecoveryRecord { session, kind: RecordKind::Review, state, archived: false }]
+            if *session == offer.session
+                && matches!(state, RecordState::Pending | RecordState::Unknown)),
+        "{rows:?}"
+    );
+    let Ok(Reply::RecordDetail(detail)) = described else {
+        panic!("missing record detail: {described:?}");
+    };
+    assert_eq!(detail.record, rows[0]);
+    assert!(
+        matches!(detail.evidence, RecordEvidence::Review { bundle, missing_from: None, .. }
+            if bundle == review_digest(offer.prompt.as_bytes())),
+        "{detail:?}"
+    );
+    no_post(&listener);
+
+    // A real Local startup on the same endpoint and receipts: nothing is
+    // replayed, and no approval, old or new, may send until it is resolved.
+    let mut restarted = relaunch(&sandlock, &omp, HostRole::Local, listener, records);
+    assert!(matches!(
+        call(&mut restarted.client, Request::ProviderStatus),
+        Reply::ProviderStatus { port: p, hold: Some(ProviderHold::Unresolved), .. } if p == port
+    ));
+    assert!(matches!(
+        call(&mut restarted.client, Request::Recovery),
+        Reply::Recovery(startup) if startup == rows
+    ));
+    assert!(matches!(
+        call(&mut restarted.client, Request::PendingRecords),
+        Reply::PendingRecords { sessions } if sessions == [offer.session.clone()]
+    ));
+    assert!(matches!(
+        restarted
+            .client
+            .call(offer.decide(offer.phrase.clone()))
+            .unwrap(),
+        Reply::Error(Fault::Busy)
+    ));
+    let fresh = restarted.chat(None, "synthetic follow-up after the crash");
+    assert!(matches!(
+        restarted
+            .client
+            .call(fresh.decide(fresh.phrase.clone()))
+            .unwrap(),
+        Reply::Error(Fault::Busy)
+    ));
+    no_post(&restarted.listener);
+    assert!(matches!(
+        call(&mut restarted.client, Request::WatchTurns),
+        Reply::Turns(t) if t.is_empty()
+    ));
+    let Live {
+        client,
+        host,
+        listener,
+        records,
+        ..
+    } = restarted;
+    shutdown(client, host, &listener, records.path(), 1);
+    assert_eq!(fs::read(&receipt).unwrap(), saved);
 }
 
 const INSTRUCTION: &str = "Summarize only the selected data.";
