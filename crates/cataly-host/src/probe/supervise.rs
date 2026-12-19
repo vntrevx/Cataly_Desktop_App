@@ -522,7 +522,8 @@ async fn confined_startup_evidence() {
             root cwd path home user uuid file directory folder tmp temp workspace storage database
             disk config setting read write create open stat load resolve find access lock chmod
             chdir mkdir rename link exec bin shell executable process port native addon library data
-            utf buffer encoding update provider catalog extension package import export require
+            utf buffer arraybuffer sharedarraybuffer $bunfs encoding update provider catalog
+            extension package import export require atomics
             undefined null object function type constructor value string missing expected available
             support credential auth login limit denied failed cannot error: macos arm64 x64 darwin";
         let tags = vocabulary
