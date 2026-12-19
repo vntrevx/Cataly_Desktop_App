@@ -183,28 +183,30 @@ impl From<CallError> for io::Error {
 }
 
 /// One blocking, ordered stream. Constructing it performs no I/O. Use on a
-/// worker thread. Transport errors close the stream; `Reply::Error` does not.
+/// worker thread. A transport error shuts down and closes the socket at once,
+/// even while this value lives; `Reply::Error` does not.
 /// A request too large to frame is neither written nor spends its ID, and
 /// the stream stays usable: `call` returns `Reply::Error(Fault::TooLarge)`,
 /// `call_with_evidence` returns `CallError::TooLarge`.
 pub struct Connection {
-    socket: UnixStream,
+    /// `None` once a transport failure closed the stream.
+    socket: Option<UnixStream>,
     budget: Duration,
     expected: Option<HostRole>,
     channels: Option<(bool, bool)>,
     capabilities: Option<Capabilities>,
-    next: Option<u64>,
+    next: u64,
 }
 
 impl Connection {
     pub fn new(socket: UnixStream, expected: HostRole, budget: Duration) -> Self {
         Self {
-            socket,
+            socket: Some(socket),
             budget,
             expected: Some(expected),
             channels: None,
             capabilities: None,
-            next: Some(1),
+            next: 1,
         }
     }
 
@@ -223,12 +225,12 @@ impl Connection {
     pub fn resume(socket: UnixStream, budget: Duration) -> io::Result<(Self, Reply)> {
         HostRole::Local.check_platform()?;
         let mut connection = Self {
-            socket,
+            socket: Some(socket),
             budget,
             expected: None,
             channels: None,
             capabilities: None,
-            next: Some(1),
+            next: 1,
         };
         let snapshot = connection.call(Request::ResumeTurns)?;
         if !matches!(snapshot, Reply::Turns(_)) {
@@ -239,7 +241,7 @@ impl Connection {
 
     /// Performs discovery once; `call` also does this lazily for primary sockets.
     pub fn negotiate(&mut self) -> io::Result<Capabilities> {
-        if self.next.is_none() {
+        if self.socket.is_none() {
             return Err(ErrorKind::NotConnected.into());
         }
         if let Some(caps) = self.capabilities {
@@ -298,15 +300,16 @@ impl Connection {
         lost: fn(io::Error) -> E,
         action: impl FnOnce(&mut Deadline<'_>, Option<Capabilities>, &mut u64) -> Result<T, E>,
     ) -> Result<T, E> {
-        let mut next = self
-            .next
-            .take()
+        let socket = self
+            .socket
+            .as_ref()
             .ok_or_else(|| lost(ErrorKind::NotConnected.into()))?;
+        let mut next = self.next;
         let result = (|| {
             let expires = Instant::now()
                 .checked_add(self.budget)
                 .ok_or_else(|| lost(ErrorKind::InvalidInput.into()))?;
-            let mut stream = Deadline::new(&self.socket, expires);
+            let mut stream = Deadline::new(socket, expires);
             if let Some(role) = self.expected
                 && self.capabilities.is_none()
             {
@@ -316,9 +319,11 @@ impl Connection {
             action(&mut stream, self.capabilities, &mut next)
         })();
         if result.is_ok() {
-            self.next = Some(next);
-        } else {
-            let _ = self.socket.shutdown(Shutdown::Both);
+            self.next = next;
+        } else if let Some(socket) = self.socket.take() {
+            // Shutdown reaches the peer even through duplicated descriptors;
+            // dropping closes ours now, not when the caller drops `self`.
+            let _ = socket.shutdown(Shutdown::Both);
         }
         result
     }
@@ -342,6 +347,8 @@ fn discover(
 
 impl Drop for Connection {
     fn drop(&mut self) {
-        let _ = self.socket.shutdown(Shutdown::Both);
+        if let Some(socket) = &self.socket {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
     }
 }

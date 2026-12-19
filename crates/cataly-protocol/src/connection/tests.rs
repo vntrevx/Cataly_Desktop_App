@@ -18,25 +18,32 @@ fn rejects_invalid_discovery_and_closes() {
     future[15] = b'3';
     let oversized = u32::MAX.to_be_bytes();
 
-    for response in [&elevated[..], &old, &future, &oversized] {
-        let (socket, mut peer) = UnixStream::pair().unwrap();
-        peer.write_all(response).unwrap();
-        peer.shutdown(Shutdown::Write).unwrap();
-        let mut conn = Connection::new(socket, HostRole::Files, Duration::from_secs(2));
+    for half_closed in [true, false] {
+        for response in [&elevated[..], &old, &future, &oversized] {
+            let (socket, mut peer) = UnixStream::pair().unwrap();
+            peer.write_all(response).unwrap();
+            if half_closed {
+                peer.shutdown(Shutdown::Write).unwrap();
+            }
+            let mut conn = Connection::new(socket, HostRole::Files, Duration::from_secs(2));
 
-        let error = conn.call(Request::Check).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-        assert_eq!(
-            conn.call(Request::Check).unwrap_err().kind(),
-            io::ErrorKind::NotConnected,
-        );
+            let error = conn.call(Request::Check).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(
+                conn.call(Request::Check).unwrap_err().kind(),
+                io::ErrorKind::NotConnected,
+            );
 
-        peer.set_nonblocking(true).unwrap();
-        assert!(matches!(
-            recv::<Opening>(&mut peer, 0, OPENING_LIMIT).unwrap(),
-            Opening::Connect(HostRole::Files)
-        ));
-        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+            // `conn` still lives: the failure itself closed the stream. A
+            // bounded blocking read waits for EOF instead of racing it.
+            peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            assert!(matches!(
+                recv::<Opening>(&mut peer, 0, OPENING_LIMIT).unwrap(),
+                Opening::Connect(HostRole::Files)
+            ));
+            assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+            drop(conn);
+        }
     }
 }
 

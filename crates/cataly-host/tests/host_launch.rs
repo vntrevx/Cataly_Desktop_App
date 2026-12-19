@@ -309,8 +309,8 @@ fn macos_accepts_system_paths_but_not_links_or_writable_ancestors() {
         trusted.connection.negotiate().unwrap().role,
         HostRole::Files
     );
-    drop(trusted.connection);
-    assert!(trusted.child.wait().unwrap().success());
+    let status = trusted.shutdown().unwrap();
+    assert!(status.success(), "closing the trusted host: {status}");
     for mode in [0o600, 0o720, 0o4700, 0o2700] {
         fs::set_permissions(&host, fs::Permissions::from_mode(mode)).unwrap();
         denied(&host);

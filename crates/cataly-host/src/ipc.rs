@@ -334,6 +334,31 @@ mod tests {
     use std::{fs, os::unix::fs::symlink};
 
     #[test]
+    fn closing_after_discovery_is_clean_before_and_during_the_first_idle_read() {
+        let budget = Duration::from_secs(3);
+        // Exercise both orderings at the transition from the bounded opening
+        // to an idle connection. There must not be a phantom first request.
+        for close_first in [true, false] {
+            for _ in 0..16 {
+                let (client, host) = UnixStream::pair().unwrap();
+                std::thread::scope(|scope| {
+                    let peer = scope.spawn(move || {
+                        let mut connection = wire::Connection::new(client, HostRole::Files, budget);
+                        assert_eq!(connection.negotiate().unwrap().role, HostRole::Files);
+                    });
+                    let mut opening = wire::Deadline::idle(&host, budget);
+                    wire::accept(&mut opening, HostRole::Files, false, false).unwrap();
+                    if close_first {
+                        peer.join().unwrap();
+                    }
+                    serve_requests(&host, |_, _| panic!("no request was sent"))
+                        .unwrap_or_else(|error| panic!("close_first={close_first}: {error:?}"));
+                });
+            }
+        }
+    }
+
+    #[test]
     fn duplicated_hint_restores_control_and_a_distinct_writer_is_nonblocking() {
         use rustix::fs::{OFlags, fcntl_getfl};
         use std::io::{Read, Write};
