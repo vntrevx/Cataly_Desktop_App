@@ -1,18 +1,15 @@
-use super::{Fault, MAX_JOBS, Reply, Request, SessionInfo, SessionPhase, call, respond};
+use super::{Fault, MAX_JOBS, Reply, Request, SessionInfo, SessionPhase, call_with_reply, respond};
 use SessionPhase::*;
 use std::io::{self, ErrorKind};
-use std::net::Shutdown;
-use std::os::unix::net::UnixStream;
 
 const ID: &str = "12ab5678-1234-4000-8123-000000000001";
 const OTHER: &str = "12ab5678-1234-4000-8123-000000000002";
 const BAD_ID: &str = "12ab5678_1234-4000-8123-000000000001";
 
 fn exchange(request: Request, reply: Reply) -> io::Result<Reply> {
-    let (mut client, mut server) = UnixStream::pair().unwrap();
+    let mut server = Vec::new();
     respond(&mut server, 7, reply).unwrap();
-    server.shutdown(Shutdown::Write).unwrap();
-    call(&mut client, 7, request)
+    call_with_reply(server, 7, request)
 }
 
 fn rejects(request: Request, reply: Reply) {

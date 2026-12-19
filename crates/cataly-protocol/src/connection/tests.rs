@@ -199,13 +199,33 @@ fn the_limit_counts_escaped_frame_bytes_exactly() {
     );
     assert!(direct.get_ref().is_empty());
 
-    let (mut conn, peer) = files_peer(&[&frame(1, Reply::Error(Fault::Denied))]);
-    assert!(matches!(
-        conn.call(open(plain, quotes + 1)),
-        Ok(Reply::Error(Fault::TooLarge))
-    ));
-    assert!(matches!(conn.call(fits), Ok(Reply::Error(Fault::Denied))));
-    assert_eq!(written(conn, peer), legacy);
+    // A full-size frame can exceed a default socket buffer (macOS), so the
+    // peer drains concurrently, bounded by size and a read timeout.
+    let (mut conn, mut peer) = files_peer(&[&frame(1, Reply::Error(Fault::Denied))]);
+    peer.set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let received = std::thread::scope(|scope| {
+        let reader = scope.spawn(|| {
+            assert!(matches!(
+                recv::<Opening>(&mut peer, 0, OPENING_LIMIT).unwrap(),
+                Opening::Connect(HostRole::Files)
+            ));
+            let mut requests = Vec::new();
+            (&mut peer)
+                .take(legacy.len() as u64 + 1)
+                .read_to_end(&mut requests)
+                .unwrap();
+            requests
+        });
+        assert!(matches!(
+            conn.call(open(plain, quotes + 1)),
+            Ok(Reply::Error(Fault::TooLarge))
+        ));
+        assert!(matches!(conn.call(fits), Ok(Reply::Error(Fault::Denied))));
+        drop(conn);
+        reader.join().unwrap()
+    });
+    assert_eq!(received, legacy);
 }
 
 #[test]

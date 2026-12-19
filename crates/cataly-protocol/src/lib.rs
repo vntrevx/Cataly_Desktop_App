@@ -1516,6 +1516,47 @@ impl Write for Bounded {
     }
 }
 
+/// Test duplex for parser cases: `call` writes into `sent` and reads the
+/// queued reply bytes, then EOF. Neither direction depends on a socket buffer.
+#[cfg(all(test, unix))]
+struct Wire {
+    reply: io::Cursor<Vec<u8>>,
+    sent: Vec<u8>,
+}
+
+#[cfg(all(test, unix))]
+impl Read for Wire {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.reply.read(buf)
+    }
+}
+
+#[cfg(all(test, unix))]
+impl Write for Wire {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.sent.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The real `call` against prepared reply bytes. Asserts that exactly the
+/// request's own frame was written once, or nothing for an oversized one.
+#[cfg(all(test, unix))]
+fn call_with_reply(reply: Vec<u8>, id: u64, request: Request) -> io::Result<Reply> {
+    let expected = request_frame(id, &request).unwrap().unwrap_or_default();
+    let mut wire = Wire {
+        reply: io::Cursor::new(reply),
+        sent: Vec::new(),
+    };
+    let result = call(&mut wire, id, request);
+    assert_eq!(wire.sent, expected);
+    result
+}
+
 #[cfg(all(test, unix))]
 fn write_block(out: &mut impl Write, data: &[u8], max: usize) -> io::Result<()> {
     if data.len() > max {
@@ -2726,9 +2767,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_review_bundle_must_match_its_revision_length_and_digest() {
-        use std::os::unix::net::UnixStream;
         for (revision, declared, body) in [(3, 2, "{}"), (2, 3, "{}"), (2, 2, "[]")] {
-            let (mut client, mut server) = UnixStream::pair().unwrap();
+            let mut server = Vec::new();
             respond(
                 &mut server,
                 4,
@@ -2740,14 +2780,13 @@ mod tests {
                 },
             )
             .unwrap();
-            server.shutdown(std::net::Shutdown::Write).unwrap();
             let request = Request::PrepareReview {
                 revision: 2,
                 indices: vec![0],
                 instruction: "review".into(),
             };
             assert_eq!(
-                call(&mut client, 4, request).unwrap_err().kind(),
+                call_with_reply(server, 4, request).unwrap_err().kind(),
                 ErrorKind::InvalidData
             );
         }
@@ -2755,12 +2794,10 @@ mod tests {
 
     #[cfg(unix)]
     fn exchange(request: Request, reply: Reply) -> io::Result<Reply> {
-        use std::os::unix::net::UnixStream;
-        let (mut client, mut server) = UnixStream::pair().unwrap();
+        let mut server = Vec::new();
         respond(&mut server, 7, reply).unwrap();
-        server.shutdown(std::net::Shutdown::Write).unwrap();
-        call(
-            &mut client,
+        call_with_reply(
+            server,
             7,
             Request::InWindow {
                 window: 2,
@@ -3657,9 +3694,8 @@ mod tests {
 
         #[test]
         fn draft_requires_exact_bounded_raw_utf8_even_when_digest_matches() {
-            use std::os::unix::net::UnixStream;
             let raw = |bytes: u64, hashed: &[u8], body: Option<&[u8]>| {
-                let (mut client, mut server) = UnixStream::pair().unwrap();
+                let mut server = Vec::new();
                 let header = Reply::DraftApproval {
                     session: SESSION.into(),
                     call: "id".into(),
@@ -3673,8 +3709,7 @@ mod tests {
                 if let Some(body) = body {
                     write_block(&mut server, body, MAX_TEXT).unwrap();
                 }
-                server.shutdown(std::net::Shutdown::Write).unwrap();
-                call(&mut client, 7, status())
+                call_with_reply(server, 7, status())
             };
             rejects(raw(2, b"ok", None));
             rejects(raw(2, b"ok", Some(b"no")));
@@ -4194,9 +4229,8 @@ mod tests {
 
         #[test]
         fn previous_page_must_end_at_requested_byte_without_splitting_utf8() {
-            use std::os::unix::net::UnixStream;
             let read = |before, offset, total, cursor, raw: &[u8]| {
-                let (mut client, mut server) = UnixStream::pair().unwrap();
+                let mut server = Vec::new();
                 let reply = Reply::Preview {
                     path: String::new(),
                     offset,
@@ -4206,8 +4240,7 @@ mod tests {
                 };
                 send(&mut server, 7, reply, MAX_REPLY).unwrap();
                 write_block(&mut server, raw, MAX_TEXT).unwrap();
-                server.shutdown(std::net::Shutdown::Write).unwrap();
-                call(&mut client, 7, text(TextQuery::PreviousPage { before }))
+                call_with_reply(server, 7, text(TextQuery::PreviousPage { before }))
             };
             assert!(matches!(
                 read(0, 0, 4, 7, b""),
@@ -4651,7 +4684,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn usage_rejects_stale_or_impossible_reports() {
-        use std::os::unix::net::UnixStream;
         let session = "a1b2c3d4-0000-4000-8000-000000000000";
         for (version, bytes, input) in [
             (2, Some(1), 1),
@@ -4659,7 +4691,7 @@ mod tests {
             (3, Some(0), 1),
             (3, Some(1), u64::MAX),
         ] {
-            let (mut client, mut server) = UnixStream::pair().unwrap();
+            let mut server = Vec::new();
             respond(
                 &mut server,
                 1,
@@ -4681,7 +4713,7 @@ mod tests {
                 version: 3,
             };
             assert_eq!(
-                call(&mut client, 1, request).unwrap_err().kind(),
+                call_with_reply(server, 1, request).unwrap_err().kind(),
                 ErrorKind::InvalidData
             );
         }
