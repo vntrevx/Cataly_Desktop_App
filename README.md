@@ -133,6 +133,8 @@ fn open(host: &Path, project: String) -> io::Result<Reply> {
 
 - `negotiate()` 또는 첫 `call()`에서 호스트 역할, 알림·예비 연결 유무, 크기와 동시 작업 한도를 확인합니다. 연결과 호출은 화면 스레드 밖에서 순서대로 처리하세요. 역할과 한도는 지원 범위이지 사용자 승인이 아닙니다.
 - `Connection::call`은 JSON으로 인코딩한 요청이 32 KiB를 넘으면 요청을 전송하지 않고 `Reply::Error(Fault::TooLarge)`를 반환합니다. 연결과 다른 창의 기준선은 유지됩니다. 같은 오류는 호스트에서도 올 수 있으므로 오류 이름만으로 전송 여부를 추측하지 마세요. ID를 직접 관리하는 저수준 `cataly_protocol::call`은 전송 전 크기 초과를 `InvalidInput`으로 구분하며 이때 ID는 소비되지 않습니다.
+- 승인처럼 전송 여부를 구분해야 하는 요청에는 `Connection::call_with_evidence`를 사용하세요. `Err(CallError::TooLarge)`는 로컬 크기 초과로, 연결과 다음 ID가 유지됩니다. `Err(CallError::NotWritten(_))`은 해당 요청을 한 바이트도 쓰지 못한 경우입니다. 연결 협상은 이미 시도했을 수 있습니다. 일부라도 쓴 뒤 응답 원문까지 확인하지 못하면 `Err(CallError::Unconfirmed(_))`입니다. 뒤의 두 경우에는 연결을 폐기하세요.
+- 이 구분은 화면에서 호스트까지의 단일 요청에만 해당합니다. `Ok(Reply::Error(...))`는 호스트가 반환한 응답입니다. 모델 전송·파일 적용·영수증 저장 여부는 별도로 확인하고, 이전 승인이나 결과가 불명확한 요청을 자동으로 다시 보내지 마세요.
 - `files`는 파일 검토, `engine`은 단발 진단, `sessions`는 세션 관리, `workspace`는 파일 검토와 세션 관리를 담당합니다. `local`과 `local-history`만 로컬 모델 요청 및 별도 승인 후 적용을 지원합니다. 후자만 원문 보관을 허용합니다.
 - `HostLaunch`가 익명 소켓을 연결합니다. 공개 포트나 별도 데몬은 없습니다. `hints: true`라면 `WatchSessions` 또는 `WatchTurns`로 처음부터 구독하세요. 보조 소켓에서 `read_session_change`를 한 번 읽은 뒤 해당 구독 요청으로 최신 상태를 다시 받습니다. 알림 자체는 완료 증거가 아닙니다.
 - `Local`에서 `standby: true`로 받은 예비 소켓은 정상 연결 후 제어선을 잃었을 때만 한 번 `Connection::resume`에 넘기세요. 기존 작업 조회·중지만 가능합니다. 최초 연결 실패나 중단된 명령을 재시도하는 수단이 아닙니다.

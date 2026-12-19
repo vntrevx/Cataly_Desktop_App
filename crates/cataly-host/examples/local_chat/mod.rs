@@ -2,8 +2,8 @@ mod check;
 mod draft;
 
 use cataly_protocol::{
-    Connection, ContextSource, Fault, Reply, Request, TextQuery, TextSource, TurnInfo, TurnOutcome,
-    TurnPhase, draft_set_prompt, read_session_change,
+    CallError, Connection, ContextSource, Fault, Reply, Request, TextQuery, TextSource, TurnInfo,
+    TurnOutcome, TurnPhase, draft_set_prompt, read_session_change,
 };
 use draft::Draft;
 use std::{
@@ -83,6 +83,20 @@ fn unexpected(reply: Reply) -> io::Error {
     }
 }
 
+/// A decision is sent once. Say whether the host could have received it,
+/// without the typed phrase, and never resend it.
+fn undelivered(action: &str, error: CallError) -> io::Error {
+    let (kind, host) = match &error {
+        CallError::TooLarge => (io::ErrorKind::InvalidInput, "received no decision"),
+        CallError::NotWritten(e) => (e.kind(), "received no decision"),
+        CallError::Unconfirmed(e) => (e.kind(), "may have accepted it"),
+    };
+    io::Error::new(
+        kind,
+        format!("Decision to {action}: {error}. The host {host}; not retrying."),
+    )
+}
+
 impl Client {
     fn prompt(&mut self, label: &str) -> io::Result<Option<String>> {
         write!(self.out, "{label}")?;
@@ -112,7 +126,11 @@ impl Client {
         let eof = decision.is_none();
         let input = decision.filter(|s| s == phrase).unwrap_or_default();
         let approved = !input.is_empty();
-        match self.host.call(request(input))? {
+        let reply = self
+            .host
+            .call_with_evidence(request(input))
+            .map_err(|error| undelivered(verb, error))?;
+        match reply {
             Reply::Turn(_) | Reply::CheckStatus(_) if approved => Ok(Decision::Approved),
             Reply::Error(Fault::Denied) if !approved && eof => Ok(Decision::End),
             Reply::Error(Fault::Denied) if !approved => Ok(Decision::Declined),

@@ -131,6 +131,10 @@ fn forward_iteration_matches_non_overlapping_original_ranges_across_seams() {
         "나",
         "가",
         "\u{10437}나",
+        "가abab",
+        "a",
+        "bab",
+        "abab",
     ];
     let doc = Document::new(&blocks).unwrap();
     let text = blocks.concat();
@@ -141,6 +145,7 @@ fn forward_iteration_matches_non_overlapping_original_ranges_across_seams() {
         "가\u{10437}나",
         "나가",
         "\u{10437}",
+        "abab",
         "x",
     ] {
         for from in 0..=text.len() {
@@ -154,6 +159,55 @@ fn forward_iteration_matches_non_overlapping_original_ranges_across_seams() {
         }
     }
     assert_eq!(doc.matches_from("", 0).next(), None);
+}
+
+#[test]
+fn paged_search_resumes_after_dense_hits_and_long_prefixes() {
+    use std::cell::Cell;
+
+    struct Block<'a>(&'a str, Option<&'a Cell<bool>>);
+
+    impl AsRef<str> for Block<'_> {
+        fn as_ref(&self) -> &str {
+            if let Some(read) = self.1 {
+                read.set(true);
+            }
+            self.0
+        }
+    }
+
+    let prefix = "a".repeat(255);
+    let query = format!("{prefix}b");
+    let left = "a".repeat(260);
+    let right = format!("{}b{query}{query}{prefix}", "a".repeat(120));
+    let blocks = [left.as_str(), right.as_str(), "a", "", "a", "b"];
+    let text = blocks.concat();
+    let expected: Vec<_> = text
+        .match_indices(query.as_str())
+        .map(|(i, hit)| i as u64..(i + hit.len()) as u64)
+        .collect();
+
+    let last_read = Cell::new(false);
+    let doc = Document::from_blocks(
+        blocks
+            .into_iter()
+            .enumerate()
+            .map(|(i, block)| Block(block, (i == blocks.len() - 1).then_some(&last_read))),
+    )
+    .unwrap();
+    last_read.set(false);
+    assert_eq!(doc.matches_from("b", doc.len() - 1).take(0).next(), None);
+    assert!(!last_read.get(), "an empty page read a block");
+
+    let mut hits = doc.matches_from(&query, 0);
+    let first: Vec<_> = hits.by_ref().take(3).collect();
+    assert_eq!(first, expected[..3]);
+    assert!(!last_read.get(), "the next page's seam was read early");
+    assert!(hits.eq(expected[3..].iter().cloned()));
+    assert!(
+        doc.matches_from(&query, first[2].end)
+            .eq(expected[3..].iter().cloned())
+    );
 }
 
 #[test]

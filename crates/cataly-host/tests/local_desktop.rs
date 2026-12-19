@@ -531,8 +531,22 @@ fn standby_resume_discards_unapproved_offer() {
         "expected standby to reject opening a new project, got {opened:?}"
     );
 
+    let fresh = wire::call(
+        &mut reserve,
+        4,
+        Request::OfferChat {
+            previous: None,
+            message: "A standby connection cannot issue a new approval.".into(),
+        },
+    )
+    .expect("standby offer request failed");
+    assert!(
+        matches!(&fresh, Reply::Error(Fault::Denied)),
+        "expected standby to reject a fresh model offer, got {fresh:?}"
+    );
+
     let watched =
-        wire::call(&mut reserve, 4, Request::WatchTurns).expect("standby watch request failed");
+        wire::call(&mut reserve, 5, Request::WatchTurns).expect("standby watch request failed");
     assert!(
         matches!(&watched, Reply::Turns(turns) if turns.is_empty()),
         "expected an empty standby turn snapshot, got {watched:?}"

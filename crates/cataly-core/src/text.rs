@@ -127,14 +127,7 @@ impl<B: AsRef<str>> Document<B> {
     }
 
     pub fn find(&self, query: &str, from: u64) -> Option<Range<u64>> {
-        if query.is_empty() || query.len() as u64 > self.len.checked_sub(from)? {
-            return None;
-        }
-        let (bi, off) = self.position(from)?;
-        let blocks = &self.blocks[bi..];
-        let first = &blocks[0].1.as_ref()[off..];
-        let rest = blocks[1..].iter().map(|(start, b)| (*start, b.as_ref()));
-        Self::search::<false>(query, from, first, rest)
+        self.matches_from(query, from).next()
     }
 
     /// Non-overlapping matches, in source bytes. Stop consuming the iterator
@@ -142,13 +135,20 @@ impl<B: AsRef<str>> Document<B> {
     pub fn matches_from<'a>(
         &'a self,
         query: &'a str,
-        mut from: u64,
+        from: u64,
     ) -> impl Iterator<Item = Range<u64>> + 'a {
-        std::iter::from_fn(move || {
-            let hit = self.find(query, from)?;
-            from = hit.end;
-            Some(hit)
+        std::iter::once_with(move || {
+            if query.is_empty() || query.len() as u64 > self.len.checked_sub(from)? {
+                return None;
+            }
+            let (bi, off) = self.position(from)?;
+            let blocks = &self.blocks[bi..];
+            let first = (from, &blocks[0].1.as_ref()[off..]);
+            let rest = blocks[1..].iter().map(|(start, b)| (*start, b.as_ref()));
+            Some(search::<false, _>(query, first, rest, str::match_indices))
         })
+        .flatten()
+        .flatten()
     }
 
     pub fn find_previous(&self, query: &str, before: u64) -> Option<Range<u64>> {
@@ -161,95 +161,14 @@ impl<B: AsRef<str>> Document<B> {
             off = self.blocks[bi].1.as_ref().len();
         }
         let (start, block) = &self.blocks[bi];
+        let first = (*start, &block.as_ref()[..off]);
         let rest = self.blocks[..bi]
             .iter()
             .rev()
             .map(|(start, b)| (*start, b.as_ref()));
-        Self::search::<true>(query, *start, &block.as_ref()[..off], rest)
-    }
-
-    fn search<'a, const REV: bool>(
-        query: &str,
-        start: u64,
-        first: &'a str,
-        rest: impl ExactSizeIterator<Item = (u64, &'a str)>,
-    ) -> Option<Range<u64>> {
-        let m = query.len();
-        let span = |at: u64| at..at + m as u64;
-        // Keep single buffers (live responses and individual pieces) allocation-free.
-        let hit = if REV {
-            first.rfind(query)
-        } else {
-            first.find(query)
-        };
-        if hit.is_some() || rest.len() == 0 {
-            return hit.map(|p| span(start + p as u64));
-        }
-
-        // Stream only possible boundary matches through KMP. The state is the
-        // longest prefix in traversal order; it can span arbitrarily many blocks.
-        let byte = |s: &[u8], i: usize| s[if REV { s.len() - 1 - i } else { i }];
-        let needle = |i| byte(query.as_bytes(), i);
-        // A miss without a partial boundary match needs no failure table.
-        let fail = std::cell::LazyCell::new(|| {
-            let mut table = vec![0usize; m];
-            let mut k = 0;
-            for i in 1..m {
-                while k > 0 && needle(i) != needle(k) {
-                    k = table[k - 1];
-                }
-                if needle(i) == needle(k) {
-                    k += 1;
-                }
-                table[i] = k;
-            }
-            table
-        });
-        let mut k = 0;
-        for (base, block) in std::iter::once((start, first)).chain(rest) {
-            let bytes = block.as_bytes();
-            let mut i = 0;
-            let mut scanned = false;
-            while i < bytes.len() {
-                // A candidate entering this block must end in its first m-1
-                // traversal bytes. Short blocks just carry the state onward.
-                if !scanned && bytes.len() >= m && (k == 0 || i == m - 1) {
-                    if base != start && block.contains(query) {
-                        // Only the winning block needs an overlap-aware reverse scan.
-                        let p = if REV {
-                            block.rfind(query)?
-                        } else {
-                            block.find(query)?
-                        };
-                        return Some(span(base + p as u64));
-                    }
-                    scanned = true;
-                    k = 0;
-                    // A match leaving the block must include its final byte.
-                    if m == 1 || !query.as_bytes().contains(&byte(bytes, bytes.len() - 1)) {
-                        break;
-                    }
-                    i = bytes.len() - (m - 1);
-                }
-                let b = byte(bytes, i);
-                while k > 0 && b != needle(k) {
-                    k = fail[k - 1];
-                }
-                if b == needle(k) {
-                    k += 1;
-                }
-                i += 1;
-                if k == m {
-                    let at = if REV {
-                        base + (bytes.len() - i) as u64
-                    } else {
-                        base + i as u64 - m as u64
-                    };
-                    return Some(span(at));
-                }
-            }
-        }
-        None
+        // The first reverse result is the rightmost hit, even if it overlaps
+        // a hit that a forward iterator would have returned.
+        search::<true, _>(query, first, rest, str::rmatch_indices).next()
     }
 
     /// Longest UTF-8 suffix of [0, before) within the byte budget.
@@ -306,6 +225,161 @@ impl<B: AsRef<str>> Document<B> {
             return None;
         }
         self.copy(from..end, max)
+    }
+}
+
+fn search<'a, const REV: bool, M: Iterator<Item = (usize, &'a str)>>(
+    query: &'a str,
+    first: (u64, &'a str),
+    mut rest: impl ExactSizeIterator<Item = (u64, &'a str)>,
+    block_matches: impl Fn(&'a str, &'a str) -> M,
+) -> impl Iterator<Item = Range<u64>> {
+    let m = query.len();
+    let mut current = Some(first);
+    let mut matches: Option<M> = None;
+    let mut consumed = 0;
+    let mut seams = Seams::<REV>::new(query.as_bytes());
+    std::iter::from_fn(move || {
+        loop {
+            let (base, block) = current?;
+            if let Some(indices) = &mut matches {
+                if let Some((at, _)) = indices.next() {
+                    consumed = if REV { block.len() - at } else { at + m };
+                    let start = base + at as u64;
+                    return Some(start..start + m as u64);
+                }
+                if rest.len() == 0 {
+                    return None;
+                }
+                let bytes = block.as_bytes();
+                let tail = if REV {
+                    &bytes[..bytes.len() - consumed]
+                } else {
+                    &bytes[consumed..]
+                };
+                seams.leave(tail);
+            } else {
+                // Crossing hits precede all local hits in traversal order.
+                // Short blocks never need a std search: just carry the KMP state.
+                if (seams.matched != 0 || block.len() < m && rest.len() != 0)
+                    && let Some(n) = seams.scan(block.as_bytes(), block.len().min(m - 1))
+                {
+                    if REV {
+                        let at = block.len() - n;
+                        current = Some((base, &block[..at]));
+                        let start = base + at as u64;
+                        return Some(start..start + m as u64);
+                    }
+                    let end = base + n as u64;
+                    current = Some((end, &block[n..]));
+                    return Some(end - m as u64..end);
+                }
+                if block.len() >= m {
+                    consumed = 0;
+                    matches = Some(block_matches(block, query));
+                    continue;
+                }
+            }
+            current = rest.next();
+            matches = None;
+        }
+    })
+}
+
+// The longest needle prefix in traversal order, possibly spanning many blocks.
+// The failure table is shared by all seam checks in a search.
+struct Seams<'a, const REV: bool> {
+    needle: &'a [u8],
+    matched: usize,
+    failure: Option<FailureTable>,
+}
+
+enum FailureTable {
+    // Short needles stay allocation-free even when a seam needs fallback.
+    Inline([usize; 8]),
+    Heap(Vec<usize>),
+}
+
+impl<'a, const REV: bool> Seams<'a, REV> {
+    fn new(needle: &'a [u8]) -> Self {
+        Self {
+            needle,
+            matched: 0,
+            failure: None,
+        }
+    }
+
+    fn byte(bytes: &[u8], i: usize) -> u8 {
+        bytes[if REV { bytes.len() - 1 - i } else { i }]
+    }
+
+    fn failure_table(needle: &[u8]) -> FailureTable {
+        let mut storage = if needle.len() <= 8 {
+            FailureTable::Inline([0; 8])
+        } else {
+            FailureTable::Heap(vec![0; needle.len()])
+        };
+        let table = match &mut storage {
+            FailureTable::Inline(table) => &mut table[..needle.len()],
+            FailureTable::Heap(table) => table.as_mut_slice(),
+        };
+        let mut k = 0;
+        for i in 1..needle.len() {
+            let b = Self::byte(needle, i);
+            while k > 0 && b != Self::byte(needle, k) {
+                k = table[k - 1];
+            }
+            if b == Self::byte(needle, k) {
+                k += 1;
+            }
+            table[i] = k;
+        }
+        storage
+    }
+
+    fn scan(&mut self, bytes: &[u8], limit: usize) -> Option<usize> {
+        let needle = self.needle;
+        let mut k = self.matched;
+        for i in 0..limit {
+            let b = Self::byte(bytes, i);
+            while k > 0 && b != Self::byte(needle, k) {
+                k = match self
+                    .failure
+                    .get_or_insert_with(|| Self::failure_table(needle))
+                {
+                    FailureTable::Inline(table) => table[k - 1],
+                    FailureTable::Heap(table) => table[k - 1],
+                };
+            }
+            if b == Self::byte(needle, k) {
+                k += 1;
+                if k == needle.len() {
+                    self.matched = 0;
+                    return Some(i + 1);
+                }
+            }
+        }
+        self.matched = k;
+        None
+    }
+
+    fn leave(&mut self, tail: &[u8]) {
+        self.matched = 0;
+        // Only the unmatched final m-1 bytes can start a crossing hit.
+        let n = tail.len().min(self.needle.len() - 1);
+        if n == 0 {
+            return;
+        }
+        let (tail, prefix) = if REV {
+            (&tail[..n], &self.needle[self.needle.len() - n..])
+        } else {
+            (&tail[tail.len() - n..], &self.needle[..n])
+        };
+        if tail == prefix {
+            self.matched = n;
+        } else if self.needle.contains(&Self::byte(tail, n - 1)) {
+            let _ = self.scan(tail, n);
+        }
     }
 }
 

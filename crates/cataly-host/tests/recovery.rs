@@ -204,6 +204,117 @@ fn recovery_is_read_only_and_keeps_startup_status() {
     assert!(host.wait().unwrap().success());
 }
 
+// Captured from 2f95879 using a synthetic loopback response, one temporary
+// file and an offline check. Do not regenerate with the reader under test.
+#[test]
+fn restores_v1_snapshot_and_shows_the_same_outcomes_over_ipc_and_cli() {
+    const SHA: &str = "f93f2be68393966361e1b42dea76ab817f9d973b3db3a837158e95f5e44039bf";
+    const EDIT: &str = "3b75482c-077e-4c1b-8ccf-aa0da048bf1f";
+    const CHECK: &str = "3d5b3350-37f8-4e1b-9696-a0586b744e76";
+    let src = private_dir();
+    let dest = private_dir();
+    let records = dest.path().join("restored");
+    let samples = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/records-v1");
+    for entry in fs::read_dir(samples).unwrap() {
+        let entry = entry.unwrap();
+        put(
+            &src.path().join(entry.file_name()),
+            &fs::read_to_string(entry.path()).unwrap(),
+        );
+    }
+    let restored = std::process::Command::new(HOST)
+        .env_clear()
+        .arg("restore-records")
+        .arg(src.path())
+        .arg(SHA)
+        .arg(&records)
+        .output()
+        .unwrap();
+    assert!(restored.status.success(), "{restored:?}");
+    let (mut conn, mut host) = connect(&records);
+    let Reply::Recovery(rows) = conn.call(Request::Recovery).unwrap() else {
+        panic!("expected restored status");
+    };
+    assert_eq!(rows.len(), 3);
+    for (id, ext, kind, state, outcome) in [
+        (
+            EDIT,
+            "review",
+            RecordKind::Review,
+            RecordState::Confirmed,
+            "state=confirmed",
+        ),
+        (
+            EDIT,
+            "apply",
+            RecordKind::Apply,
+            RecordState::Applied,
+            "outcome=applied",
+        ),
+        (
+            CHECK,
+            "check",
+            RecordKind::Check,
+            RecordState::Exited(0),
+            "exit=0",
+        ),
+    ] {
+        let found = detail(&mut conn, id, kind).unwrap();
+        assert_eq!(
+            found.record,
+            RecoveryRecord {
+                session: id.into(),
+                kind,
+                state,
+                archived: false,
+            }
+        );
+        assert!(rows.contains(&found.record));
+        match (kind, found.evidence) {
+            (
+                RecordKind::Review,
+                RecordEvidence::Review {
+                    revision: 3,
+                    missing_from: None,
+                    ..
+                },
+            )
+            | (RecordKind::Check, RecordEvidence::Check { .. }) => (),
+            (
+                RecordKind::Apply,
+                RecordEvidence::Apply {
+                    indices,
+                    outcome: ApplyResult::Finished(steps),
+                    ..
+                },
+            ) if indices == [0] && steps == [ApplyStep::Applied] => (),
+            other => panic!("unexpected evidence: {other:?}"),
+        }
+        let name = format!("{id}.{ext}");
+        let path = records.join(&name);
+        let out = std::process::Command::new(HOST)
+            .env_clear()
+            .arg(format!("inspect-{ext}"))
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let text = String::from_utf8(out.stdout).unwrap();
+        for field in [outcome, "retry=never", &format!("session={id}")] {
+            assert!(
+                text.split_ascii_whitespace().any(|word| word == field),
+                "{text}"
+            );
+        }
+        assert_eq!(
+            fs::read(path).unwrap(),
+            fs::read(src.path().join(name)).unwrap()
+        );
+    }
+    drop(conn);
+    assert!(host.wait().unwrap().success());
+}
+
 #[test]
 fn detail_distinguishes_receipts_by_session_and_kind() {
     let dir = private_dir();

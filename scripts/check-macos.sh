@@ -83,11 +83,12 @@ cargo_native() {
 }
 report=$scratch/native-tests.log
 run_tests() {
-    if ! cargo_native test --no-fail-fast "$@" -- --format pretty --color never > "$report"; then
-        /bin/cat "$report" >&2
-        fail 'The native backend tests failed.'
-    fi
-    /bin/cat "$report"
+    # Show the stalled test even if the runner kills the job. POSIX sh only
+    # reports tee's exit status, so require a fresh Cargo success marker too.
+    /bin/rm -f "$scratch/passed"
+    (cargo_native test --no-fail-fast "$@" -- --format pretty --color never &&
+        : > "$scratch/passed") | /usr/bin/tee "$report"
+    [ -f "$scratch/passed" ] || fail 'The native backend tests failed.'
 }
 
 # A missing cfg-gated test, ignored test, or empty test binary is not a pass.
@@ -100,6 +101,9 @@ require_passed() {
 run_tests -p cataly-core -p cataly-protocol -p cataly-host --tests
 require_passed \
     connection::tests::unavailable_roles_do_not_exchange_openings_or_resume \
+    connection::tests::typed_local_too_large_keeps_ids_and_host_faults_stay_replies \
+    connection::tests::a_write_deadline_on_a_full_socket_is_not_written \
+    connection::tests::cut_or_mismatched_replies_and_bodies_are_unconfirmed \
     macos_rejects_unavailable_roles_before_even_resolving_the_host \
     macos_accepts_system_paths_but_not_links_or_writable_ancestors \
     project::darwin::long_unicode_names_produce_a_partial_listing_that_fits_the_wire \
@@ -129,6 +133,7 @@ require_passed \
     review_reopens_verify_before_using_warm_snapshots_and_keep_old_pins \
     continued_review_pins_original_session_and_needs_the_exact_ancestor \
     pending_receipt_round_trips_and_existing_targets_are_preserved \
+    restores_v1_snapshot_and_shows_the_same_outcomes_over_ipc_and_cli \
     backup_rejects_busy_linked_and_damaged_sources_without_partial_targets \
     probe::local::journal::snapshot::tests::nested_busy_or_unlisted_sources_leave_no_destination \
     probe::local::journal::writer::competing_writer_and_replacement_do_not_inherit_authority \

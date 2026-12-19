@@ -1,7 +1,8 @@
 //! Explicit `connect` launch mode. A failed opening never falls back to a
 //! legacy request or carries a project path, prompt or approval.
-use super::{Deadline, Fault, Reply, Request, call_framed, recv, request_frame, send};
+use super::{Deadline, Fault, Reply, Request, read_reply, recv, request_frame, send};
 use serde::{Deserialize, Serialize};
+use std::fmt;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
@@ -131,10 +132,61 @@ pub fn accept(
     )
 }
 
+/// Why a UI→host request produced no reply. It describes delivery of this
+/// one IPC request, never whether the host or a model acted on it. Any
+/// `Reply`, including a host-reported `Reply::Error(Fault::TooLarge)`, is a
+/// reply, not a `CallError`.
+#[derive(Debug)]
+pub enum CallError {
+    /// Rejected locally: the encoded frame exceeds the limit. Nothing was
+    /// written, the ID was not spent, and the connection stays usable.
+    TooLarge,
+    /// No byte of the business frame reached the socket: the connection was
+    /// already closed, discovery or preflight failed, or the write was
+    /// refused before the OS accepted any byte. The connection is closed.
+    NotWritten(io::Error),
+    /// Some or all of the frame was accepted by the OS, but no valid, complete
+    /// reply followed. The host may have received and executed the request.
+    /// The connection is closed. Never infer failure or resend automatically.
+    Unconfirmed(io::Error),
+}
+
+impl fmt::Display for CallError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TooLarge => f.write_str("request too large; not sent"),
+            Self::NotWritten(error) => write!(f, "request not sent: {error}"),
+            Self::Unconfirmed(error) => write!(f, "request delivery unconfirmed: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for CallError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::TooLarge => None,
+            Self::NotWritten(error) | Self::Unconfirmed(error) => Some(error),
+        }
+    }
+}
+
+/// Keeps the transport kind (`InvalidInput` for `TooLarge`, as in
+/// `crate::call`) and wraps the evidence, which `get_ref` can recover.
+impl From<CallError> for io::Error {
+    fn from(error: CallError) -> Self {
+        let kind = match &error {
+            CallError::TooLarge => ErrorKind::InvalidInput,
+            CallError::NotWritten(e) | CallError::Unconfirmed(e) => e.kind(),
+        };
+        io::Error::new(kind, error)
+    }
+}
+
 /// One blocking, ordered stream. Constructing it performs no I/O. Use on a
 /// worker thread. Transport errors close the stream; `Reply::Error` does not.
-/// A request too large to frame yields `Reply::Error(Fault::TooLarge)`
-/// without writing it or spending its ID; the stream stays usable.
+/// A request too large to frame is neither written nor spends its ID, and
+/// the stream stays usable: `call` returns `Reply::Error(Fault::TooLarge)`,
+/// `call_with_evidence` returns `CallError::TooLarge`.
 pub struct Connection {
     socket: UnixStream,
     budget: Duration,
@@ -194,43 +246,71 @@ impl Connection {
             return Ok(caps);
         }
         self.expected.ok_or(ErrorKind::Unsupported)?;
-        self.exchange(|_, caps, _| caps.ok_or(ErrorKind::InvalidData.into()))
-    }
-
-    pub fn call(&mut self, request: Request) -> io::Result<Reply> {
-        self.exchange(|stream, _, next| {
-            let id = *next;
-            let Some(frame) = request_frame(id, &request)? else {
-                return Ok(Reply::Error(Fault::TooLarge));
-            };
-            *next = id.checked_add(1).ok_or(ErrorKind::InvalidData)?;
-            call_framed(stream, id, request, &frame)
+        self.exchange(std::convert::identity, |_, caps, _| {
+            caps.ok_or(ErrorKind::InvalidData.into())
         })
     }
 
-    fn exchange<T>(
+    /// `call_with_evidence` without the evidence: a local `TooLarge` becomes
+    /// `Reply::Error(Fault::TooLarge)` and transport errors are unwrapped.
+    pub fn call(&mut self, request: Request) -> io::Result<Reply> {
+        match self.call_with_evidence(request) {
+            Ok(reply) => Ok(reply),
+            Err(CallError::TooLarge) => Ok(Reply::Error(Fault::TooLarge)),
+            Err(CallError::NotWritten(error) | CallError::Unconfirmed(error)) => Err(error),
+        }
+    }
+
+    /// Sends `request` once and reports whether the host could have received
+    /// it. Never resends; see `CallError`.
+    pub fn call_with_evidence(&mut self, request: Request) -> Result<Reply, CallError> {
+        self.exchange(CallError::NotWritten, |stream, _, next| {
+            let id = *next;
+            let frame = match request_frame(id, &request) {
+                Ok(Some(frame)) => frame,
+                Ok(None) => return Ok(None),
+                Err(error) => return Err(CallError::NotWritten(error)),
+            };
+            *next = id
+                .checked_add(1)
+                .ok_or_else(|| CallError::NotWritten(ErrorKind::InvalidData.into()))?;
+            // The deadline can report `TimedOut` for a write the OS accepted,
+            // so the accepted byte count, not the error, decides.
+            let before = stream.written();
+            if let Err(error) = stream.write_all(&frame) {
+                return Err(if stream.written() == before {
+                    CallError::NotWritten(error)
+                } else {
+                    CallError::Unconfirmed(error)
+                });
+            }
+            read_reply(stream, id, request)
+                .map(Some)
+                .map_err(CallError::Unconfirmed)
+        })?
+        .ok_or(CallError::TooLarge)
+    }
+
+    /// `lost` maps failures before `action` runs: a closed stream, an invalid
+    /// budget or discovery. None of them writes a business frame.
+    fn exchange<T, E>(
         &mut self,
-        action: impl FnOnce(&mut Deadline<'_>, Option<Capabilities>, &mut u64) -> io::Result<T>,
-    ) -> io::Result<T> {
-        let mut next = self.next.take().ok_or(ErrorKind::NotConnected)?;
+        lost: fn(io::Error) -> E,
+        action: impl FnOnce(&mut Deadline<'_>, Option<Capabilities>, &mut u64) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let mut next = self
+            .next
+            .take()
+            .ok_or_else(|| lost(ErrorKind::NotConnected.into()))?;
         let result = (|| {
             let expires = Instant::now()
                 .checked_add(self.budget)
-                .ok_or(ErrorKind::InvalidInput)?;
+                .ok_or_else(|| lost(ErrorKind::InvalidInput.into()))?;
             let mut stream = Deadline::new(&self.socket, expires);
             if let Some(role) = self.expected
                 && self.capabilities.is_none()
             {
-                role.check_platform()?;
-                send(&mut stream, 0, Opening::Connect(role), OPENING_LIMIT)?;
-                let caps: Capabilities = recv(&mut stream, 0, OPENING_LIMIT)?;
-                if caps != Capabilities::new(role, caps.hints, caps.standby)?
-                    || self
-                        .channels
-                        .is_some_and(|expected| expected != (caps.hints, caps.standby))
-                {
-                    return Err(ErrorKind::InvalidData.into());
-                }
+                let caps = discover(&mut stream, role, self.channels).map_err(lost)?;
                 self.capabilities = Some(caps);
             }
             action(&mut stream, self.capabilities, &mut next)
@@ -242,6 +322,22 @@ impl Connection {
         }
         result
     }
+}
+
+fn discover(
+    stream: &mut Deadline<'_>,
+    role: HostRole,
+    channels: Option<(bool, bool)>,
+) -> io::Result<Capabilities> {
+    role.check_platform()?;
+    send(stream, 0, Opening::Connect(role), OPENING_LIMIT)?;
+    let caps: Capabilities = recv(stream, 0, OPENING_LIMIT)?;
+    if caps != Capabilities::new(role, caps.hints, caps.standby)?
+        || channels.is_some_and(|expected| expected != (caps.hints, caps.standby))
+    {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    Ok(caps)
 }
 
 impl Drop for Connection {

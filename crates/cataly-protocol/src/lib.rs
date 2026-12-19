@@ -4,7 +4,7 @@
 #[cfg(unix)]
 mod connection;
 #[cfg(unix)]
-pub use connection::{Capabilities, Connection, HostRole, OPENING_LIMIT, accept};
+pub use connection::{CallError, Capabilities, Connection, HostRole, OPENING_LIMIT, accept};
 #[cfg(unix)]
 mod deadline;
 #[cfg(unix)]
@@ -1941,7 +1941,8 @@ fn valid_sessions(items: &[SessionInfo]) -> bool {
 /// the stream stays in sync; every other error leaves the stream unusable.
 pub fn call(stream: &mut (impl Read + Write), id: u64, request: Request) -> io::Result<Reply> {
     let frame = request_frame(id, &request)?.ok_or(ErrorKind::InvalidInput)?;
-    call_framed(stream, id, request, &frame)
+    stream.write_all(&frame)?;
+    read_reply(stream, id, request)
 }
 
 /// `None`: the request exceeds the frame limit. Performs no I/O.
@@ -1949,14 +1950,8 @@ fn request_frame(id: u64, request: &Request) -> io::Result<Option<Vec<u8>>> {
     encode(id, request, MAX_REQUEST)
 }
 
-/// Sends a frame from `request_frame` for the same `id` and `request`.
-fn call_framed(
-    stream: &mut (impl Read + Write),
-    id: u64,
-    request: Request,
-    frame: &[u8],
-) -> io::Result<Reply> {
-    stream.write_all(frame)?;
+/// Reads and validates the reply to `request`, already written as frame `id`.
+fn read_reply(stream: &mut impl Read, id: u64, request: Request) -> io::Result<Reply> {
     let (request, in_window) = match request {
         Request::InWindow { request, .. } => (*request, true),
         request => (request, false),

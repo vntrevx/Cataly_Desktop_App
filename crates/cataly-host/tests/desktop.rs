@@ -152,6 +152,45 @@ fn ipc_v2_rejects_partial_requests_and_accepts_clean_eof() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn partial_request_delivery_is_unconfirmed_and_cannot_be_replayed() {
+    use cataly_protocol::{CallError, Connection, HostRole, accept};
+    use std::io::ErrorKind;
+
+    let (socket, mut peer) = UnixStream::pair().unwrap();
+    rustix::net::sockopt::set_socket_send_buffer_size(&socket, 2048).unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let mut client = Connection::new(socket, HostRole::Files, Duration::from_millis(500));
+    std::thread::scope(|scope| {
+        scope.spawn(|| accept(&mut peer, HostRole::Files, false, false).unwrap());
+        client.negotiate().unwrap();
+    });
+
+    // Stop consuming after the opening. The kernel accepts the start of a
+    // valid frame but cannot buffer the entire request before the deadline.
+    let request = Request::Open {
+        path: "x".repeat(24 * 1024),
+    };
+    assert!(matches!(
+        client.call_with_evidence(request),
+        Err(CallError::Unconfirmed(error)) if error.kind() == ErrorKind::TimedOut
+    ));
+    assert!(matches!(
+        client.call_with_evidence(Request::OpenWindow),
+        Err(CallError::NotWritten(error)) if error.kind() == ErrorKind::NotConnected
+    ));
+    let mut prefix = Vec::new();
+    peer.read_to_end(&mut prefix).unwrap();
+    let size = u32::from_be_bytes(prefix[..4].try_into().unwrap()) as usize;
+    assert!(prefix.len() > 4 && prefix.len() < size + 4);
+    let (mut socket, mut child) = launch(&["files"]);
+    socket.write_all(&prefix).unwrap();
+    socket.shutdown(std::net::Shutdown::Write).unwrap();
+    assert_eq!(socket.read(&mut [0]).unwrap(), 0);
+    assert_eq!(child.wait().unwrap().code(), Some(2));
+}
+
 #[test]
 fn ipc_v2_preview_requires_the_complete_response() {
     use cataly_protocol as wire;

@@ -2,23 +2,26 @@
 #![cfg(target_os = "linux")]
 
 use cataly_protocol::{
-    CheckPhase, Connection, ContextSource, Fault, HostLaunch, HostRole, MAX_RELAY_BODY,
+    CallError, CheckPhase, Connection, ContextSource, Fault, HostLaunch, HostRole, MAX_RELAY_BODY,
     ProviderHold, RecordEvidence, RecordKind, RecordState, RecoveryRecord, Reply, Request,
-    TextQuery, TextSource, TurnOutcome, TurnPhase, read_session_change, review_digest,
+    SpawnedHost, TextQuery, TextSource, TurnInfo, TurnOutcome, TurnPhase, read_session_change,
+    review_digest,
 };
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::Errno;
-use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open};
+use rustix::process::{
+    Pid, PidfdFlags, Resource, Rlimit, Signal, pidfd_open, pidfd_send_signal, prlimit,
+};
 use std::fs::{self, Permissions};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::num::NonZeroUsize;
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -35,7 +38,7 @@ fn executable(name: &str) -> PathBuf {
 
 struct Host {
     child: Child,
-    // Set only by `crash`. Every other host must exit cleanly on its own.
+    // Set after reaping an intentionally faulted host.
     crashed: bool,
 }
 
@@ -43,13 +46,51 @@ impl Host {
     /// SIGKILL: the host gets no chance to finish its receipt or clean up.
     fn crash(&mut self) {
         self.child.kill().unwrap();
+        self.expect_signal_exit(Signal::KILL);
+    }
+
+    fn expect_signal_exit(&mut self, signal: Signal) {
         let status = self.child.wait().unwrap();
         self.crashed = true;
         assert_eq!(
             status.signal(),
-            Some(Signal::KILL.as_raw()),
+            Some(signal.as_raw()),
             "host exit: {status}"
         );
+        assert!(!status.core_dumped(), "test host produced a core dump");
+    }
+
+    fn limit_receipt_writes(&mut self, bytes: usize) -> OwnedFd {
+        assert_no_children(self);
+        assert!(
+            self.child.try_wait().unwrap().is_none(),
+            "host already exited"
+        );
+        // This is our direct, unreaped Child. Its PID cannot be recycled even
+        // if it exits before prlimit; never pass None (the test process).
+        let pid = Pid::from_raw(i32::try_from(self.child.id()).unwrap()).unwrap();
+        let pin = pidfd_open(pid, PidfdFlags::empty()).unwrap();
+        assert!(!exited(&pin, Instant::now()), "host already exited");
+        let pattern =
+            fs::read_to_string("/proc/sys/kernel/core_pattern").expect("read Linux core routing");
+        // Linux ignores a zero limit for pipe handlers; one is the kernel's
+        // recursion sentinel and aborts the dump before starting the handler.
+        let core_limit = if pattern.starts_with('|') { 1 } else { 0 };
+        for (resource, bytes) in [
+            (Resource::Core, core_limit),
+            (Resource::Fsize, bytes as u64),
+        ] {
+            prlimit(
+                Some(pid),
+                resource,
+                Rlimit {
+                    current: Some(bytes),
+                    maximum: Some(bytes),
+                },
+            )
+            .unwrap();
+        }
+        pin
     }
 }
 
@@ -86,7 +127,9 @@ fn exited(pidfd: &OwnedFd, deadline: Instant) -> bool {
         let mut fds = [PollFd::new(pidfd, PollFlags::IN)];
         match poll(&mut fds, Some(&Timespec::try_from(remaining).unwrap())) {
             Err(Errno::INTR) => continue,
-            result => return matches!(result, Ok(1)),
+            Ok(0) => return false,
+            Ok(1) if fds[0].revents().intersects(PollFlags::IN | PollFlags::HUP) => return true,
+            result => panic!("pidfd poll: {result:?}, readiness={:?}", fds[0].revents()),
         }
     }
 }
@@ -105,8 +148,8 @@ fn read_proc(path: &str) -> Option<Vec<u8>> {
     }
 }
 
-// The pidfd is only ever waited on, never signalled. Keep it if the process
-// it names is still a child of `parent` once opened.
+// Verify the parent after opening the pidfd. Poll it last so procfs cannot
+// have supplied information for a recycled PID.
 fn pin_child(pid: i32, parent: i32) -> Option<OwnedFd> {
     let pidfd = match pidfd_open(Pid::from_raw(pid)?, PidfdFlags::empty()) {
         Ok(fd) => fd,
@@ -119,27 +162,30 @@ fn pin_child(pid: i32, parent: i32) -> Option<OwnedFd> {
         .lines()
         .find_map(|line| line.strip_prefix("PPid:"))
         .map(|value| value.trim().parse::<i32>().unwrap())?;
-    (ppid == parent).then_some(pidfd)
+    (ppid == parent && !exited(&pidfd, Instant::now())).then_some(pidfd)
 }
 
-/// Every process below the host, pinned by pidfd, and the private home its
-/// lease owner must remove after losing the host. Observation only: nothing
-/// here signals a process or deletes a path.
+/// Every observed process below the host, pinned by pidfd, and its private
+/// sandbox home. The OMP signal path must independently verify its victim.
 struct Descendants {
     pids: Vec<OwnedFd>,
+    engine: Option<(i32, usize)>,
     home: Option<PathBuf>,
 }
 
 impl Descendants {
-    fn of(host: &Host) -> Self {
+    fn of(host: &Host, conversation: &str) -> Self {
         use std::os::unix::ffi::OsStrExt;
         let mut tree = Self {
             pids: Vec::new(),
+            engine: None,
             home: None,
         };
         let mut owner = false;
-        let mut parents = vec![host.child.id() as i32];
-        while let Some(parent) = parents.pop() {
+        // The root is our unreaped Child. Pin every intermediate parent as
+        // well: only a still-live parent can prove this link in the tree.
+        let mut parents: Vec<(i32, Option<usize>)> = vec![(host.child.id() as i32, None)];
+        while let Some((parent, parent_pin)) = parents.pop() {
             let tasks = match fs::read_dir(format!("/proc/{parent}/task")) {
                 Ok(tasks) => tasks,
                 Err(e) if e.kind() == ErrorKind::NotFound => continue,
@@ -157,8 +203,26 @@ impl Descendants {
                         continue;
                     };
                     let argv = read_proc(&format!("/proc/{pid}/cmdline")).unwrap_or_default();
+                    let now = Instant::now();
+                    if exited(&pidfd, now)
+                        || parent_pin.is_some_and(|at| exited(&tree.pids[at], now))
+                    {
+                        continue;
+                    }
                     let argv: Vec<&[u8]> = argv.split(|&b| b == 0).collect();
                     owner |= argv.get(1) == Some(&&b"own-review-home"[..]);
+                    if argv
+                        .windows(2)
+                        .any(|pair| pair[0] == b"--mode" && pair[1] == b"rpc-ui")
+                        && argv.windows(2).any(|pair| {
+                            pair[0] == b"--session-id" && pair[1] == conversation.as_bytes()
+                        })
+                    {
+                        assert!(
+                            tree.engine.replace((pid, tree.pids.len())).is_none(),
+                            "multiple OMP candidates in the launched host's tree"
+                        );
+                    }
                     // The host starts the guard as `run ... -w <home> ...`.
                     if argv.get(1) == Some(&&b"run"[..])
                         && let Some(at) = argv.iter().position(|arg| *arg == b"-w")
@@ -175,25 +239,55 @@ impl Descendants {
                         let previous = tree.home.replace(home.clone());
                         assert!(previous.is_none_or(|other| other == home), "two homes");
                     }
+                    parents.push((pid, Some(tree.pids.len())));
                     tree.pids.push(pidfd);
-                    parents.push(pid);
                 }
             }
         }
         assert!(
-            owner && tree.home.is_some() && tree.pids.len() >= 2,
-            "missing lease owner or sandbox below the host"
+            owner && tree.engine.is_some() && tree.home.is_some(),
+            "missing lease owner, sandbox home or the approved OMP process"
         );
         tree
     }
 
-    /// Without the host, its lease owner must kill the sandbox and remove
-    /// the home, and nothing it started may survive. A leak fails loudly and
-    /// is left in place for inspection.
+    fn kill_engine(&self, omp: &Path) {
+        let (pid, at) = self.engine.unwrap();
+        let pinned = &self.pids[at];
+        let identity = |path: &Path| {
+            let meta = fs::metadata(path)
+                .unwrap_or_else(|e| panic!("cannot verify OMP victim at {path:?}: {e}"));
+            (meta.dev(), meta.ino())
+        };
+        let proc = PathBuf::from(format!("/proc/{pid}"));
+        assert_eq!(
+            identity(&proc.join("exe")),
+            identity(omp),
+            "refusing to signal a process whose executable is not the configured OMP"
+        );
+        assert_eq!(
+            identity(&proc.join("cwd")),
+            identity(&self.home.as_ref().unwrap().join("workspace")),
+            "refusing to signal an OMP process outside this sandbox"
+        );
+        // Readiness after identity checks rules out PID reuse during those
+        // reads. Only this pidfd (not an integer PID or process group) is sent.
+        assert!(
+            !exited(pinned, Instant::now()),
+            "OMP exited before injection"
+        );
+        pidfd_send_signal(pinned, Signal::KILL).unwrap();
+    }
+
+    /// All observed descendants must exit and the lease owner must remove
+    /// the home. A leak fails loudly and is left in place for inspection.
     fn settle(self) {
         let deadline = Instant::now() + TIMEOUT;
         for pidfd in &self.pids {
-            assert!(exited(pidfd, deadline), "a descendant outlived the host");
+            assert!(
+                exited(pidfd, deadline),
+                "an owned descendant survived cleanup"
+            );
         }
         let home = self.home.as_deref().unwrap();
         assert!(
@@ -437,16 +531,18 @@ fn receive_post(stream: &mut TcpStream, prompt: &str, response: &Response<'_>) -
     length
 }
 
-fn serve_post(mut stream: TcpStream, prompt: &str, response: &Response<'_>) -> u64 {
-    let length = receive_post(&mut stream, prompt, response);
-    let events = &response.events;
+fn write_sse(stream: &mut TcpStream, length: usize, initial: &str) {
     stream.set_write_timeout(Some(TIMEOUT)).unwrap();
     write!(
         stream,
-        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{events}",
-        events.len()
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{initial}"
     )
     .unwrap();
+}
+
+fn serve_post(mut stream: TcpStream, prompt: &str, response: &Response<'_>) -> u64 {
+    let length = receive_post(&mut stream, prompt, response);
+    write_sse(&mut stream, response.events.len(), &response.events);
     // The host requests Connection: close. No pipelined second request.
     assert_eq!(stream.read(&mut [0]).unwrap(), 0);
     length as u64
@@ -580,13 +676,14 @@ fn idle(client: &mut Connection, host: &Host) {
         );
         thread::sleep(Duration::from_millis(10));
     }
+    assert_no_children(host);
+}
+
+fn assert_no_children(host: &Host) {
     for task in fs::read_dir(format!("/proc/{}/task", host.child.id())).unwrap() {
         match fs::read_to_string(task.unwrap().path().join("children")) {
             Err(e) if e.kind() == ErrorKind::NotFound => continue, // thread exited
-            result => assert!(
-                result.unwrap().trim().is_empty(),
-                "child leaked after EndChat"
-            ),
+            result => assert!(result.unwrap().trim().is_empty(), "unexpected host child"),
         }
     }
 }
@@ -644,10 +741,14 @@ fn private_dir() -> tempfile::TempDir {
         .unwrap()
 }
 
-fn launch(sandlock: &Path, omp: &Path, role: HostRole) -> Live {
+fn local_listener() -> TcpListener {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     listener.set_nonblocking(true).unwrap();
-    relaunch(sandlock, omp, role, listener, private_dir())
+    listener
+}
+
+fn launch(sandlock: &Path, omp: &Path, role: HostRole) -> Live {
+    relaunch(sandlock, omp, role, local_listener(), private_dir())
 }
 
 // A fresh host on an existing provider endpoint and receipt directory.
@@ -658,37 +759,55 @@ fn relaunch(
     listener: TcpListener,
     records: tempfile::TempDir,
 ) -> Live {
-    let address = listener.local_addr().unwrap();
-    let (control, peer) = UnixStream::pair().unwrap();
-    let (hints, events) = UnixStream::pair().unwrap();
-    hints.set_read_timeout(Some(TIMEOUT)).unwrap();
-    let child = Command::new(env!("CARGO_BIN_EXE_cataly-host"))
-        .env_clear()
-        .current_dir("/")
-        .args(["connect", role.argument()])
-        .args([sandlock, omp])
-        .arg(address.port().to_string())
-        .arg(MODEL)
-        .arg(records.path())
-        .stdin(Stdio::from(OwnedFd::from(peer)))
-        .stdout(Stdio::from(OwnedFd::from(events)))
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+    connect_local(sandlock, omp, role, listener, records, false).0
+}
+
+fn connect_local(
+    sandlock: &Path,
+    omp: &Path,
+    role: HostRole,
+    listener: TcpListener,
+    records: tempfile::TempDir,
+    standby: bool,
+) -> (Live, Option<UnixStream>) {
+    let port = listener.local_addr().unwrap().port().to_string();
+    let SpawnedHost {
+        child,
+        connection: mut client,
+        hints,
+        standby: spare,
+    } = HostLaunch::Local {
+        guard: sandlock,
+        engine: omp,
+        port: &port,
+        model: MODEL,
+        records: records.path(),
+        keep_history: role == HostRole::LocalHistory,
+        standby,
+    }
+    .spawn(Path::new(env!("CARGO_BIN_EXE_cataly-host")))
+    .unwrap();
     let host = Host {
         child,
         crashed: false,
     };
-    let mut client = Connection::new(control, role, TIMEOUT);
-    assert!(client.negotiate().unwrap().hints);
+    let hints = hints.unwrap();
+    hints.set_read_timeout(Some(TIMEOUT)).unwrap();
+    let caps = client.negotiate().unwrap();
+    assert_eq!(caps.role, role);
+    assert!(caps.hints);
+    assert_eq!(caps.standby, standby);
     assert!(matches!(call(&mut client, Request::WatchTurns), Reply::Turns(t) if t.is_empty()));
-    Live {
-        client,
-        hints,
-        host,
-        listener,
-        records,
-    }
+    (
+        Live {
+            client,
+            hints,
+            host,
+            listener,
+            records,
+        },
+        spare,
+    )
 }
 
 fn native_selection(client: &mut Connection, session: &str, version: u64, raw: &str) {
@@ -957,12 +1076,16 @@ impl Live {
         self.offer(request, text, "CONTEXT-ONCE ")
     }
 
-    fn approve(&mut self, offer: &Offer, response: Response<'_>, turns: usize) -> u64 {
+    fn approve_once(&mut self, offer: &Offer) {
         no_post(&self.listener);
         let request = offer.decide(offer.phrase.clone());
         assert!(
             matches!(call(&mut self.client, request), Reply::Turn(t) if t.session == offer.session)
         );
+    }
+
+    fn approve(&mut self, offer: &Offer, response: Response<'_>, turns: usize) -> u64 {
+        self.approve_once(offer);
         let version = answer(
             &mut self.client,
             &mut self.hints,
@@ -1038,29 +1161,23 @@ impl Live {
     }
 }
 
-#[test]
-#[ignore = "requires trusted local OMP and Sandlock executables"]
-fn live_saved_edit_reopens_as_the_exact_displayed_diff_without_a_project() {
-    let mut live = launch(
-        &executable("CATALY_SANDLOCK"),
-        &executable("CATALY_OMP"),
-        HostRole::LocalHistory,
-    );
-    let project = private_dir();
-    let originals = [("a.txt", "one\r\n"), ("b.txt", "둘\n")];
-    for (file, text) in originals {
-        fs::write(project.path().join(file), text).unwrap();
-    }
+fn complete_edit(
+    live: &mut Live,
+    project: &Path,
+    paths: &[&str],
+    instruction: &str,
+    response: Response<'_>,
+) -> (String, u64) {
     let open = Request::Open {
-        path: project.path().to_str().unwrap().into(),
+        path: project.to_str().unwrap().into(),
     };
     assert!(matches!(
         call(&mut live.client, open),
         Reply::Listing { .. }
     ));
     let request = Request::PrepareEdit {
-        paths: originals.iter().map(|(name, _)| (*name).into()).collect(),
-        instruction: "Change both files.".into(),
+        paths: paths.iter().map(|&name| name.into()).collect(),
+        instruction: instruction.into(),
     };
     let Reply::ReviewBundle {
         revision,
@@ -1084,10 +1201,6 @@ fn live_saved_edit_reopens_as_the_exact_displayed_diff_without_a_project() {
         input: phrase,
     };
     assert!(matches!(call(&mut live.client, decision), Reply::Turn(t) if t.session == session));
-    let response = Response::new(
-        0,
-        r#"{"edits":[{"index":1,"text":"셋\n"},{"index":0,"text":"two\r\n"}]}"#,
-    );
     let version = answer(
         &mut live.client,
         &mut live.hints,
@@ -1096,6 +1209,33 @@ fn live_saved_edit_reopens_as_the_exact_displayed_diff_without_a_project() {
         &text,
         &response,
         1,
+    );
+    (session, version)
+}
+
+#[test]
+#[ignore = "requires trusted local OMP and Sandlock executables"]
+fn live_saved_edit_reopens_as_the_exact_displayed_diff_without_a_project() {
+    let mut live = launch(
+        &executable("CATALY_SANDLOCK"),
+        &executable("CATALY_OMP"),
+        HostRole::LocalHistory,
+    );
+    let project = private_dir();
+    let originals = [("a.txt", "one\r\n"), ("b.txt", "둘\n")];
+    for (file, text) in originals {
+        fs::write(project.path().join(file), text).unwrap();
+    }
+    let response = Response::new(
+        0,
+        r#"{"edits":[{"index":1,"text":"셋\n"},{"index":0,"text":"two\r\n"}]}"#,
+    );
+    let (session, version) = complete_edit(
+        &mut live,
+        project.path(),
+        &originals.map(|(file, _)| file),
+        "Change both files.",
+        response,
     );
     let Reply::EditPreview {
         text: displayed,
@@ -1747,7 +1887,7 @@ fn live_successful_http_status_cannot_mask_a_payment_error() {
 }
 
 // Waits for the single approved POST and reads all of it, without answering.
-fn pending_post(live: &mut Live, offer: &Offer) -> TcpStream {
+fn pending_post(live: &mut Live, offer: &Offer, response: &Response<'_>) -> TcpStream {
     let deadline = Instant::now() + Duration::from_secs(150);
     loop {
         let mut fds = [
@@ -1763,7 +1903,7 @@ fn pending_post(live: &mut Live, offer: &Offer) -> TcpStream {
         );
         if !fds[0].revents().is_empty() {
             let (mut stream, _) = live.listener.accept().unwrap();
-            receive_post(&mut stream, &offer.prompt, &Response::new(0, ""));
+            receive_post(&mut stream, &offer.prompt, response);
             return stream;
         }
         read_session_change(&mut live.hints).unwrap();
@@ -1777,62 +1917,108 @@ fn pending_post(live: &mut Live, offer: &Offer) -> TcpStream {
     }
 }
 
-#[test]
-#[ignore = "requires trusted local OMP and Sandlock executables"]
-fn live_host_sigkill_after_full_post_leaves_unresolved_receipt_without_replay() {
-    let sandlock = executable("CATALY_SANDLOCK");
-    let omp = executable("CATALY_OMP");
-    let mut live = Live::start();
-    let port = live.listener.local_addr().unwrap().port();
-    let offer = live.chat(None, "synthetic crash probe: one approved request");
-    assert!(matches!(
-        call(&mut live.client, offer.decide(offer.phrase.clone())),
-        Reply::Turn(t) if t.session == offer.session
-    ));
-    let mut upstream = pending_post(&mut live, &offer);
-    // The host authorized and wrote the whole body; nothing has answered it.
-    no_post(&live.listener);
-    let Reply::Turns(turns) = call(&mut live.client, Request::WatchTurns) else {
-        panic!("missing turn snapshot");
+fn only_turn(reply: Reply, session: &str) -> TurnInfo {
+    let Reply::Turns(mut turns) = reply else {
+        panic!("missing turn snapshot: {reply:?}");
     };
     assert!(
-        matches!(turns.as_slice(), [turn] if turn.session == offer.session
-            && turn.phase == TurnPhase::Sending
-            && turn.started
-            && !turn.success
-            && turn.bytes == 0),
+        matches!(turns.as_slice(), [turn] if turn.session == session),
         "{turns:?}"
     );
+    turns.pop().unwrap()
+}
 
-    // Gather the tree first: until the kill, a failure still drops the
-    // control connection before the host and takes the normal cleanup path.
-    let tree = Descendants::of(&live.host);
-    live.host.crash();
-    let Live {
+fn await_turn<T>(
+    client: &mut Connection,
+    hints: &mut UnixStream,
+    listener: &TcpListener,
+    session: &str,
+    mut at_checkpoint: impl FnMut(&mut Connection, TurnInfo) -> Option<T>,
+) -> T {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        no_post(listener);
+        let turn = only_turn(call(client, Request::WatchTurns), session);
+        if let Some(value) = at_checkpoint(client, turn) {
+            return value;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero(), "turn checkpoint not reached");
+        let mut fds = [
+            PollFd::new(listener, PollFlags::IN),
+            PollFd::new(&*hints, PollFlags::IN),
+        ];
+        assert!(
+            poll(&mut fds, Some(&Timespec::try_from(remaining).unwrap())).unwrap() > 0,
+            "turn checkpoint not reached"
+        );
+        assert!(fds[0].revents().is_empty(), "second provider connection");
+        read_session_change(&mut cataly_protocol::Deadline::new(&*hints, deadline)).unwrap();
+    }
+}
+
+fn assert_turn_text(client: &mut Connection, turn: &TurnInfo, expected: &str) {
+    let reply = call(
         client,
-        hints,
-        host,
-        listener,
-        records,
-    } = live;
-    drop((client, hints, host));
-    // The relay connection ends with the host: no response, no further bytes.
+        Request::ReadTurn {
+            session: turn.session.clone(),
+            version: turn.version,
+            offset: 0,
+        },
+    );
+    assert!(
+        matches!(&reply, Reply::Preview { offset: 0, total, text, .. }
+            if *total == expected.len() as u64 && text.as_str() == expected),
+        "wrong turn text: {reply:?}"
+    );
+}
+
+fn partial_response(live: &mut Live, offer: &Offer, text: &str) -> (TcpStream, TurnInfo) {
+    live.approve_once(offer);
+    let response = Response::new(0, text);
+    let mut upstream = pending_post(live, offer, &response);
+    let first = response.events.split_once("\n\n").unwrap().0.len() + 2;
+    // Keep the connection open and withhold the finish event and [DONE].
+    write_sse(
+        &mut upstream,
+        response.events.len(),
+        &response.events[..first],
+    );
+    let turn = await_turn(
+        &mut live.client,
+        &mut live.hints,
+        &live.listener,
+        &offer.session,
+        |client, turn| {
+            assert_ne!(
+                turn.phase,
+                TurnPhase::Finished,
+                "ended before SSE checkpoint: {turn:?}"
+            );
+            if turn.phase != TurnPhase::Responding || turn.bytes < text.len() as u64 {
+                return None;
+            }
+            assert!(
+                turn.started && !turn.success && !turn.storage_failed,
+                "{turn:?}"
+            );
+            assert_turn_text(client, &turn, text);
+            Some(turn)
+        },
+    );
+    (upstream, turn)
+}
+
+fn assert_upstream_closed(mut upstream: TcpStream) {
     upstream.set_read_timeout(Some(TIMEOUT)).unwrap();
     let end = upstream.read(&mut [0]);
-    assert!(
-        matches!(end, Ok(0)),
-        "relay connection after host exit: {end:?}"
-    );
-    tree.settle();
-    no_post(&listener);
+    assert!(matches!(end, Ok(0)), "relay connection after loss: {end:?}");
+}
 
-    let receipt = records.path().join(format!("{}.review", offer.session));
-    let saved = fs::read(&receipt).unwrap();
-    let mut reader = HostLaunch::Recovery {
-        records: records.path(),
-    }
-    .spawn(Path::new(env!("CARGO_BIN_EXE_cataly-host")))
-    .unwrap();
+fn reopened_review(records: &Path, offer: &Offer, states: &[RecordState]) -> Vec<RecoveryRecord> {
+    let mut reader = HostLaunch::Recovery { records }
+        .spawn(Path::new(env!("CARGO_BIN_EXE_cataly-host")))
+        .unwrap();
     let listed = reader.connection.call(Request::Recovery);
     let described = reader.connection.call(Request::RecordDetail {
         session: offer.session.clone(),
@@ -1842,11 +2028,9 @@ fn live_host_sigkill_after_full_post_leaves_unresolved_receipt_without_replay() 
     let Ok(Reply::Recovery(rows)) = listed else {
         panic!("missing recovery rows: {listed:?}");
     };
-    // An unanswered send is never a success and never "not sent".
     assert!(
         matches!(rows.as_slice(), [RecoveryRecord { session, kind: RecordKind::Review, state, archived: false }]
-            if *session == offer.session
-                && matches!(state, RecordState::Pending | RecordState::Unknown)),
+            if *session == offer.session && states.contains(state)),
         "{rows:?}"
     );
     let Ok(Reply::RecordDetail(detail)) = described else {
@@ -1858,11 +2042,59 @@ fn live_host_sigkill_after_full_post_leaves_unresolved_receipt_without_replay() 
             if bundle == review_digest(offer.prompt.as_bytes())),
         "{detail:?}"
     );
+    rows
+}
+
+fn crash_and_check_restart(
+    mut live: Live,
+    offer: &Offer,
+    upstream: TcpStream,
+    tree: Descendants,
+    pending_write: Option<Request>,
+) {
+    no_post(&live.listener);
+    live.host.crash();
+    let Live {
+        client,
+        hints,
+        host,
+        listener,
+        records,
+    } = live;
+    drop((client, hints, host));
+    assert_upstream_closed(upstream);
+    tree.settle();
+    assert_unresolved_restart(
+        listener,
+        records,
+        offer,
+        &[RecordState::Pending, RecordState::Unknown],
+        pending_write,
+    );
+}
+
+fn assert_unresolved_restart(
+    listener: TcpListener,
+    records: tempfile::TempDir,
+    offer: &Offer,
+    states: &[RecordState],
+    pending_write: Option<Request>,
+) {
+    no_post(&listener);
+    let port = listener.local_addr().unwrap().port();
+    let receipt = records.path().join(format!("{}.review", offer.session));
+    let saved = fs::read(&receipt).unwrap();
+    let rows = reopened_review(records.path(), offer, states);
     no_post(&listener);
 
-    // A real Local startup on the same endpoint and receipts: nothing is
-    // replayed, and no approval, old or new, may send until it is resolved.
-    let mut restarted = relaunch(&sandlock, &omp, HostRole::Local, listener, records);
+    // Even a fresh approval cannot make a send while earlier delivery is unresolved.
+    let mut restarted = relaunch(
+        &executable("CATALY_SANDLOCK"),
+        &executable("CATALY_OMP"),
+        HostRole::Local,
+        listener,
+        records,
+    );
     assert!(matches!(
         call(&mut restarted.client, Request::ProviderStatus),
         Reply::ProviderStatus { port: p, hold: Some(ProviderHold::Unresolved), .. } if p == port
@@ -1882,19 +2114,20 @@ fn live_host_sigkill_after_full_post_leaves_unresolved_receipt_without_replay() 
             .unwrap(),
         Reply::Error(Fault::Busy)
     ));
-    let fresh = restarted.chat(None, "synthetic follow-up after the crash");
-    assert!(matches!(
-        restarted
-            .client
-            .call(fresh.decide(fresh.phrase.clone()))
-            .unwrap(),
-        Reply::Error(Fault::Busy)
-    ));
-    no_post(&restarted.listener);
-    assert!(matches!(
-        call(&mut restarted.client, Request::WatchTurns),
-        Reply::Turns(t) if t.is_empty()
-    ));
+    if let Some(write) = pending_write {
+        assert!(matches!(
+            restarted.client.call(write).unwrap(),
+            Reply::Error(Fault::Busy)
+        ));
+        let status = Request::DraftStatus {
+            session: offer.session.clone(),
+        };
+        assert!(matches!(
+            restarted.client.call(status).unwrap(),
+            Reply::Error(Fault::UnknownSession)
+        ));
+    }
+    assert_fresh_chat_blocked(&mut restarted, Fault::Busy);
     let Live {
         client,
         host,
@@ -1904,6 +2137,464 @@ fn live_host_sigkill_after_full_post_leaves_unresolved_receipt_without_replay() 
     } = restarted;
     shutdown(client, host, &listener, records.path(), 1);
     assert_eq!(fs::read(&receipt).unwrap(), saved);
+}
+
+fn assert_fresh_chat_blocked(live: &mut Live, expected: Fault) {
+    let fresh = live.chat(None, "synthetic follow-up after the crash");
+    let reply = live
+        .client
+        .call(fresh.decide(fresh.phrase.clone()))
+        .unwrap();
+    assert!(
+        matches!(&reply, Reply::Error(fault) if *fault == expected),
+        "{reply:?}"
+    );
+    no_post(&live.listener);
+    assert!(matches!(
+        call(&mut live.client, Request::WatchTurns),
+        Reply::Turns(t) if t.is_empty()
+    ));
+}
+
+#[test]
+#[ignore = "requires trusted local OMP and Sandlock executables"]
+fn live_apply_host_loss_leaves_pending_or_torn_receipt_without_replay() {
+    const NAME: &str = "원본.txt";
+    const AFTER: &str = "적용된 내용\n";
+
+    for (tail_bytes, state, outcome, fault) in [
+        (0, "pending", "pending", Fault::Busy),
+        (1, "indeterminate", "unknown", Fault::Storage),
+    ] {
+        let mut live = Live::start();
+        let project = private_dir();
+        let file = project.path().join(NAME);
+        fs::write(&file, ORIGINAL).unwrap();
+        let response = Response::new(0, r#"{"edits":[{"index":0,"text":"적용된 내용\n"}]}"#);
+        let (session, _) = complete_edit(
+            &mut live,
+            project.path(),
+            &[NAME],
+            "Change the file.",
+            response,
+        );
+        let read = Request::ReadEdits {
+            session: session.clone(),
+        };
+        let Reply::EditPreview { sha256, paths, .. } = call(&mut live.client, read) else {
+            panic!("missing edit preview");
+        };
+        assert_eq!(paths, [NAME]);
+        let offer = Request::OfferApply {
+            session: session.clone(),
+            sha256,
+            indices: vec![0],
+        };
+        let Reply::ApplyOffer {
+            phrase,
+            sha256,
+            indices,
+            ..
+        } = call(&mut live.client, offer)
+        else {
+            panic!("missing apply approval");
+        };
+        let decide = || Request::DecideApply {
+            session: session.clone(),
+            input: phrase.clone(),
+        };
+        assert_eq!(fs::read_to_string(&file).unwrap(), ORIGINAL);
+        no_post(&live.listener);
+
+        // The receipt attempt is a new UUID of the same encoded width as the
+        // session. Allow either the complete header alone or one outcome byte.
+        let header_bytes = serde_json::to_vec(&("apply-v1", &session, &session, sha256, &indices))
+            .unwrap()
+            .len()
+            + 1;
+        let limit = header_bytes + tail_bytes;
+        let pin = live.host.limit_receipt_writes(limit);
+        let result = live.client.call_with_evidence(decide());
+        assert!(
+            matches!(&result, Err(CallError::Unconfirmed(_))),
+            "{result:?}"
+        );
+        assert!(
+            exited(&pin, Instant::now() + TIMEOUT),
+            "host survived the receipt write"
+        );
+        live.host.expect_signal_exit(Signal::XFSZ);
+        assert_eq!(fs::read_to_string(&file).unwrap(), AFTER);
+        let applied = fs::metadata(&file).unwrap();
+
+        let Live {
+            client,
+            hints,
+            host,
+            listener,
+            records,
+        } = live;
+        drop((client, hints, host));
+        no_post(&listener);
+        let receipt = records.path().join(format!("{session}.apply"));
+        let saved = fs::read(&receipt).unwrap();
+        assert_eq!(saved.len(), limit);
+        assert_eq!(
+            saved.iter().position(|&byte| byte == b'\n'),
+            Some(header_bytes - 1)
+        );
+
+        // This is our read-only host CLI, not an external fault injector.
+        let inspected = Command::new(env!("CARGO_BIN_EXE_cataly-host"))
+            .env_clear()
+            .arg("inspect-apply")
+            .arg(&receipt)
+            .output()
+            .unwrap();
+        assert_eq!(inspected.status.code(), Some(2), "{inspected:?}");
+        assert!(inspected.stderr.is_empty(), "{inspected:?}");
+        let text = std::str::from_utf8(&inspected.stdout).unwrap();
+        let mut lines = text.lines();
+        let summary = lines.next().unwrap();
+        assert!(
+            summary.starts_with(&format!("state={state} session={session} ")),
+            "{text}"
+        );
+        assert!(
+            summary.split_whitespace().any(|word| word == "retry=never"),
+            "{text}"
+        );
+        assert!(
+            lines
+                .next()
+                .is_some_and(|line| line.starts_with(&format!("index=0 outcome={outcome} "))),
+            "{text}"
+        );
+
+        let port = listener.local_addr().unwrap().port();
+        let mut restarted = relaunch(
+            &executable("CATALY_SANDLOCK"),
+            &executable("CATALY_OMP"),
+            HostRole::Local,
+            listener,
+            records,
+        );
+        assert!(matches!(
+            call(&mut restarted.client, Request::ProviderStatus),
+            Reply::ProviderStatus { port: p, hold: Some(ProviderHold::Unresolved), .. } if p == port
+        ));
+        let reply = restarted.client.call(decide()).unwrap();
+        assert!(
+            matches!(&reply, Reply::Error(actual) if *actual == fault),
+            "{reply:?}"
+        );
+        assert_fresh_chat_blocked(&mut restarted, fault);
+        assert_no_children(&restarted.host);
+
+        let Live {
+            client,
+            host,
+            listener,
+            records,
+            ..
+        } = restarted;
+        shutdown(client, host, &listener, records.path(), 2);
+        assert_eq!(fs::read(&receipt).unwrap(), saved);
+        let after = fs::metadata(&file).unwrap();
+        assert_eq!(
+            (after.dev(), after.ino(), after.modified().unwrap()),
+            (applied.dev(), applied.ino(), applied.modified().unwrap())
+        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), AFTER);
+    }
+}
+
+#[test]
+#[ignore = "requires trusted local OMP and Sandlock executables"]
+fn live_host_sigkill_after_full_post_leaves_unresolved_receipt_without_replay() {
+    let mut live = Live::start();
+    let offer = live.chat(None, "synthetic crash probe: one approved request");
+    live.approve_once(&offer);
+    let upstream = pending_post(&mut live, &offer, &Response::new(0, ""));
+    // The host wrote the whole body; nothing has answered it.
+    let turn = only_turn(call(&mut live.client, Request::WatchTurns), &offer.session);
+    assert!(
+        turn.phase == TurnPhase::Sending && turn.started && !turn.success && turn.bytes == 0,
+        "{turn:?}"
+    );
+    let tree = Descendants::of(&live.host, &offer.conversation);
+    crash_and_check_restart(live, &offer, upstream, tree, None);
+}
+
+#[test]
+#[ignore = "requires trusted local OMP and Sandlock executables"]
+fn live_primary_control_loss_resumes_same_turn_without_new_grants() {
+    let (mut live, spare) = connect_local(
+        &executable("CATALY_SANDLOCK"),
+        &executable("CATALY_OMP"),
+        HostRole::Local,
+        local_listener(),
+        private_dir(),
+        true,
+    );
+    let offer = live.chat(None, "synthetic primary loss during one approved turn");
+    let partial = "확정되지 않은 응답";
+    let (upstream, before) = partial_response(&mut live, &offer, partial);
+    let unused = live.chat(None, "synthetic offer that was never approved");
+    let tree = Descendants::of(&live.host, &offer.conversation);
+    let Live {
+        client,
+        mut hints,
+        host,
+        listener,
+        records,
+    } = live;
+    drop(client);
+
+    let (mut observer, snapshot) = Connection::resume(spare.unwrap(), TIMEOUT).unwrap();
+    let resumed = only_turn(snapshot, &offer.session);
+    assert_eq!(resumed.root, before.root);
+    assert!(
+        resumed.started && !resumed.success && !resumed.storage_failed,
+        "{resumed:?}"
+    );
+    assert!(resumed.version >= before.version);
+    assert_eq!(resumed.bytes, before.bytes);
+    for request in [
+        offer.decide(offer.phrase.clone()),
+        unused.decide(unused.phrase.clone()),
+        Request::OfferChat {
+            previous: None,
+            message: "no fresh offer on standby".into(),
+        },
+    ] {
+        let reply = observer.call(request).unwrap();
+        assert!(matches!(reply, Reply::Error(Fault::Denied)), "{reply:?}");
+        no_post(&listener);
+    }
+
+    // Standby observation does not inherit the primary's chat owner.
+    let terminal = await_turn(
+        &mut observer,
+        &mut hints,
+        &listener,
+        &offer.session,
+        |_, turn| (turn.phase == TurnPhase::Finished).then_some(turn),
+    );
+    assert_eq!(terminal.outcome(), TurnOutcome::Unknown, "{terminal:?}");
+    assert_eq!(terminal.cause, Some(Fault::Unavailable), "{terminal:?}");
+    assert!(!terminal.storage_failed, "{terminal:?}");
+    assert_turn_text(&mut observer, &terminal, partial);
+    assert_upstream_closed(upstream);
+    tree.settle();
+    shutdown(observer, host, &listener, records.path(), 1);
+    reopened_review(records.path(), &offer, &[RecordState::Unknown]);
+    no_post(&listener);
+}
+
+#[test]
+#[ignore = "requires trusted local OMP and Sandlock executables"]
+fn live_host_sigkill_mid_sse_leaves_unresolved_receipt_without_replay() {
+    let mut live = Live::start();
+    let offer = live.chat(None, "synthetic crash after the first visible delta");
+    let (upstream, _) = partial_response(&mut live, &offer, "아직 완료되지 않았습니다.");
+    let tree = Descendants::of(&live.host, &offer.conversation);
+    crash_and_check_restart(live, &offer, upstream, tree, None);
+}
+
+#[test]
+#[ignore = "requires trusted local OMP and Sandlock executables"]
+fn live_omp_sigkill_mid_sse_leaves_terminal_receipt_and_blocks_replay() {
+    let omp = executable("CATALY_OMP");
+    let mut live = Live::start();
+    let offer = live.chat(None, "synthetic engine loss after one approved POST");
+    let partial = "엔진 종료 전 응답 일부";
+    let (upstream, _) = partial_response(&mut live, &offer, partial);
+    let tree = Descendants::of(&live.host, &offer.conversation);
+    no_post(&live.listener);
+    tree.kill_engine(&omp);
+
+    // The controller stays alive to publish and persist the outcome itself.
+    let terminal = await_turn(
+        &mut live.client,
+        &mut live.hints,
+        &live.listener,
+        &offer.session,
+        |_, turn| (turn.phase == TurnPhase::Finished).then_some(turn),
+    );
+    assert_eq!(terminal.outcome(), TurnOutcome::Unknown, "{terminal:?}");
+    assert_eq!(terminal.cause, Some(Fault::Exited), "{terminal:?}");
+    assert!(!terminal.storage_failed, "{terminal:?}");
+    assert_turn_text(&mut live.client, &terminal, partial);
+    assert_upstream_closed(upstream);
+    tree.settle();
+    assert_no_children(&live.host);
+
+    let Live {
+        client,
+        host,
+        listener,
+        records,
+        ..
+    } = live;
+    shutdown(client, host, &listener, records.path(), 1);
+    assert_unresolved_restart(listener, records, &offer, &[RecordState::Unknown], None);
+}
+
+fn assert_unstarted(live: &mut Live) {
+    assert!(matches!(
+        call(&mut live.client, Request::WatchTurns),
+        Reply::Turns(turns) if turns.is_empty()
+    ));
+    assert!(matches!(
+        call(&mut live.client, Request::Resources),
+        Reply::Resources {
+            occupied: 0,
+            conversations: 0,
+            reserved: 0,
+            ..
+        }
+    ));
+    assert_no_children(&live.host);
+    no_post(&live.listener);
+    assert!(fs::read_dir(live.records.path()).unwrap().next().is_none());
+}
+
+#[test]
+#[ignore = "requires trusted local OMP and Sandlock executables"]
+fn live_host_sigkill_before_decision_discards_offer_without_execution() {
+    let mut live = Live::start();
+    let port = live.listener.local_addr().unwrap().port();
+    let offer = live.chat(None, "synthetic host loss before the decision");
+    assert_unstarted(&mut live);
+    live.host.crash();
+    let Live {
+        client,
+        hints,
+        host,
+        listener,
+        records,
+    } = live;
+    drop((client, hints, host));
+    no_post(&listener);
+
+    let mut restarted = relaunch(
+        &executable("CATALY_SANDLOCK"),
+        &executable("CATALY_OMP"),
+        HostRole::Local,
+        listener,
+        records,
+    );
+    assert!(matches!(
+        call(&mut restarted.client, Request::ProviderStatus),
+        Reply::ProviderStatus { port: p, hold: None, .. } if p == port
+    ));
+    assert!(matches!(
+        call(&mut restarted.client, Request::Recovery),
+        Reply::Recovery(rows) if rows.is_empty()
+    ));
+    assert!(matches!(
+        restarted
+            .client
+            .call(offer.decide(offer.phrase.clone()))
+            .unwrap(),
+        Reply::Error(Fault::Denied)
+    ));
+    assert_unstarted(&mut restarted);
+    restarted.finish(0);
+}
+
+#[test]
+#[ignore = "requires trusted local OMP and Sandlock executables"]
+fn live_host_sigkill_with_pending_draft_write_leaves_original_and_blocks_replay() {
+    let mut live = Live::start();
+    let project = private_dir();
+    let original = project.path().join("원본.txt");
+    fs::write(&original, ORIGINAL).unwrap();
+    let open = Request::Open {
+        path: project.path().to_str().unwrap().into(),
+    };
+    assert!(matches!(
+        call(&mut live.client, open),
+        Reply::Listing { .. }
+    ));
+
+    let message = "Write a short example to draft.txt";
+    let offer = live.offer(
+        Request::OfferDraft {
+            message: message.into(),
+        },
+        message.into(),
+        "DRAFT-ONCE ",
+    );
+    let draft = "승인 전에는 쓰지 않을 초안\n";
+    let writes = [ScratchWrite {
+        call: "pending_write",
+        index: 0,
+        text: draft,
+    }];
+    let response = Response::stream(0, draft, &writes);
+    live.approve_once(&offer);
+    let mut upstream = pending_post(&mut live, &offer, &response);
+    write_sse(&mut upstream, response.events.len(), &response.events);
+    let pending_write = await_turn(
+        &mut live.client,
+        &mut live.hints,
+        &live.listener,
+        &offer.session,
+        |client, turn| {
+            assert!(
+                turn.phase == TurnPhase::Sending
+                    && turn.started
+                    && !turn.success
+                    && !turn.editable
+                    && turn.bytes == 0
+                    && !turn.storage_failed,
+                "{turn:?}"
+            );
+            let status = Request::DraftStatus {
+                session: offer.session.clone(),
+            };
+            match client.call(status).unwrap() {
+                Reply::Error(Fault::Busy) => None,
+                Reply::DraftApproval {
+                    session,
+                    call,
+                    part: None,
+                    phrase,
+                    bytes,
+                    sha256,
+                    text,
+                } => {
+                    assert_eq!(session, offer.session);
+                    assert_eq!(call, writes[0].call);
+                    assert!(phrase.starts_with("WRITE-ONCE "));
+                    assert_eq!(bytes, draft.len() as u64);
+                    assert_eq!(text, draft);
+                    assert_eq!(sha256, review_digest(draft.as_bytes()));
+                    Some(Request::DecideDraft {
+                        session,
+                        call,
+                        sha256,
+                        input: phrase,
+                    })
+                }
+                reply => panic!("wrong draft status: {reply:?}"),
+            }
+        },
+    );
+
+    // The approval is on screen, but no write decision is ever sent to this host.
+    let tree = Descendants::of(&live.host, &offer.conversation);
+    let workspace = tree.home.as_ref().unwrap().join("workspace");
+    assert!(workspace.is_dir());
+    assert!(matches!(
+        fs::symlink_metadata(workspace.join("draft.txt")),
+        Err(e) if e.kind() == ErrorKind::NotFound
+    ));
+    assert_eq!(fs::read(&original).unwrap(), ORIGINAL.as_bytes());
+    crash_and_check_restart(live, &offer, upstream, tree, Some(pending_write));
+    assert_eq!(fs::read(&original).unwrap(), ORIGINAL.as_bytes());
 }
 
 const INSTRUCTION: &str = "Summarize only the selected data.";

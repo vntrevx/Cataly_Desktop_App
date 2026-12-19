@@ -96,15 +96,25 @@ fn lost_inherited_channels_stop_the_first_business_request() {
 
 const CHECK_1: &[u8] = b"\0\0\0\x23{\"version\":2,\"id\":1,\"body\":\"Check\"}";
 
-fn files_peer(replies: &[&[u8]]) -> (Connection, UnixStream) {
+/// A files host that has queued its discovery reply and stays open.
+fn files_peer_within(budget: Duration) -> (Connection, UnixStream, UnixStream) {
     let (socket, mut peer) = UnixStream::pair().unwrap();
     let files = Capabilities::new(HostRole::Files, false, false).unwrap();
     send(&mut peer, 0, files, OPENING_LIMIT).unwrap();
+    let local = socket.try_clone().unwrap();
+    (
+        Connection::new(socket, HostRole::Files, budget),
+        local,
+        peer,
+    )
+}
+
+fn files_peer(replies: &[&[u8]]) -> (Connection, UnixStream) {
+    let (conn, _, mut peer) = files_peer_within(Duration::from_secs(2));
     for reply in replies {
         peer.write_all(reply).unwrap();
     }
     peer.shutdown(Shutdown::Write).unwrap();
-    let conn = Connection::new(socket, HostRole::Files, Duration::from_secs(2));
     (conn, peer)
 }
 
@@ -224,6 +234,187 @@ fn reply_errors_after_a_local_too_large_stay_terminal() {
             );
         }
         assert_eq!(written(conn, peer), CHECK_1);
+    }
+}
+
+fn not_written(result: Result<Reply, CallError>) -> ErrorKind {
+    match result {
+        Err(CallError::NotWritten(error)) => error.kind(),
+        other => panic!("expected NotWritten, got {other:?}"),
+    }
+}
+
+fn unconfirmed(result: Result<Reply, CallError>) -> ErrorKind {
+    match result {
+        Err(CallError::Unconfirmed(error)) => error.kind(),
+        other => panic!("expected Unconfirmed, got {other:?}"),
+    }
+}
+
+#[test]
+fn typed_local_too_large_keeps_ids_and_host_faults_stay_replies() {
+    let (mut conn, peer) = files_peer(&[
+        &frame(1, Reply::Error(Fault::TooLarge)),
+        &frame(2, Reply::Error(Fault::Denied)),
+    ]);
+    // Discovery runs first; the oversized frame and its ID never leave.
+    assert!(matches!(
+        conn.call_with_evidence(oversized()),
+        Err(CallError::TooLarge)
+    ));
+    // The host's own TooLarge is an ordinary reply to request 1.
+    assert!(matches!(
+        conn.call_with_evidence(Request::Check),
+        Ok(Reply::Error(Fault::TooLarge))
+    ));
+    assert!(matches!(
+        conn.call_with_evidence(oversized()),
+        Err(CallError::TooLarge)
+    ));
+    assert!(matches!(
+        conn.call_with_evidence(Request::Check),
+        Ok(Reply::Error(Fault::Denied))
+    ));
+    // Request 3 is written, then the host closes without a reply.
+    assert_eq!(
+        unconfirmed(conn.call_with_evidence(Request::Check)),
+        ErrorKind::UnexpectedEof
+    );
+    assert_eq!(
+        not_written(conn.call_with_evidence(oversized())),
+        ErrorKind::NotConnected
+    );
+    let checks = [1, 2, 3].map(|id| frame(id, Request::Check)).concat();
+    assert_eq!(written(conn, peer), checks);
+}
+
+#[test]
+fn failed_openings_and_spent_budgets_write_no_request() {
+    let (socket, mut peer) = UnixStream::pair().unwrap();
+    let elevated = Capabilities::new(HostRole::Workspace, false, false).unwrap();
+    send(&mut peer, 0, elevated, OPENING_LIMIT).unwrap();
+    let mut conn = Connection::new(socket, HostRole::Files, Duration::from_secs(2));
+    assert_eq!(
+        not_written(conn.call_with_evidence(Request::Check)),
+        ErrorKind::InvalidData
+    );
+    assert_eq!(
+        not_written(conn.call_with_evidence(Request::Check)),
+        ErrorKind::NotConnected
+    );
+    assert!(written(conn, peer).is_empty());
+
+    // No time left: not even the opening is written.
+    let (socket, mut peer) = UnixStream::pair().unwrap();
+    let mut conn = Connection::new(socket, HostRole::Files, Duration::ZERO);
+    assert_eq!(
+        not_written(conn.call_with_evidence(Request::Check)),
+        ErrorKind::TimedOut
+    );
+    drop(conn);
+    assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+}
+
+#[test]
+fn a_peer_lost_before_the_request_is_not_written() {
+    let (mut conn, local, mut peer) = files_peer_within(Duration::from_secs(2));
+    drop(local);
+    conn.negotiate().unwrap();
+    let _: Opening = recv(&mut peer, 0, OPENING_LIMIT).unwrap();
+    drop(peer);
+    assert_ne!(
+        not_written(conn.call_with_evidence(Request::Check)),
+        ErrorKind::NotConnected
+    );
+    assert_eq!(
+        not_written(conn.call_with_evidence(Request::Check)),
+        ErrorKind::NotConnected
+    );
+}
+
+#[test]
+fn a_write_deadline_on_a_full_socket_is_not_written() {
+    let (mut conn, mut local, peer) = files_peer_within(Duration::from_millis(200));
+    conn.negotiate().unwrap();
+    // Shared file status: fill without blocking, then restore blocking mode.
+    // Single bytes take whatever space a low-water mark left.
+    local.set_nonblocking(true).unwrap();
+    let mut filled = 0;
+    for size in [4096, 1] {
+        loop {
+            match local.write(&[0; 4096][..size]) {
+                Ok(n) => filled += n,
+                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                Err(error) => panic!("{error}"),
+            }
+        }
+    }
+    local.set_nonblocking(false).unwrap();
+    drop(local);
+    assert_eq!(
+        not_written(conn.call_with_evidence(Request::Check)),
+        ErrorKind::TimedOut
+    );
+    let rest = written(conn, peer);
+    assert_eq!(rest.len(), filled);
+    assert!(rest.iter().all(|&byte| byte == 0));
+}
+
+#[test]
+fn a_deadline_after_the_request_was_written_is_unconfirmed() {
+    let (mut conn, local, peer) = files_peer_within(Duration::from_millis(100));
+    drop(local);
+    assert_eq!(
+        unconfirmed(conn.call_with_evidence(Request::Check)),
+        ErrorKind::TimedOut
+    );
+    assert_eq!(
+        not_written(conn.call_with_evidence(Request::Check)),
+        ErrorKind::NotConnected
+    );
+    assert_eq!(written(conn, peer), CHECK_1);
+}
+
+#[test]
+fn cut_or_mismatched_replies_and_bodies_are_unconfirmed() {
+    let preview = || Request::Preview {
+        path: "src/file".into(),
+    };
+    let mut page = Vec::new();
+    crate::respond(
+        &mut page,
+        1,
+        Reply::Preview {
+            path: "src/file".into(),
+            text: "abc".into(),
+            cursor: 1,
+            offset: 0,
+            total: 3,
+        },
+    )
+    .unwrap();
+    let (mut conn, peer) = files_peer(&[&page]);
+    assert!(matches!(
+        conn.call_with_evidence(preview()),
+        Ok(Reply::Preview { text, .. }) if text == "abc"
+    ));
+    assert_eq!(written(conn, peer), frame(1, preview()));
+
+    let checked = frame(1, Reply::Checked);
+    let cases: [(Request, &[u8]); 7] = [
+        (Request::Check, b""),
+        (Request::Check, &checked[..2]),
+        (Request::Check, &checked[..checked.len() - 1]),
+        (Request::Check, &frame(2, Reply::Checked)),
+        (Request::Check, &frame(1, Reply::Released)),
+        (preview(), &page[..page.len() - 1]),
+        (preview(), &page[..page.len() - 7]),
+    ];
+    for (request, reply) in cases {
+        let sent = frame(1, &request);
+        let (mut conn, peer) = files_peer(&[reply]);
+        unconfirmed(conn.call_with_evidence(request));
+        assert_eq!(written(conn, peer), sent);
     }
 }
 

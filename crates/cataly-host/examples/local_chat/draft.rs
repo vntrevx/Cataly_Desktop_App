@@ -1,7 +1,7 @@
-use super::{Client, unexpected};
+use super::{Client, undelivered, unexpected};
 use cataly_protocol::{
-    ApplyStatus, DraftPart, Fault, MAX_DRAFT_FILES, MAX_TEXT, Reply, Request, draft_name,
-    read_session_change, review_digest, valid_entry_id,
+    ApplyStatus, CallError, DraftPart, Fault, MAX_DRAFT_FILES, MAX_TEXT, Reply, Request,
+    draft_name, read_session_change, review_digest, valid_entry_id,
 };
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use std::{
@@ -178,7 +178,11 @@ impl Client {
                 part,
             },
         };
-        match self.host.call(request)? {
+        let reply = self
+            .host
+            .call_with_evidence(request)
+            .map_err(|error| undelivered("write", error))?;
+        match reply {
             Reply::Acknowledged { id } if approved && id == session => {
                 state.record(prompt.part, prompt.sha256);
             }
@@ -268,11 +272,15 @@ impl Client {
         write!(self.out, "> ")?;
         self.out.flush()?;
         let approved = self.confirm_write(&phrase, expires, false)? == Some(true);
-        match self.host.call(Request::DecideCheck {
-            session: session.clone(),
-            input: if approved { phrase } else { String::new() },
-            sha256,
-        })? {
+        let reply = self
+            .host
+            .call_with_evidence(Request::DecideCheck {
+                session: session.clone(),
+                input: if approved { phrase } else { String::new() },
+                sha256,
+            })
+            .map_err(|error| undelivered("run", error))?;
+        match reply {
             Reply::CheckStatus(_) if approved => {
                 if self.show_check(session)? != 0 {
                     return Err(io::Error::other("Check failed. No files applied."));
@@ -383,7 +391,7 @@ impl Client {
         write!(self.out, "> ")?;
         self.out.flush()?;
         let approved = self.confirm_write(&phrase, expires, false)? == Some(true);
-        let reply = self.host.call(Request::DecideApply {
+        let reply = self.host.call_with_evidence(Request::DecideApply {
             session,
             input: if approved { phrase } else { String::new() },
         });
@@ -419,10 +427,10 @@ impl Client {
             Ok(_) => Err(io::Error::other(
                 "Apply outcome uncertain: mismatched report. Check the selected files; not retrying.",
             )),
-            Err(error) if approved => Err(io::Error::other(format!(
+            Err(error @ CallError::Unconfirmed(_)) if approved => Err(io::Error::other(format!(
                 "Apply outcome uncertain: {error}. Check the selected files; not retrying."
             ))),
-            Err(error) => Err(error),
+            Err(error) => Err(undelivered("apply", error)),
         }
     }
 }
