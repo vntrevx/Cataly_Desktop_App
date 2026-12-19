@@ -318,6 +318,8 @@ async fn exchange(
             return Err(Failure::Deadline);
         }
         line.clear();
+        #[cfg(all(test, target_os = "macos"))]
+        eprintln!("receiving {stage:?} requested={requested} answered={answered}");
         if !read_frame(&mut reader, &mut line).await? {
             return if answered {
                 Ok(())
@@ -506,48 +508,27 @@ async fn confined_startup_evidence() {
     home.close().unwrap();
     if result.is_err() {
         bytes.make_ascii_lowercase();
-        let tags = [
-            "natives",
-            "sqlite",
-            "dlopen",
-            "bundled",
-            "module",
-            "mach-o",
-            "code signature",
-            "permission denied",
-            "operation not permitted",
-            "eacces",
-            "eperm",
-            "enoent",
-            "abort",
-            "panic",
-            "bun",
-            "jit",
-            "javascriptcore",
-            "keychain",
-            "no such file",
-            "spawn",
-            "fork",
-            "dns",
-            "out of memory",
-            "failed to load",
-            "daemon",
-            "worker",
-            "unsupported",
-            "uncaught",
-            "unhandled",
-            "error",
-            "permission",
-            "model",
-            "api key",
-            "session",
-            "file not found",
-            "profile",
-            "read-only",
-        ]
-        .into_iter()
-        .filter(|tag| bytes.windows(tag.len()).any(|w| w == tag.as_bytes()))
-        .collect::<Vec<_>>();
+        // Only names from this static vocabulary can appear in CI.
+        let vocabulary = "natives sqlite dlopen bundled module mach-o signature eacces eperm enoent
+            eisdir enotdir ebadf einval enospc enosys eexist eio epipe emfile erofs eagain enodev
+            esrch enotconn econnrefused etimedout enotfound espipe eaddrinuse efault enobufs
+            abort panic bun jit javascriptcore keychain spawn fork dns memory daemon worker
+            unsupported uncaught unhandled error permission model api session profile read-only
+            typeerror syntaxerror referenceerror rangeerror assertionerror invalid exception fatal
+            objc dylib libsystem mach ipc processor thread posix signal trap cpu malloc allocator
+            crypto entropy random tls ssl http sock cert secure trust keyring authority security
+            locale time zone lang icu intl formatter timezone cache runtime codegen wasm webassembly
+            command line argument flag unknown option mode rpc tool session bash terminal tty ioctl
+            root cwd path home user uuid file directory folder tmp temp workspace storage database
+            disk config setting read write create open stat load resolve find access lock chmod
+            chdir mkdir rename link exec bin shell executable process port native addon library data
+            utf buffer encoding update provider catalog extension package import export require
+            undefined null object function type constructor value string missing expected available
+            support credential auth login limit denied failed cannot error: macos arm64 x64 darwin";
+        let tags = vocabulary
+            .split_ascii_whitespace()
+            .filter(|tag| bytes.windows(tag.len()).any(|w| w == tag.as_bytes()))
+            .collect::<Vec<_>>();
         panic!(
             "stage={stage:?} result={result:?} drained={} bytes={} tags={tags:?}",
             matches!(drained, Ok(Ok(_))),
