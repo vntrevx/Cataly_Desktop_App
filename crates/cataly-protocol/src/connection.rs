@@ -141,9 +141,9 @@ pub enum CallError {
     /// Rejected locally: the encoded frame exceeds the limit. Nothing was
     /// written, the ID was not spent, and the connection stays usable.
     TooLarge,
-    /// No byte of the business frame reached the socket: the connection was
-    /// already closed, discovery or preflight failed, or the write was
-    /// refused before the OS accepted any byte. The connection is closed.
+    /// The host cannot have the complete business frame: the connection
+    /// was already closed, discovery or preflight failed, or no write
+    /// reported any progress. The connection is closed.
     NotWritten(io::Error),
     /// Some or all of the frame was accepted by the OS, but no valid, complete
     /// reply followed. The host may have received and executed the request.

@@ -72,7 +72,12 @@ mod tests {
     fn pair() -> (UnixStream, UnixStream) {
         let pair = UnixStream::pair().unwrap();
         #[cfg(target_os = "macos")]
-        rustix::net::sockopt::set_socket_nosigpipe(&pair.0, true).unwrap();
+        {
+            // Match ipc::independent_hint. MSG_DONTWAIT alone can still
+            // block a Darwin AF_UNIX sender when the peer stops draining.
+            pair.0.set_nonblocking(true).unwrap();
+            rustix::net::sockopt::set_socket_nosigpipe(&pair.0, true).unwrap();
+        }
         pair
     }
 
