@@ -77,7 +77,9 @@ Mac에서 호스트를 실행할 때는 지정한 표준 입출력 외에 다른
 
 로컬 모델을 쓰기 전의 설정 절차까지 확인하려면 [모델 요청 없는 설정 진단](#모델-요청-없는-설정-진단)을 사용하세요. 실제 OMP를 지정한 Mac 검사도 이 절차를 별도 세션에서 확인합니다. 실패한 요청을 다른 경로로 재시도하지 않습니다.
 
-`macos-probe`는 `connect sessions /절대/omp`와 `connect workspace /절대/omp`도 추가합니다. **실제 Mac에서 OMP 기동과 격리 동작은 아직 검증되지 않았습니다.** 각 세션은 별도 임시 홈과 격리된 프로세스를 사용합니다. `Workspace`에서는 호스트가 파일을 읽고 비교할 수 있지만 엔진에 프로젝트 경로나 본문을 전달하지 않습니다. [보조 소켓 없는 연결 예제](crates/cataly-host/tests/fixtures/workspace-v2.jsonl)를 참고하세요.
+`macos-probe`는 `connect sessions /절대/omp`와 `connect workspace /절대/omp`도 추가합니다. 각 세션은 별도 임시 홈과 격리된 프로세스를 사용합니다. `Workspace`에서는 호스트가 파일을 읽고 비교할 수 있지만 엔진에 프로젝트 경로나 본문을 전달하지 않습니다. [보조 소켓 없는 연결 예제](crates/cataly-host/tests/fixtures/workspace-v2.jsonl)를 참고하세요.
+
+[macOS 15의 Apple Silicon·Intel 검사](https://github.com/vntrevx/Cataly_Desktop_App/actions/runs/50496579802)에서 `macos-bundled-omp`와 OMP 19.8.4로 기동, `get_state`, 모델 요청 없는 설정 진단, 동시 두 세션의 갱신·종료를 확인했습니다. 네 세션 동시 기동과 거부 경로는 테스트용 엔진으로 검사했습니다. 검증한 버전은 실행 제한이 아닙니다.
 
 1. `OpenSession`이 반환한 ID를 저장합니다. `Opening`은 접수이며, 같은 ID가 `Ready`로 바뀌어야 기동이 확인됩니다. `HostLaunch`는 알림 전용 소켓을 제공합니다. Swift에서 직접 연결하려면 제어 소켓과 다른 익명 스트림 소켓 쌍을 만들고 호스트 쪽 끝을 표준 출력으로 전달하세요. 호스트의 제어 소켓은 블로킹 모드여야 합니다.
 2. `hints: true`이면 `WatchSessions`로 현재 목록을 받고, 알림 한 바이트(`0x01`)를 받을 때마다 `WatchSessions`를 다시 호출합니다. 주기적으로 조회할 필요가 없습니다. 보조 소켓이 없어 `hints: false`이면 `Sessions`로 직접 조회하세요. `RefreshSession` 후에는 `Checking`을 거쳐 같은 ID의 `revision`이 증가했는지 확인합니다.

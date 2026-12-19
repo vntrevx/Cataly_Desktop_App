@@ -194,13 +194,10 @@ if [ -n "$feature" ]; then
     fi
     if [ -n "$engine" ]; then
         export CATALY_OMP="$engine"
-        CATALY_TEST_HOST="$built/cataly-host" cargo_native test -p cataly-host --features "$feature" --bin cataly-host -- \
-            --ignored --exact probe::supervise::confined_startup_evidence --format pretty --color never > "$report" ||
-            { /bin/cat "$report" >&2; fail 'Confined OMP startup failed.'; }
-        require_passed probe::supervise::confined_startup_evidence
         cargo_native test -p cataly-host --features "$feature" --test macos_probe -- \
             --ignored --exact tests::macos_engine_check_live_omp --format pretty --color never > "$report" ||
             { /bin/cat "$report" >&2; fail 'Live OMP diagnostic failed.'; }
+        /bin/cat "$report"
         require_passed tests::macos_engine_check_live_omp
         live=yes
     fi

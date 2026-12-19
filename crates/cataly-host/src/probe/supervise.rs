@@ -318,8 +318,6 @@ async fn exchange(
             return Err(Failure::Deadline);
         }
         line.clear();
-        #[cfg(all(test, target_os = "macos"))]
-        eprintln!("receiving {stage:?} requested={requested} answered={answered}");
         if !read_frame(&mut reader, &mut line).await? {
             return if answered {
                 Ok(())
@@ -474,67 +472,6 @@ pub(super) async fn cleanup(child: &mut Child) -> Result<(), Failure> {
     match timeout(CLEANUP_BUDGET, child.wait()).await {
         Ok(Ok(_)) => result,
         _ => Err(Failure::Cleanup),
-    }
-}
-
-#[cfg(target_os = "macos")]
-#[tokio::test]
-#[ignore = "requires an explicit trusted diagnostic host and OMP"]
-async fn confined_startup_evidence() {
-    use std::path::PathBuf;
-    use tokio::io::AsyncReadExt;
-    let engine = PathBuf::from(std::env::var_os("CATALY_OMP").unwrap());
-    assert!(std::env::var_os("CATALY_TEST_HOST").is_some());
-    let home = super::private_home().unwrap();
-    let session = super::session_id().unwrap();
-    let command = super::darwin::command(&engine, home.path(), &session).unwrap();
-    let mut child = piped(command).stderr(Stdio::piped()).spawn().unwrap();
-    let errors = child.stderr.take().unwrap();
-    let until = Instant::now() + super::PROBE_BUDGET;
-    let mut stage = Stage::Confinement;
-    let run = async {
-        let result = supervise(&mut child, &session, until, &mut stage).await;
-        if result.is_err() {
-            cleanup(&mut child).await.unwrap();
-        }
-        result
-    };
-    let mut bytes = Vec::new();
-    let drain = async {
-        let mut err = errors.take(65536);
-        timeout_at(until + CLEANUP_BUDGET, err.read_to_end(&mut bytes)).await
-    };
-    let (result, drained) = tokio::join!(run, drain);
-    home.close().unwrap();
-    if result.is_err() {
-        bytes.make_ascii_lowercase();
-        // Only names from this static vocabulary can appear in CI.
-        let vocabulary = "natives sqlite dlopen bundled module mach-o signature eacces eperm enoent
-            eisdir enotdir ebadf einval enospc enosys eexist eio epipe emfile erofs eagain enodev
-            esrch enotconn econnrefused etimedout enotfound espipe eaddrinuse efault enobufs
-            abort panic bun jit javascriptcore keychain spawn fork dns memory daemon worker
-            unsupported uncaught unhandled error permission model api session profile read-only
-            typeerror syntaxerror referenceerror rangeerror assertionerror invalid exception fatal
-            objc dylib libsystem mach ipc processor thread posix signal trap cpu malloc allocator
-            crypto entropy random tls ssl http sock cert secure trust keyring authority security
-            locale time zone lang icu intl formatter timezone cache runtime codegen wasm webassembly
-            command line argument flag unknown option mode rpc tool session bash terminal tty ioctl
-            root cwd path home user uuid file directory folder tmp temp workspace storage database
-            disk config setting read write create open stat load resolve find access lock chmod
-            chdir mkdir rename link exec bin shell executable process port native addon library data
-            utf buffer arraybuffer sharedarraybuffer $bunfs encoding update provider catalog
-            extension package import export require atomics
-            undefined null object function type constructor value string missing expected available
-            support credential auth login limit denied failed cannot error: macos arm64 x64 darwin";
-        let tags = vocabulary
-            .split_ascii_whitespace()
-            .filter(|tag| bytes.windows(tag.len()).any(|w| w == tag.as_bytes()))
-            .collect::<Vec<_>>();
-        panic!(
-            "stage={stage:?} result={result:?} drained={} bytes={} tags={tags:?}",
-            matches!(drained, Ok(Ok(_))),
-            bytes.len()
-        );
     }
 }
 
