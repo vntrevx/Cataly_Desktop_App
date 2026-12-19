@@ -187,6 +187,9 @@ impl HostLaunch<'_> {
     /// build path and trusts root and the launching account through spawn.
     /// Mode checks do not verify ACLs or code signatures: use a trusted local
     /// installation with no additional writers and no concurrent replacement.
+    /// On macOS, launch before starting other threads or serialize spawning
+    /// with descriptor creation until close-on-exec is set. A leaked descriptor
+    /// causes the confined diagnostic worker to refuse startup.
     pub fn spawn(self, host: &Path) -> io::Result<SpawnedHost> {
         let role = match self {
             Self::Files => HostRole::Files,

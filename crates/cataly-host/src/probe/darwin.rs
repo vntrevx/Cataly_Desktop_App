@@ -222,6 +222,10 @@ fn normal(path: &Path) -> PathBuf {
 
 fn host() -> io::Result<PathBuf> {
     let host = normal(&std::env::current_exe()?);
+    #[cfg(test)]
+    let host = std::env::var_os("CATALY_TEST_HOST")
+        .map(PathBuf::from)
+        .unwrap_or(host);
     cataly_protocol::trusted_executable(&host)?;
     Ok(host)
 }

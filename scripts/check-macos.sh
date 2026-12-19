@@ -182,6 +182,7 @@ if [ -n "$feature" ]; then
         tests::macos_probe_cli_reports_rpc_and_shutdown_stages_without_engine_output \
         tests::macos_natives_sidecar_follows_build_opt_in \
         tests::macos_sessions_and_workspace_use_confined_peers \
+        tests::macos_workspace_rejects_inherited_fd_without_losing_project_or_control \
         tests::macos_session_roles_reject_missing_engine_and_excess_capacity \
         probe::memory::darwin::tests::native_memory_sample_is_available
     if [ "$feature" = macos-bundled-omp ]; then
@@ -193,6 +194,10 @@ if [ -n "$feature" ]; then
     fi
     if [ -n "$engine" ]; then
         export CATALY_OMP="$engine"
+        CATALY_TEST_HOST="$built/cataly-host" cargo_native test -p cataly-host --features "$feature" --bin cataly-host -- \
+            --ignored --exact probe::supervise::confined_startup_evidence --format pretty --color never > "$report" ||
+            { /bin/cat "$report" >&2; fail 'Confined OMP startup failed.'; }
+        require_passed probe::supervise::confined_startup_evidence
         cargo_native test -p cataly-host --features "$feature" --test macos_probe -- \
             --ignored --exact tests::macos_engine_check_live_omp --format pretty --color never > "$report" ||
             { /bin/cat "$report" >&2; fail 'Live OMP diagnostic failed.'; }

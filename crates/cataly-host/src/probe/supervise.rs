@@ -475,6 +475,87 @@ pub(super) async fn cleanup(child: &mut Child) -> Result<(), Failure> {
     }
 }
 
+#[cfg(target_os = "macos")]
+#[tokio::test]
+#[ignore = "requires an explicit trusted diagnostic host and OMP"]
+async fn confined_startup_evidence() {
+    use std::path::PathBuf;
+    use tokio::io::AsyncReadExt;
+    let engine = PathBuf::from(std::env::var_os("CATALY_OMP").unwrap());
+    assert!(std::env::var_os("CATALY_TEST_HOST").is_some());
+    let home = super::private_home().unwrap();
+    let session = super::session_id().unwrap();
+    let command = super::darwin::command(&engine, home.path(), &session).unwrap();
+    let mut child = piped(command).stderr(Stdio::piped()).spawn().unwrap();
+    let errors = child.stderr.take().unwrap();
+    let until = Instant::now() + super::PROBE_BUDGET;
+    let mut stage = Stage::Confinement;
+    let run = async {
+        let result = supervise(&mut child, &session, until, &mut stage).await;
+        if result.is_err() {
+            cleanup(&mut child).await.unwrap();
+        }
+        result
+    };
+    let mut bytes = Vec::new();
+    let drain = async {
+        let mut err = errors.take(65536);
+        timeout_at(until + CLEANUP_BUDGET, err.read_to_end(&mut bytes)).await
+    };
+    let (result, drained) = tokio::join!(run, drain);
+    home.close().unwrap();
+    if result.is_err() {
+        bytes.make_ascii_lowercase();
+        let tags = [
+            "natives",
+            "sqlite",
+            "dlopen",
+            "bundled",
+            "module",
+            "mach-o",
+            "code signature",
+            "permission denied",
+            "operation not permitted",
+            "eacces",
+            "eperm",
+            "enoent",
+            "abort",
+            "panic",
+            "bun",
+            "jit",
+            "javascriptcore",
+            "keychain",
+            "no such file",
+            "spawn",
+            "fork",
+            "dns",
+            "out of memory",
+            "failed to load",
+            "daemon",
+            "worker",
+            "unsupported",
+            "uncaught",
+            "unhandled",
+            "error",
+            "permission",
+            "model",
+            "api key",
+            "session",
+            "file not found",
+            "profile",
+            "read-only",
+        ]
+        .into_iter()
+        .filter(|tag| bytes.windows(tag.len()).any(|w| w == tag.as_bytes()))
+        .collect::<Vec<_>>();
+        panic!(
+            "stage={stage:?} result={result:?} drained={} bytes={} tags={tags:?}",
+            matches!(drained, Ok(Ok(_))),
+            bytes.len()
+        );
+    }
+}
+
 #[tokio::test]
 async fn cleanup_reaps_an_exited_group_leader() {
     use rustix::process::{WaitId, WaitIdOptions, waitid};

@@ -71,10 +71,11 @@ jobs:
           import subprocess
           import sys
 
-          subprocess.run(
+          gate = subprocess.run(
               ["./scripts/check-macos.sh", "--probe-bundled", sys.argv[1]],
-              stdin=subprocess.DEVNULL, close_fds=True, check=True,
+              stdin=subprocess.DEVNULL, close_fds=True,
           )
+          sys.exit(gate.returncode)
           PY
       - name: Classify test sandbox denials without logging paths or messages
         if: failure() && env.GATE_STARTED != ''

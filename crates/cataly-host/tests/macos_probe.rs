@@ -20,16 +20,19 @@ const ADDON: &[u8] = b"cataly inert natives fixture\n";
 mod tests {
     use super::CANARY;
     use cataly_protocol::{
-        Deadline, Fault, HostLaunch, HostRole, Reply, Request, SessionInfo, SessionPhase,
-        read_session_change,
+        Connection, Deadline, Fault, HostLaunch, HostRole, Reply, Request, SessionInfo,
+        SessionPhase, SpawnedHost, read_session_change,
     };
     use std::fs::{self, Permissions};
     use std::io::{ErrorKind, Read};
+    use std::os::fd::OwnedFd;
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::os::unix::net::UnixStream;
     use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
+    use std::sync::mpsc;
+    use std::thread;
     use std::time::{Duration, Instant};
 
     fn host() -> PathBuf {
@@ -99,6 +102,16 @@ mod tests {
             .unwrap()
     }
 
+    fn host_with_extra_fd() -> Command {
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", "exec \"$@\" 9</dev/null", "cataly-probe-fixture"])
+            .arg(host())
+            .env_clear()
+            .current_dir("/");
+        command
+    }
+
     fn assert_probe_failure(run: std::process::Output, diagnostic: &str) {
         assert_eq!(run.status.code(), Some(2));
         assert!(run.stdout.is_empty());
@@ -117,12 +130,8 @@ mod tests {
 
         // A non-stdio descriptor survives exec; the trampoline must refuse
         // it before writing the marker or starting the candidate engine.
-        let run = Command::new("/bin/sh")
-            .args(["-c", "exec \"$@\" 9</dev/null", "cataly-probe-fixture"])
-            .arg(host())
+        let run = host_with_extra_fd()
             .args(["probe", "/usr/bin/true"])
-            .env_clear()
-            .current_dir("/")
             .stdin(Stdio::null())
             .output()
             .unwrap();
@@ -425,10 +434,10 @@ mod tests {
         }
     }
 
-    fn await_pair(
+    fn await_sessions(
         call: &mut dyn FnMut(Request) -> Reply,
         hints: &SessionHints<'_>,
-        ids: &[String; 2],
+        ids: &[String],
         phase: SessionPhase,
         revision: u64,
     ) -> Vec<SessionInfo> {
@@ -439,9 +448,9 @@ mod tests {
             let rows = snapshot(call(Request::WatchSessions));
             assert!(
                 rows.len() == ids.len()
+                    && ids.iter().all(|id| rows.iter().any(|row| &row.id == id))
                     && rows.iter().all(|row| {
-                        ids.contains(&row.id)
-                            && row.cause.is_none()
+                        row.cause.is_none()
                             && !row.cleanup_failed
                             && row.phase != SessionPhase::Lost
                             && (row.phase != SessionPhase::Closed || phase == SessionPhase::Closed)
@@ -556,7 +565,16 @@ mod tests {
         role: HostRole,
         check: impl FnOnce(&mut dyn FnMut(Request) -> Reply, SessionHints<'_>),
     ) {
-        let mut launched = launch.spawn(&host()).unwrap();
+        with_launched_session_host(launch.spawn(&host()).unwrap(), role, check);
+    }
+
+    fn with_launched_session_host(
+        mut launched: SpawnedHost,
+        role: HostRole,
+        check: impl FnOnce(&mut dyn FnMut(Request) -> Reply, SessionHints<'_>),
+    ) {
+        use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
+
         let result = catch_unwind(AssertUnwindSafe(|| {
             let limit = Instant::now() + Duration::from_secs(25);
             let hints = SessionHints {
@@ -578,42 +596,62 @@ mod tests {
 
         // Also close the connection on an assertion failure so the host can
         // finish cleanup. A stuck host must not hang the native gate.
-        let cataly_protocol::SpawnedHost {
+        let SpawnedHost {
             mut child,
             connection,
             hints,
             standby,
         } = launched;
         drop((connection, hints, standby));
-        let limit = Instant::now() + Duration::from_secs(10);
-        let status = loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                break Some(status);
-            }
-            if Instant::now() >= limit {
+        let pid = Pid::from_child(&child);
+        let (notify, exit) = mpsc::channel();
+        let observed = thread::scope(|scope| {
+            scope.spawn(move || {
+                // Observe without reaping so the timeout cannot signal a
+                // recycled PID; the test's Child remains the only reaper.
+                let observed = rustix::io::retry_on_intr(|| {
+                    waitid(
+                        WaitId::Pid(pid),
+                        WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
+                    )
+                })
+                .map(|status| status.is_some());
+                let _ = notify.send(observed);
+            });
+            let observed = exit.recv_timeout(Duration::from_secs(10));
+            if !matches!(observed, Ok(Ok(true))) {
                 let _ = child.kill();
-                child.wait().unwrap();
-                break None;
             }
-            std::thread::sleep(Duration::from_millis(10));
-        };
+            observed
+        });
+        let status = child.wait().unwrap();
         if let Err(panic) = result {
             resume_unwind(panic);
         }
-        let status = status.expect("session host did not exit after control EOF");
+        assert!(
+            observed
+                .expect("session host did not exit after control EOF")
+                .expect("waitid for session host failed"),
+            "waitid did not report session host exit"
+        );
         assert!(status.success(), "{role:?} host exited with {status}");
     }
 
-    fn exercise_sessions(launch: HostLaunch<'_>, role: HostRole, fixture_project: Option<&Path>) {
+    fn exercise_sessions(
+        launch: HostLaunch<'_>,
+        role: HostRole,
+        fixture_project: Option<&Path>,
+        jobs: u32,
+        rounds: usize,
+    ) {
         use SessionPhase::{Checking, Closed, Closing, Opening, Ready};
 
         let path = fixture_project.map(|p| p.to_str().unwrap());
         with_session_host(launch, role, |call, hints| {
             assert!(snapshot(call(Request::Sessions)).is_empty());
-            // Two in-flight starts need 2 × 256 MiB plus 64 MiB headroom.
-            let capacity = call(Request::SetCapacity { jobs: 2 });
+            let capacity = call(Request::SetCapacity { jobs });
             assert!(
-                matches!(capacity, Reply::Capacity { jobs: 2 }),
+                matches!(capacity, Reply::Capacity { jobs: n } if n == jobs),
                 "{capacity:?}"
             );
             if let Some(path) = path {
@@ -622,48 +660,54 @@ mod tests {
                 assert_project_listing(role, path, call(Request::Open { path: path.into() }));
             }
 
-            // Arm before opening so even two immediately ready workers must
-            // deliver a hint. The empty watch itself is not a change.
-            assert!(snapshot(call(Request::WatchSessions)).is_empty());
-            hints.assert_empty();
-            // Start both generations before waiting for either worker.
-            let ids = [(); 2].map(|()| {
-                let row = session(call(Request::OpenSession));
-                assert_eq!((row.phase, row.revision), (Opening, 0), "{row:?}");
-                row.id
-            });
-            assert_ne!(ids[0], ids[1]);
-            await_pair(call, &hints, &ids, Ready, 1);
+            let mut generations = Vec::with_capacity(jobs as usize * rounds);
+            for _ in 0..rounds {
+                // Arm before opening; a worker may become ready at any time.
+                // The empty watch itself is not a change.
+                assert!(snapshot(call(Request::WatchSessions)).is_empty());
+                hints.assert_empty();
+                let first = generations.len();
+                for _ in 0..jobs {
+                    let row = session(call(Request::OpenSession));
+                    assert_eq!((row.phase, row.revision), (Opening, 0), "{row:?}");
+                    assert!(!generations.contains(&row.id), "reused session ID: {row:?}");
+                    generations.push(row.id);
+                }
+                // All opens are submitted before waiting. The peers stay
+                // alive until close, so all workers overlap even if they start in order.
+                let ids = &generations[first..];
+                await_sessions(call, &hints, ids, Ready, 1);
 
-            if let Some(path) = path {
-                check_fixture_requests(call, role, path, &ids[0]);
-            }
+                if let Some(path) = path {
+                    check_fixture_requests(call, role, path, &ids[0]);
+                }
 
-            for id in &ids {
-                let row = session(call(Request::RefreshSession { id: id.clone() }));
-                assert_eq!(&row.id, id);
-                assert_eq!((row.phase, row.revision), (Checking, 1), "{row:?}");
-            }
-            await_pair(call, &hints, &ids, Ready, 2);
+                for id in ids {
+                    let row = session(call(Request::RefreshSession { id: id.clone() }));
+                    assert_eq!(&row.id, id);
+                    assert_eq!((row.phase, row.revision), (Checking, 1), "{row:?}");
+                }
+                await_sessions(call, &hints, ids, Ready, 2);
 
-            for id in &ids {
-                let row = session(call(Request::CloseSession { id: id.clone() }));
-                assert_eq!(&row.id, id);
-                assert!(matches!(row.phase, Closing | Closed), "{row:?}");
-                assert_eq!(row.revision, 2, "{row:?}");
+                for id in ids {
+                    let row = session(call(Request::CloseSession { id: id.clone() }));
+                    assert_eq!(&row.id, id);
+                    assert!(matches!(row.phase, Closing | Closed), "{row:?}");
+                    assert_eq!(row.revision, 2, "{row:?}");
+                }
+                let terminal = await_sessions(call, &hints, ids, Closed, 2);
+                for row in terminal {
+                    let id = row.id.clone();
+                    let reply = call(Request::AcknowledgeSession(row));
+                    assert!(
+                        matches!(&reply, Reply::Acknowledged { id: ack } if *ack == id),
+                        "{reply:?}"
+                    );
+                }
+                // Acknowledgements share the last arm. Finish unarmed.
+                hints.consume();
+                assert!(snapshot(call(Request::Sessions)).is_empty());
             }
-            let terminal = await_pair(call, &hints, &ids, Closed, 2);
-            for row in terminal {
-                let id = row.id.clone();
-                let reply = call(Request::AcknowledgeSession(row));
-                assert!(
-                    matches!(&reply, Reply::Acknowledged { id: ack } if *ack == id),
-                    "{reply:?}"
-                );
-            }
-            // Both acknowledgements share the last arm. Finish unarmed.
-            hints.consume();
-            assert!(snapshot(call(Request::Sessions)).is_empty());
         });
     }
 
@@ -702,9 +746,57 @@ mod tests {
         let engine = compile_peer(dir.path(), "session-peer");
         let project = create_project(dir.path());
         for (launch, role) in session_launches(&engine) {
-            exercise_sessions(launch, role, Some(&project));
+            exercise_sessions(launch, role, Some(&project), 4, 2);
             assert_project_unchanged(&project);
         }
+    }
+
+    #[test]
+    fn macos_workspace_rejects_inherited_fd_without_losing_project_or_control() {
+        use SessionPhase::{Lost, Opening};
+
+        let dir = tempfile::tempdir_in("/private/tmp").unwrap();
+        let engine = compile_peer(dir.path(), "session-peer");
+        let project = create_project(dir.path());
+        let path = project.to_str().unwrap();
+        let role = HostRole::Workspace;
+        let (control, input) = UnixStream::pair().unwrap();
+        let (hints, output) = UnixStream::pair().unwrap();
+        let child = host_with_extra_fd()
+            .args(["connect", role.argument()])
+            .arg(engine)
+            .stdin(Stdio::from(OwnedFd::from(input)))
+            .stdout(Stdio::from(OwnedFd::from(output)))
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let launched = SpawnedHost {
+            child,
+            connection: Connection::new(control, role, Duration::from_secs(5)),
+            hints: Some(hints),
+            standby: None,
+        };
+
+        with_launched_session_host(launched, role, |call, hints| {
+            assert_project_listing(role, path, call(Request::Open { path: path.into() }));
+            assert!(snapshot(call(Request::WatchSessions)).is_empty());
+            hints.assert_empty();
+            let opened = session(call(Request::OpenSession));
+            assert_eq!((opened.phase, opened.revision), (Opening, 0), "{opened:?}");
+            let lost = await_session(call, &hints, &opened, (Lost, 0, Some(Fault::Isolation)));
+
+            check_fixture_requests(call, role, path, &lost.id);
+            let rows = snapshot(call(Request::Sessions));
+            assert_eq!(rows.as_slice(), std::slice::from_ref(&lost));
+            let reply = call(Request::AcknowledgeSession(lost));
+            assert!(
+                matches!(&reply, Reply::Acknowledged { id } if id == &opened.id),
+                "{reply:?}"
+            );
+            hints.consume();
+            assert!(snapshot(call(Request::Sessions)).is_empty());
+        });
+        assert_project_unchanged(&project);
     }
 
     #[test]
@@ -784,7 +876,7 @@ mod tests {
         let reply = exchange(&check, Request::Check);
         assert!(matches!(reply, Reply::Checked), "{reply:?}");
         for (launch, role) in session_launches(&peer) {
-            exercise_sessions(launch, role, Some(&project));
+            exercise_sessions(launch, role, Some(&project), 2, 1);
             assert_project_unchanged(&project);
         }
         assert_eq!(fs::read(&natives).unwrap(), super::ADDON);
@@ -860,6 +952,8 @@ mod tests {
             HostLaunch::Workspace { engine: &engine },
             HostRole::Workspace,
             None,
+            2,
+            1,
         );
     }
 }
