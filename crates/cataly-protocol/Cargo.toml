@@ -6,6 +6,7 @@ publish.workspace = true
 
 [features]
 macos-probe = []
+macos-local = ["macos-probe"]
 
 [dependencies]
 serde.workspace = true

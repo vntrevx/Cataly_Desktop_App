@@ -1,10 +1,10 @@
 use std::fs::File;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", feature = "macos-local"))]
 use std::io::Write;
 use std::io::{self, ErrorKind, Read, Seek};
 use std::os::fd::OwnedFd;
 use std::path::Path;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", feature = "macos-local"))]
 use std::path::PathBuf;
 
 use rustix::fs::{FileType, Mode, OFlags, RawMode, Stat, fstat};
@@ -88,11 +88,13 @@ fn pin(path: &Path) -> io::Result<(OwnedFd, Stat, &str)> {
     Ok((dir, st, name))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", feature = "macos-local"))]
 pub(in crate::probe) struct Pending {
     file: File,
     path: PathBuf,
     version: Stat,
+    #[cfg(target_os = "macos")]
+    parent: Stat,
 }
 
 fn check_name(path: &Path, expected: &Stat) -> io::Result<()> {
@@ -111,7 +113,7 @@ pub(in crate::probe) fn check_at(dir: &OwnedFd, name: &str, expected: &Stat) -> 
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", feature = "macos-local"))]
 impl Drop for Pending {
     fn drop(&mut self) {
         // flock belongs to the open file description. A concurrent worker
@@ -121,21 +123,58 @@ impl Drop for Pending {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "macos", feature = "macos-local"))]
+fn check_created(path: &Path, file: &File, parent: &Stat, version: &Stat) -> io::Result<()> {
+    require_materialized(version)?;
+    let (dir, current, name) = pin(path)?;
+    // Other turns can change the directory's timestamps, but cannot replace
+    // its identity or make a case-insensitive alias the receipt's name.
+    if !receipt_ok(version)
+        || (parent.st_dev, parent.st_ino) != (current.st_dev, current.st_ino)
+        || rustix::fs::getpath(file)?.as_bytes() != path.as_os_str().as_encoded_bytes()
+    {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    check_at(&dir, name, version)
+}
+
+#[cfg(any(target_os = "linux", feature = "macos-local"))]
 impl Pending {
     pub(in crate::probe) fn check(&self) -> io::Result<()> {
-        check_name(&self.path, &self.version)
+        #[cfg(target_os = "linux")]
+        {
+            check_name(&self.path, &self.version)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let current = fstat(&self.file)?;
+            if !same_receipt(&self.version, &current) {
+                return Err(ErrorKind::InvalidData.into());
+            }
+            check_created(&self.path, &self.file, &self.parent, &current)
+        }
     }
 
     pub(in crate::probe) fn finish(mut self, terminal: &[u8]) -> io::Result<()> {
         self.check()?;
         self.file.write_all(terminal)?;
+        #[cfg(target_os = "linux")]
         self.file.sync_all()?;
-        check_name(&self.path, &fstat(&self.file)?)
+        #[cfg(target_os = "macos")]
+        rustix::fs::fcntl_fullfsync(&self.file)?;
+        let version = fstat(&self.file)?;
+        #[cfg(target_os = "linux")]
+        {
+            check_name(&self.path, &version)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            check_created(&self.path, &self.file, &self.parent, &version)
+        }
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", feature = "macos-local"))]
 pub(in crate::probe) fn create(path: &Path, pending: &[u8]) -> io::Result<Pending> {
     let (dir, before, name) = pin(path)?;
     let dir_sync = directory_file(&dir, &before)?;
@@ -146,25 +185,47 @@ pub(in crate::probe) fn create(path: &Path, pending: &[u8]) -> io::Result<Pendin
         | OFlags::CLOEXEC
         | OFlags::NOFOLLOW
         | OFlags::NOCTTY;
-    let file = File::from(openat2(
-        &dir,
-        name,
-        flags,
-        Mode::RUSR | Mode::WUSR,
-        resolve(),
-    )?);
+    let mode = Mode::RUSR | Mode::WUSR;
+    #[cfg(target_os = "linux")]
+    let file = File::from(openat2(&dir, name, flags, mode, resolve())?);
+    #[cfg(target_os = "macos")]
+    let file = {
+        if !name
+            .strip_suffix(".review")
+            .is_some_and(cataly_core::valid_session)
+        {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        File::from(rustix::fs::openat(&dir, name, flags, mode)?)
+    };
     file.try_lock().map_err(io::Error::from)?;
-    if !receipt_ok(&fstat(&file)?) {
+    let initial = fstat(&file)?;
+    #[cfg(target_os = "linux")]
+    if !receipt_ok(&initial) {
         return Err(io::Error::from(ErrorKind::PermissionDenied));
     }
+    #[cfg(target_os = "macos")]
+    check_created(path, &file, &before, &initial)?;
     (&file).write_all(pending)?;
-    file.sync_all()?;
-    dir_sync.sync_all()?;
+    #[cfg(target_os = "linux")]
+    {
+        file.sync_all()?;
+        dir_sync.sync_all()?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        rustix::fs::fsync(&file)?;
+        rustix::fs::fcntl_fullfsync(&dir_sync)?;
+    }
     let version = fstat(&file)?;
+    #[cfg(target_os = "macos")]
+    check_created(path, &file, &before, &version)?;
     Ok(Pending {
         file,
         path: path.to_owned(),
         version,
+        #[cfg(target_os = "macos")]
+        parent: before,
     })
 }
 
@@ -377,6 +438,46 @@ fn locked_source_must_match_both_the_receipt_and_the_extended_archive() {
     fs::write(&path, &bytes[..len]).unwrap();
     assert!(!matches(&path, len, &digest).unwrap());
     assert!(verified_suffix(&path, &bytes, &digest).is_err());
+}
+
+#[cfg(all(target_os = "macos", feature = "macos-local", test))]
+#[test]
+fn pending_review_refuses_a_replaced_name_or_parent() {
+    use std::fs;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let name = "0b9f6c1e-3d2a-4f5b-8c7d-1e2f3a4b5c6d.review";
+    for replace_parent in [false, true] {
+        let dir = root.join(if replace_parent { "parent" } else { "name" });
+        let create_dir = || fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        create_dir();
+        let path = dir.join(name);
+        let pending = create(&path, b"pending\n").unwrap();
+        let original = if replace_parent {
+            let removed = root.join("old-parent");
+            fs::rename(&dir, &removed).unwrap();
+            create_dir();
+            removed.join(name)
+        } else {
+            let removed = dir.join("old-name");
+            fs::rename(&path, &removed).unwrap();
+            removed
+        };
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .unwrap()
+            .write_all(b"replacement\n")
+            .unwrap();
+
+        assert!(pending.finish(b"confirmed\n").is_err());
+        assert_eq!(read(&path, 32).unwrap(), b"replacement\n");
+        assert_eq!(read(&original, 32).unwrap(), b"pending\n");
+    }
 }
 
 #[cfg(target_os = "macos")]

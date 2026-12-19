@@ -3,13 +3,51 @@
 #[cfg(all(target_os = "macos", feature = "macos-probe"))]
 pub(super) mod darwin;
 pub(super) mod hub;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", feature = "macos-local"))]
 pub(super) mod local;
 #[cfg(any(target_os = "linux", feature = "macos-probe"))]
 mod memory;
 pub(super) mod receipt;
 #[cfg(target_os = "linux")]
 mod review;
+#[cfg(all(target_os = "macos", feature = "macos-local"))]
+mod review {
+    // Darwin has no POLLRDHUP. Readability with an empty queue is EOF;
+    // don't consume control bytes or race the dispatcher with a blocking read.
+    pub(super) fn still_connected(channel: &impl std::os::fd::AsFd) -> bool {
+        use rustix::event::{PollFd, PollFlags, Timespec, poll};
+        let mut fds = [PollFd::new(channel, PollFlags::IN)];
+        let ready = |fds: &mut [_]| poll(fds, Some(&Timespec::default()));
+        match ready(&mut fds) {
+            Ok(0) => true,
+            Ok(1) if fds[0].revents() == PollFlags::IN => {
+                // An active dispatcher may have consumed the pending request.
+                match rustix::io::ioctl_fionread(channel) {
+                    Ok(0) => matches!(ready(&mut fds), Ok(0)),
+                    Ok(_) => true,
+                    Err(_) => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn control_close_is_detected_without_stealing_a_request() {
+        use std::io::{Read, Write};
+        use std::net::Shutdown;
+        use std::os::unix::net::UnixStream;
+        let (mut host, mut client) = UnixStream::pair().unwrap();
+        assert!(still_connected(&host));
+        client.write_all(b"x").unwrap();
+        assert!(still_connected(&host));
+        let mut byte = [0];
+        host.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, *b"x");
+        client.shutdown(Shutdown::Write).unwrap();
+        assert!(!still_connected(&host));
+    }
+}
 #[cfg(target_os = "linux")]
 mod sandbox;
 #[cfg(any(target_os = "linux", feature = "macos-probe"))]
@@ -19,7 +57,7 @@ pub(super) mod setup;
 #[cfg(any(target_os = "linux", feature = "macos-probe"))]
 mod supervise;
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(feature = "macos-local")))]
 pub(super) mod local {
     mod apply_record;
     mod check {
@@ -85,11 +123,11 @@ enum Failure {
     Cleanup,
     #[cfg(target_os = "linux")]
     Terminal,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", feature = "macos-local"))]
     Denied,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", feature = "macos-local"))]
     ProviderHold(cataly_protocol::ProviderHold),
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", feature = "macos-local"))]
     Cancellation,
 }
 
@@ -102,14 +140,16 @@ impl Failure {
             Self::Missing => Fault::Missing,
             Self::Spawn | Self::Io => Fault::Unavailable,
             #[cfg(target_os = "linux")]
-            Self::Terminal | Self::Cancellation => Fault::Unavailable,
+            Self::Terminal => Fault::Unavailable,
+            #[cfg(any(target_os = "linux", feature = "macos-local"))]
+            Self::Cancellation => Fault::Unavailable,
             Self::Profile | Self::Isolation => Fault::Isolation,
             Self::Deadline => Fault::Deadline,
             Self::Protocol | Self::Truncated | Self::Oversize => Fault::Protocol,
             Self::Storage => Fault::Storage,
             Self::Exit => Fault::Exited,
             Self::Cleanup => Fault::Cleanup,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", feature = "macos-local"))]
             Self::Denied | Self::ProviderHold(_) => Fault::Denied,
         }
     }
@@ -475,9 +515,18 @@ pub(crate) enum Profile {
 
 #[cfg(any(target_os = "linux", feature = "macos-probe"))]
 fn prepare_diagnostic(engine: &Path, home: &Path, session: &str, bundled: bool) -> Command {
-    // Avoid optimizing cold RPC setup across a burst of Bun processes.
-    // Model turns, even a user-defined model named "offline", never use this.
-    let mut command = prepare(engine, home, session, crate::rpc::MODEL, Profile::Ephemeral);
+    prepare_ephemeral(engine, home, session, crate::rpc::MODEL, bundled)
+}
+
+#[cfg(any(target_os = "linux", feature = "macos-probe"))]
+fn prepare_ephemeral(
+    engine: &Path,
+    home: &Path,
+    session: &str,
+    model: &str,
+    bundled: bool,
+) -> Command {
+    let mut command = prepare(engine, home, session, model, Profile::Ephemeral);
     // The granted sibling is OMP's last native-loader candidate. A path
     // below a regular file cannot be populated or reused as a writable cache.
     if bundled {

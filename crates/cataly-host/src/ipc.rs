@@ -18,7 +18,7 @@ pub(super) enum Role<'a> {
     Sessions(&'a Path),
     #[cfg(any(target_os = "linux", feature = "macos-probe"))]
     Workspace(&'a Path),
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", feature = "macos-local"))]
     Local(probe::local::Target, &'a Path),
     Recovery(&'a Path),
 }
@@ -79,6 +79,17 @@ pub(super) fn serve(role: Role<'_>, connect: bool) -> io::Result<()> {
         });
         Ok((control, hints))
     };
+    #[cfg(all(target_os = "macos", feature = "macos-probe"))]
+    let hint_channel = || -> io::Result<_> {
+        let Ok(output) = private_stream(io::stdout()) else {
+            return Ok(None);
+        };
+        let hints = independent_hint(&channel, output)?;
+        if let Some(socket) = &hints {
+            rustix::net::sockopt::set_socket_nosigpipe(socket, true)?;
+        }
+        Ok(hints)
+    };
     match role {
         Role::Recovery(dir) => {
             open(HostRole::Recovery, false, false)?;
@@ -111,16 +122,18 @@ pub(super) fn serve(role: Role<'_>, connect: bool) -> io::Result<()> {
             #[cfg(target_os = "linux")]
             let hints = hint_channel()?.1;
             #[cfg(target_os = "macos")]
-            let hints = match private_stream(io::stdout()) {
-                Ok(output) => independent_hint(&channel, output)?,
-                Err(_) => None,
-            };
-            #[cfg(target_os = "macos")]
-            if let Some(socket) = &hints {
-                rustix::net::sockopt::set_socket_nosigpipe(socket, true)?;
-            }
+            let hints = hint_channel()?;
             open(kind, hints.is_some(), false)?;
             probe::sessions::serve(engine, &channel, hints, workspace)
+        }
+        #[cfg(all(target_os = "macos", feature = "macos-local"))]
+        Role::Local(target, records) => {
+            let hints = hint_channel()?.ok_or(ErrorKind::PermissionDenied)?;
+            if private_stream(io::stderr()).is_ok() {
+                return Err(ErrorKind::PermissionDenied.into());
+            }
+            open(HostRole::Local, true, false)?;
+            probe::local::serve(target, records, &channel, hints)
         }
         #[cfg(target_os = "linux")]
         Role::Local(target, records) => {

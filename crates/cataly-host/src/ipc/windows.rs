@@ -482,7 +482,7 @@ impl<T: Default> Windows<T> {
         self.0.len()
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", feature = "macos-local"))]
     pub(crate) fn views_mut(&mut self) -> impl Iterator<Item = &mut T> {
         self.0.iter_mut().map(|view| &mut view.data)
     }

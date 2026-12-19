@@ -3,8 +3,10 @@ use std::{borrow::Cow, path::Path};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
-use super::history::{Continuation, MAX_TURNS, reminder_workspace};
-use super::{Failure, Operation};
+use super::Failure;
+use super::history::{MAX_TURNS, reminder_workspace};
+#[cfg(target_os = "linux")]
+use super::{Operation, history::Continuation};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -17,6 +19,7 @@ struct Payload<'a> {
     #[serde(borrow)]
     stream_options: &'a RawValue,
     store: bool,
+    #[cfg(target_os = "linux")]
     #[serde(default, rename = "tools", deserialize_with = "tools")]
     write_description: Option<[u8; 32]>,
     max_completion_tokens: u32,
@@ -24,6 +27,7 @@ struct Payload<'a> {
 
 // Only a missing field means no tools. In particular null and [] are not
 // alternate encodings of a tool-free request.
+#[cfg(target_os = "linux")]
 fn tools<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<[u8; 32]>, D::Error> {
     let [raw] = <[&RawValue; 1]>::deserialize(d)?;
     write_description(raw)
@@ -33,11 +37,13 @@ fn tools<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<[u8; 32]>, D::
 
 // Pin the OMP 19.8.1–19.8.2 description as well as the schema: the description is
 // model-visible instruction text, not an arbitrary annotation.
+#[cfg(target_os = "linux")]
 const WRITE_DESCRIPTION: [u8; 32] = [
     0x1c, 0xb9, 0x5c, 0x67, 0xe8, 0x6d, 0x7f, 0xe1, 0x3e, 0x32, 0x15, 0x66, 0xef, 0x26, 0x54, 0x99,
     0xc6, 0xf5, 0x3a, 0x44, 0xf9, 0x19, 0xc9, 0x2f, 0x2f, 0xb1, 0x69, 0xbd, 0x16, 0x71, 0x96, 0x49,
 ];
 
+#[cfg(target_os = "linux")]
 fn write_description(raw: &RawValue) -> Result<[u8; 32], Failure> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -227,6 +233,7 @@ impl Stamp {
 pub(super) struct History {
     stamps: Vec<Stamp>,
     /// A resume's relayed system prompt: SHA-256 of its JSON-decoded text.
+    #[cfg(target_os = "linux")]
     system: Option<[u8; 32]>,
 }
 
@@ -236,6 +243,7 @@ impl History {
     }
 
     /// The system prompt a validated resume request actually carried.
+    #[cfg(target_os = "linux")]
     pub(super) fn system(&self) -> Option<[u8; 32]> {
         self.system
     }
@@ -261,8 +269,10 @@ impl History {
 
 /// SHA-256 of a JSON string's decoded text. The decoder lends the text to
 /// the visitor; it is neither copied nor retained here.
+#[cfg(target_os = "linux")]
 struct TextDigest([u8; 32]);
 
+#[cfg(target_os = "linux")]
 impl<'de> Deserialize<'de> for TextDigest {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         struct Text;
@@ -283,6 +293,7 @@ impl<'de> Deserialize<'de> for TextDigest {
 
 // Each new sandbox produces a new OMP reminder. Bind the historical ones
 // byte-for-byte to the archive and the new one to this worker's workspace.
+#[cfg(target_os = "linux")]
 fn resume(
     messages: &[&RawValue],
     source: &Continuation,
@@ -323,7 +334,7 @@ pub(super) fn validate(
     text: &str,
     workspace: &Path,
     history: Option<&mut History>,
-    mode: Operation<'_>,
+    #[cfg(target_os = "linux")] mode: Operation<'_>,
 ) -> Result<(), Failure> {
     let raw: &RawValue = serde_json::from_slice(body).map_err(|_| Failure::Protocol)?;
     let payload: Payload<'_> = object(raw)?;
@@ -332,8 +343,8 @@ pub(super) fn validate(
         return Err(Failure::Protocol);
     };
     let system: Message<'_> = object(first)?;
-    let tools = matches!(mode, Operation::Draft).then_some(WRITE_DESCRIPTION);
-    if payload.write_description != tools {
+    #[cfg(target_os = "linux")]
+    if payload.write_description != matches!(mode, Operation::Draft).then_some(WRITE_DESCRIPTION) {
         return Err(Failure::Protocol);
     }
 
@@ -350,9 +361,11 @@ pub(super) fn validate(
     }
 
     let prior = history.as_ref().map_or(0, |h| h.stamps.len());
+    #[cfg(target_os = "linux")]
     if prior != 0 && !matches!(mode, Operation::Normal) {
         return Err(Failure::Denied);
     }
+    #[cfg(target_os = "linux")]
     if let Operation::Resume(source) = mode {
         resume(messages, source, text, workspace)?;
         // Evidence for a head OMP may append with a regenerated prompt.
@@ -387,7 +400,10 @@ pub(super) fn validate(
 
 #[cfg(test)]
 mod tests {
-    use super::{Continuation, Failure, Operation, Path, Payload, validate};
+    #[cfg(target_os = "linux")]
+    use super::{Continuation, Operation, Payload};
+    use super::{Failure, Path, validate};
+    #[cfg(target_os = "linux")]
     use serde_json::{Value, json};
 
     const MODEL: &str = "synthetic";
@@ -415,11 +431,13 @@ mod tests {
             APPROVED,
             Path::new(WORKSPACE),
             None,
+            #[cfg(target_os = "linux")]
             Operation::Normal,
         )
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn draft_requires_one_exact_write_schema_and_pinned_description() {
         let tool = r#"{"type":"function","function":{
             "name":"write","description":"synthetic\ninstructions",
@@ -479,6 +497,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     fn continuation(pairs: usize) -> (Continuation, Value) {
         let mut source = Continuation::for_test();
         source
@@ -502,6 +521,7 @@ mod tests {
         (source, body)
     }
 
+    #[cfg(target_os = "linux")]
     fn check_resume(source: &Continuation, body: &Value) -> Result<(), Failure> {
         validate(
             body.to_string().as_bytes(),
@@ -514,6 +534,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn resume_binds_every_reminder_to_its_own_turn() {
         let (source, mut body) = continuation(2);
         check_resume(&source, &body).unwrap();
@@ -557,11 +578,13 @@ mod tests {
         assert!(check_resume(&source, &body).is_err());
     }
 
+    #[cfg(target_os = "linux")]
     fn reminder_text(body: &Value) -> &str {
         body["messages"][1]["content"][0]["text"].as_str().unwrap()
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn resume_records_only_the_decoded_relayed_system_prompt() {
         let (source, mut body) = continuation(1);
         let system = "You are\n\"trusted\" \u{e9}";
@@ -602,6 +625,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn resume_bounds_include_the_new_turn_and_require_complete_pairs() {
         use super::MAX_TURNS;
         let (source, body) = continuation(MAX_TURNS - 1);
@@ -638,6 +662,7 @@ mod tests {
                 input,
                 Path::new(WORKSPACE),
                 Some(history),
+                #[cfg(target_os = "linux")]
                 Operation::Normal,
             )
         };

@@ -1,25 +1,25 @@
 //! One OMP owner and one bounded handoff per live conversation. Every message
 //! still requires a fresh approval naming the latest confirmed turn.
-use super::{Failure, Fault, Job, Offer, Reply, Target, session_id, storage};
-use crate::probe::local::dialogue::Input;
+use super::{Failure, Fault, Input, Job, Offer, Reply, Target, session_id};
 use std::{
-    fs::File,
     sync::{Arc, Mutex},
     time::Instant,
 };
 use tokio::sync::{Notify, mpsc};
 
+// macOS starts only plain conversations: no context, saved chat, draft or resume.
 pub(super) enum Start {
     Chat {
         previous: Option<String>,
         message: String,
     },
+    #[cfg(target_os = "linux")]
     Context(super::action::Prepared),
+    #[cfg(target_os = "linux")]
     Saved(String),
-    Draft {
-        count: u32,
-        message: String,
-    },
+    #[cfg(target_os = "linux")]
+    Draft { count: u32, message: String },
+    #[cfg(target_os = "linux")]
     Resume(Box<super::native::Resume>),
 }
 
@@ -28,9 +28,12 @@ pub(super) struct Prompt {
     pub previous: Option<String>,
     pub text: String,
     pub digest: [u8; 32],
+    #[cfg(target_os = "linux")]
     pub origin: Option<super::action::Origin>,
+    #[cfg(target_os = "linux")]
     pub draft: u32,
-    pub resume: Option<(Box<super::super::history::Continuation>, super::Lease)>,
+    #[cfg(target_os = "linux")]
+    pub resume: Option<(Box<super::Continuation>, super::Lease)>,
 }
 
 pub(super) fn plain(message: &str) -> bool {
@@ -158,16 +161,31 @@ impl Chats {
         window: u64,
         start: Start,
     ) -> Result<(Offer, Reply), Fault> {
+        #[cfg(target_os = "macos")]
+        let Start::Chat {
+            previous,
+            message: text,
+        } = start;
+        #[cfg(target_os = "macos")]
+        if !plain(&text) {
+            return Err(Fault::Denied);
+        }
+        #[cfg(target_os = "linux")]
         let saved = matches!(start, Start::Saved(_) | Start::Resume(_));
+        #[cfg(target_os = "linux")]
         let draft = match &start {
             Start::Draft { count, .. } => *count,
             _ => 0,
         };
+        #[cfg(target_os = "linux")]
         let mut resume = None;
+        #[cfg(target_os = "linux")]
         let mut preview_digest = None;
+        #[cfg(target_os = "linux")]
         if target.archive.is_some() != saved {
             return Err(Fault::Unsupported);
         }
+        #[cfg(target_os = "linux")]
         let (previous, text, context) = match start {
             Start::Chat { previous, message } => (previous, message, None),
             Start::Saved(message) | Start::Draft { message, .. } => (None, message, None),
@@ -178,6 +196,7 @@ impl Chats {
             }
             Start::Context(p) => (None, p.bundle.text, Some((p.origin, p.bundle.digest))),
         };
+        #[cfg(target_os = "linux")]
         if context.is_none() && !plain(&text) {
             return Err(Fault::Denied);
         }
@@ -191,16 +210,27 @@ impl Chats {
                 target.policy()?,
             )
         };
+        #[cfg(target_os = "macos")]
+        let (session, digest, scope, kind) = (
+            session_id().map_err(|_| Fault::Unavailable)?,
+            cataly_protocol::review_digest(text.as_bytes()),
+            "이전 대화 포함",
+            "CHAT",
+        );
+        #[cfg(target_os = "linux")]
         let session = if saved || draft != 0 {
             conversation.clone()
         } else {
             session_id().map_err(|_| Fault::Unavailable)?
         };
+        #[cfg(target_os = "linux")]
         let (origin, digest) = match context {
             Some((origin, digest)) => (Some(origin), digest),
             None => (None, cataly_protocol::review_digest(text.as_bytes())),
         };
+        #[cfg(target_os = "linux")]
         use cataly_protocol::ContextSource;
+        #[cfg(target_os = "linux")]
         let scope = match origin.as_ref().map(|o| &o.source) {
             None if draft > 1 => {
                 "격리된 초안 파일마다 별도 승인 · 하나라도 거절하면 전체 중단 · 결과 재전송 없음"
@@ -215,6 +245,7 @@ impl Chats {
             Some(ContextSource::Branch { .. }) => "선택한 분기의 텍스트로 새 대화",
             Some(ContextSource::Check { .. }) => "검사 결과로 새 대화",
         };
+        #[cfg(target_os = "linux")]
         let kind = if draft > 1 {
             "DRAFT-SET"
         } else if draft == 1 {
@@ -236,20 +267,27 @@ impl Chats {
             "127.0.0.1:{} · {} · 대화 {} · {scope} · 프로젝트 접근 없음",
             target.endpoint.port, target.endpoint.model, conversation
         );
+        #[cfg(target_os = "linux")]
         if draft == 0 {
             destination.push_str(" · 도구 없음");
         }
+        #[cfg(target_os = "macos")]
+        destination.push_str(" · 도구 없음");
         if let Some(dir) = &target.archive {
             destination.push_str(&format!(" · 보관 위치 {dir:?}"));
         } else {
             destination.push_str(" · 원문 비저장");
         }
+        #[cfg(target_os = "linux")]
+        let shown = preview_digest.unwrap_or(digest);
+        #[cfg(target_os = "macos")]
+        let shown = digest;
         let reply = Reply::ChatOffer {
             conversation: conversation.clone(),
             session: session.clone(),
             phrase: phrase.clone(),
             destination,
-            sha256: preview_digest.unwrap_or(digest),
+            sha256: shown,
         };
         Ok((
             Offer {
@@ -262,8 +300,11 @@ impl Chats {
                     previous,
                     text,
                     digest,
+                    #[cfg(target_os = "linux")]
                     origin,
+                    #[cfg(target_os = "linux")]
                     draft,
+                    #[cfg(target_os = "linux")]
                     resume,
                 }),
             },
@@ -274,35 +315,14 @@ impl Chats {
         &mut self,
         scheduler: &super::Scheduler,
         target: Arc<Target>,
-        job: Arc<Job>,
-        prompt: Prompt,
-        receipt: storage::Pending,
-        (tty, expires, resume): (
-            File,
-            Instant,
-            Option<Box<super::super::history::Continuation>>,
-        ),
+        conversation: String,
+        previous: Option<String>,
+        input: Input,
     ) -> Result<(), Fault> {
-        let input = Input {
-            id: job.session.clone(),
-            digest: prompt.digest,
-            resume,
-            text: prompt.text,
-            job,
-            receipt,
-            tty,
-            expires,
-        };
         // The receipt is durable but there is no slot to fence admission if
         // handoff fails. Only recovery on a new connection can resolve it.
-        self.handoff(
-            scheduler,
-            target,
-            prompt.conversation,
-            prompt.previous,
-            input,
-        )
-        .inspect_err(|_| self.cleanup_failed = true)
+        self.handoff(scheduler, target, conversation, previous, input)
+            .inspect_err(|_| self.cleanup_failed = true)
     }
 
     fn handoff(

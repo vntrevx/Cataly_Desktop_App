@@ -1,0 +1,979 @@
+#![cfg(all(target_os = "macos", feature = "macos-local"))]
+
+use cataly_protocol::{
+    Connection, ContextSource, Deadline, Fault, HostLaunch, HostRole, MAX_RELAY_BODY, ProviderHold,
+    RecordEvidence, RecordKind, RecordState, RecoveryRecord, Reply, Request, SpawnedHost, TurnInfo,
+    TurnOutcome, TurnPhase, read_session_change, review_digest, trusted_executable,
+};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use serde_json::{Value, json};
+use std::fs::{self, Permissions};
+use std::io::{ErrorKind, Read, Write};
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::process::ExitStatusExt;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+const HOST: &str = env!("CARGO_BIN_EXE_cataly-host");
+const GUARD: &str = "/usr/bin/sandbox-exec";
+const INERT: &str = "/usr/bin/false";
+const MODEL: &str = "synthetic";
+const IO_TIMEOUT: Duration = Duration::from_secs(10);
+const TURN_TIMEOUT: Duration = Duration::from_secs(60);
+const PRIVATE: &str = "test-private-";
+const SELECTED: &str = "test-private-selected.rs";
+const OMITTED: &str = "test-private-omitted.rs";
+const BEFORE: &str = "pub const COUNT: u8 = 1; // test-private-before\n";
+const AFTER: &str = "pub const COUNT: u8 = 2; // test-private-after\n";
+const OTHER_BEFORE: &str = "pub const OTHER: u8 = 3; // test-private-other-before\n";
+const OTHER_AFTER: &str = "pub const OTHER: u8 = 4; // test-private-other-after\n";
+const INSTRUCTION: &str = "선택된 변경만 검토하세요. test-private-instruction";
+
+fn private_dir() -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(PRIVATE)
+        .permissions(Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap()
+}
+
+fn real_omp() -> PathBuf {
+    let engine = PathBuf::from(
+        std::env::var_os("CATALY_OMP").expect("set CATALY_OMP to a trusted absolute executable"),
+    );
+    trusted_executable(&engine).unwrap();
+    engine
+}
+
+fn call(client: &mut Connection, request: Request) -> Reply {
+    client.call(request).expect("Local IPC transport failed")
+}
+
+fn no_post(listener: &TcpListener) {
+    assert!(
+        matches!(listener.accept(), Err(e) if e.kind() == ErrorKind::WouldBlock),
+        "unexpected connection to the synthetic endpoint"
+    );
+}
+
+struct Consent {
+    session: String,
+    phrase: String,
+    bundle: [u8; 32],
+}
+
+impl Consent {
+    fn decision(&self, input: &str) -> Request {
+        Request::DecideTurn {
+            session: self.session.clone(),
+            input: input.into(),
+        }
+    }
+}
+
+struct Local {
+    host: Option<SpawnedHost>,
+    listener: TcpListener,
+}
+
+impl Local {
+    fn start(engine: &Path, records: &Path) -> Self {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut local = Self {
+            host: None,
+            listener,
+        };
+        local.launch(engine, records);
+        local
+    }
+
+    fn launch(&mut self, engine: &Path, records: &Path) {
+        assert!(self.host.is_none());
+        let port = self.listener.local_addr().unwrap().port().to_string();
+        let host = HostLaunch::Local {
+            guard: Path::new(GUARD),
+            engine,
+            port: &port,
+            model: MODEL,
+            records,
+            keep_history: false,
+            standby: false,
+        }
+        .spawn(Path::new(HOST))
+        .unwrap();
+        let host = self.host.insert(host);
+        let caps = host.connection.negotiate().unwrap();
+        assert_eq!(caps.role, HostRole::Local);
+        assert!(caps.hints && host.hints.is_some());
+        assert!(!caps.standby && host.standby.is_none());
+        assert!(matches!(
+            self.call(Request::WatchTurns),
+            Reply::Turns(rows) if rows.is_empty()
+        ));
+    }
+
+    fn call(&mut self, request: Request) -> Reply {
+        call(&mut self.host.as_mut().unwrap().connection, request)
+    }
+
+    fn reject(&mut self, request: Request, expected: Fault) {
+        let reply = self.call(request);
+        assert!(
+            matches!(reply, Reply::Error(fault) if fault == expected),
+            "{reply:?}"
+        );
+        no_post(&self.listener);
+    }
+
+    fn chat(&mut self, previous: Option<&Consent>, message: &str) -> (String, Consent) {
+        let reply = self.call(Request::OfferChat {
+            previous: previous.map(|turn| turn.session.clone()),
+            message: message.into(),
+        });
+        let Reply::ChatOffer {
+            conversation,
+            session,
+            phrase,
+            destination,
+            sha256,
+        } = reply
+        else {
+            panic!("missing chat consent: {reply:?}");
+        };
+        assert!(phrase.starts_with("CHAT-ONCE "));
+        let address = self.listener.local_addr().unwrap();
+        assert!(destination.starts_with(&format!("{address} · {MODEL} ·")));
+        assert_eq!(sha256, review_digest(message.as_bytes()));
+        no_post(&self.listener);
+        (
+            conversation,
+            Consent {
+                session,
+                phrase,
+                bundle: sha256,
+            },
+        )
+    }
+
+    fn review(&mut self, root: &Path) -> (u64, String, Consent) {
+        fs::write(root.join(SELECTED), BEFORE).unwrap();
+        fs::write(root.join(OMITTED), OTHER_BEFORE).unwrap();
+        let path = root.to_str().unwrap().to_owned();
+        assert!(matches!(
+            self.call(Request::Open { path: path.clone() }),
+            Reply::Listing { root, .. } if root == path
+        ));
+        let reply = self.call(Request::Baseline {
+            paths: vec![OMITTED.into(), SELECTED.into()],
+        });
+        let Reply::Review { baseline, .. } = reply else {
+            panic!("missing review baseline: {reply:?}");
+        };
+        fs::write(root.join(SELECTED), AFTER).unwrap();
+        fs::write(root.join(OMITTED), OTHER_AFTER).unwrap();
+        let reply = self.call(Request::Compare { baseline });
+        let Reply::Review {
+            revision, files, ..
+        } = reply
+        else {
+            panic!("missing review comparison: {reply:?}");
+        };
+        assert_eq!(files.len(), 2);
+        assert!(files.iter().all(|file| file.changed == Some(true)));
+        let index = files.iter().position(|file| file.path == SELECTED).unwrap() as u32;
+        let reply = self.call(Request::PrepareReview {
+            revision,
+            indices: vec![index],
+            instruction: INSTRUCTION.into(),
+        });
+        let Reply::ReviewBundle {
+            revision: prepared,
+            bytes,
+            sha256,
+            text,
+        } = reply
+        else {
+            panic!("missing selected review bundle: {reply:?}");
+        };
+        assert_eq!(prepared, revision);
+        assert_eq!(bytes, text.len() as u64);
+        assert_eq!(sha256, review_digest(text.as_bytes()));
+        let document: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(document["instruction"], INSTRUCTION);
+        let [item] = document["untrusted"].as_array().unwrap().as_slice() else {
+            panic!("the bundle must contain only the selected patch");
+        };
+        assert_eq!(item["index"], index);
+        assert_eq!(item["path"], SELECTED);
+        let patch = item["patch"].as_str().unwrap();
+        assert!(patch.contains(BEFORE.trim_end()) && patch.contains(AFTER.trim_end()));
+        for unrelated in [
+            OMITTED,
+            OTHER_BEFORE.trim_end(),
+            OTHER_AFTER.trim_end(),
+            &path,
+        ] {
+            assert!(
+                !text.contains(unrelated),
+                "unapproved data in review bundle"
+            );
+        }
+        let reply = self.call(Request::OfferTurn { revision, sha256 });
+        let Reply::TurnOffer {
+            session,
+            phrase,
+            destination,
+            revision: offered,
+            sha256: bundle,
+        } = reply
+        else {
+            panic!("missing review consent: {reply:?}");
+        };
+        assert_eq!(offered, revision);
+        assert_eq!(bundle, sha256);
+        assert!(phrase.starts_with("LOCAL-ONCE "));
+        let address = self.listener.local_addr().unwrap();
+        assert!(destination.contains(&format!("{address} · {MODEL}")));
+        no_post(&self.listener);
+        (
+            revision,
+            text,
+            Consent {
+                session,
+                phrase,
+                bundle,
+            },
+        )
+    }
+
+    fn approve(&mut self, consent: &Consent) {
+        no_post(&self.listener);
+        let reply = self.call(consent.decision(&consent.phrase));
+        assert!(
+            matches!(&reply, Reply::Turn(turn) if turn.session == consent.session),
+            "{reply:?}"
+        );
+    }
+
+    /// A new loopback connection or the terminal turn, whichever comes first.
+    fn watch(&mut self, consent: &Consent, deadline: Instant) -> Result<TcpStream, TurnInfo> {
+        let host = self.host.as_mut().unwrap();
+        let hints = host.hints.as_ref().unwrap();
+        loop {
+            let reply = call(&mut host.connection, Request::WatchTurns);
+            let Reply::Turns(turns) = reply else {
+                panic!("missing watched turn snapshot: {reply:?}");
+            };
+            let turn = turns
+                .into_iter()
+                .find(|turn| turn.session == consent.session)
+                .expect("approved turn missing from snapshot");
+            if turn.phase == TurnPhase::Finished {
+                no_post(&self.listener);
+                return Err(turn);
+            }
+
+            let mut fds = [
+                PollFd::new(&self.listener, PollFlags::IN),
+                PollFd::new(hints, PollFlags::IN),
+            ];
+            let timeout = Timespec::try_from(remaining(deadline)).unwrap();
+            assert!(
+                poll(&mut fds, Some(&timeout)).unwrap() > 0,
+                "turn observation timed out"
+            );
+            if !fds[1].revents().is_empty() {
+                read_session_change(&mut Deadline::new(hints, deadline)).unwrap();
+            }
+            if !fds[0].revents().is_empty() {
+                let (stream, peer) = self.listener.accept().unwrap();
+                assert_eq!(peer.ip(), Ipv4Addr::LOCALHOST);
+                stream.set_nonblocking(false).unwrap();
+                return Ok(stream);
+            }
+        }
+    }
+
+    fn posted<T>(
+        &mut self,
+        consent: &Consent,
+        messages: &[(&str, &str)],
+        deadline: Instant,
+        inspect_workspace: impl FnOnce(&str) -> T,
+    ) -> (TcpStream, u64, T) {
+        let mut stream = self
+            .watch(consent, deadline)
+            .expect("turn finished before an approved POST");
+        let io = deadline.min(Instant::now() + IO_TIMEOUT);
+        let (bytes, observed) = receive_post(&mut stream, messages, io, inspect_workspace);
+        (stream, bytes, observed)
+    }
+
+    fn confirmed(
+        &mut self,
+        consent: &Consent,
+        messages: &[(&str, &str)],
+        answer: &str,
+    ) -> TurnInfo {
+        self.approve(consent);
+        let deadline = Instant::now() + TURN_TIMEOUT;
+        let (mut stream, posted, ()) = self.posted(consent, messages, deadline, |_| ());
+        let io = deadline.min(Instant::now() + IO_TIMEOUT);
+        send_answer(&mut stream, answer, io);
+        assert_closed(&mut stream, io);
+        self.completed_answer(consent, posted, answer, deadline)
+    }
+
+    fn completed_answer(
+        &mut self,
+        consent: &Consent,
+        posted: u64,
+        answer: &str,
+        deadline: Instant,
+    ) -> TurnInfo {
+        let turn = self
+            .watch(consent, deadline)
+            .expect_err("repeated synthetic POST");
+        assert_eq!(turn.outcome(), TurnOutcome::ResponseConfirmed, "{turn:?}");
+        assert!(!turn.storage_failed && !turn.editable, "{turn:?}");
+        assert_eq!(turn.bytes, answer.len() as u64);
+        assert!(matches!(
+            self.call(Request::ReadTurn { session: turn.session.clone(), version: turn.version, offset: 0 }),
+            Reply::Preview { text, offset: 0, total, .. } if text == answer && total == turn.bytes
+        ));
+        assert!(matches!(
+            self.call(Request::TurnUsage { session: turn.session.clone(), version: turn.version }),
+            Reply::TurnUsage { attempted_body_bytes: Some(bytes), .. } if bytes == posted
+        ));
+        self.reject(consent.decision(&consent.phrase), Fault::Denied);
+        turn
+    }
+
+    fn end_chat(&mut self, conversation: &str) {
+        assert!(matches!(
+            self.call(Request::EndChat {
+                conversation: conversation.into(),
+            }),
+            Reply::ChatClosed { conversation: closed } if closed == conversation
+        ));
+        no_post(&self.listener);
+    }
+
+    fn crash(&mut self) {
+        let host = self.host.as_mut().unwrap();
+        // Child is the direct process created by this test. Do not signal its
+        // lease owner or any other process; the lifeline must close on its own.
+        host.child.kill().unwrap();
+        assert_eq!(host.child.wait().unwrap().signal(), Some(libc::SIGKILL));
+        drop(self.host.take());
+        no_post(&self.listener);
+    }
+
+    fn finish(mut self) {
+        assert!(self.host.take().unwrap().shutdown().unwrap().success());
+        no_post(&self.listener);
+    }
+}
+
+impl Drop for Local {
+    fn drop(&mut self) {
+        if let Some(host) = self.host.take() {
+            // Closing the existing control channel lets the owner clean up.
+            let _ = host.shutdown();
+        }
+    }
+}
+
+fn remaining(deadline: Instant) -> Duration {
+    let time = deadline.saturating_duration_since(Instant::now());
+    assert!(!time.is_zero(), "loopback or turn deadline expired");
+    time
+}
+
+fn receive_post<T>(
+    stream: &mut TcpStream,
+    expected: &[(&str, &str)],
+    deadline: Instant,
+    inspect_workspace: impl FnOnce(&str) -> T,
+) -> (u64, T) {
+    // Use an existing parser and a fixed header ceiling, just like the relay.
+    let mut buf = vec![0; 16 * 1024];
+    let mut filled = 0;
+    let (head, length) = loop {
+        stream.set_read_timeout(Some(remaining(deadline))).unwrap();
+        let size = stream.read(&mut buf[filled..]).unwrap();
+        assert_ne!(size, 0, "missing, truncated or oversized HTTP header");
+        filled += size;
+        let mut headers = [httparse::EMPTY_HEADER; 32];
+        let mut request = httparse::Request::new(&mut headers);
+        if let httparse::Status::Complete(head) = request.parse(&buf[..filled]).unwrap() {
+            assert_eq!(request.method, Some("POST"));
+            assert_eq!(request.path, Some("/v1/chat/completions"));
+            let mut length = None;
+            for header in request.headers {
+                assert!(!header.name.eq_ignore_ascii_case("authorization"));
+                if header.name.eq_ignore_ascii_case("content-length") {
+                    assert!(length.is_none());
+                    let value = std::str::from_utf8(header.value).unwrap();
+                    length = Some(value.parse::<usize>().unwrap());
+                }
+            }
+            break (head, length.expect("missing Content-Length"));
+        }
+    };
+    assert!((1..=MAX_RELAY_BODY).contains(&length) && filled <= head + length);
+    buf.resize(head + length, 0);
+    while filled < buf.len() {
+        stream.set_read_timeout(Some(remaining(deadline))).unwrap();
+        let size = stream.read(&mut buf[filled..]).unwrap();
+        assert_ne!(size, 0, "truncated POST body");
+        filled += size;
+    }
+    let body: Value = serde_json::from_slice(&buf[head..]).unwrap();
+    assert_eq!(body["model"], MODEL);
+    assert_eq!(body["stream"], Value::Bool(true));
+    assert!(body.get("tools").is_none());
+    assert_eq!(
+        buf[head..]
+            .windows(PRIVATE.len())
+            .filter(|part| *part == PRIVATE.as_bytes())
+            .count(),
+        expected
+            .iter()
+            .map(|(_, text)| text.matches(PRIVATE).count())
+            .sum::<usize>(),
+        "unexpected private fixture data outside the approved messages"
+    );
+    let messages = body["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), expected.len() + 1);
+    assert_eq!(messages[0]["role"], "system");
+    let mut workspace = None;
+    for (message, (role, approved)) in messages[1..].iter().zip(expected) {
+        assert_eq!(message["role"], *role);
+        let actual = match &message["content"] {
+            Value::String(text) => text,
+            Value::Array(parts) => {
+                match parts.as_slice() {
+                    [part] => text_part(part),
+                    [reminder, part] if *role == "user" => {
+                        let (_, path) = text_part(reminder)
+                            .strip_prefix("<system-reminder>\nToday: ")
+                            .and_then(|text| text.split_once("; current working directory: '"))
+                            .expect("missing OMP workspace reminder");
+                        let path = path
+                        .strip_suffix("'. Do not repeat this information in your reply.\n</system-reminder>")
+                        .expect("invalid OMP workspace reminder");
+                        assert_eq!(path, *workspace.get_or_insert(path));
+                        text_part(part)
+                    }
+                    _ => panic!("unexpected provider message parts: {parts:?}"),
+                }
+            }
+            other => panic!("unexpected provider message content: {other:?}"),
+        };
+        assert_eq!(actual, *approved);
+    }
+
+    (
+        length as u64,
+        inspect_workspace(workspace.expect("missing OMP workspace")),
+    )
+}
+
+fn text_part(part: &Value) -> &str {
+    assert_eq!(part["type"], "text");
+    part["text"].as_str().unwrap()
+}
+
+fn send_answer(stream: &mut TcpStream, answer: &str, deadline: Instant) {
+    let chunk = |delta: Value, finish: Option<&str>| {
+        json!({
+            "id": "chatcmpl-synthetic", "object": "chat.completion.chunk", "created": 1,
+            "model": MODEL, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]
+        })
+    };
+    let content = chunk(json!({"role": "assistant", "content": answer}), None);
+    let stop = chunk(json!({}), Some("stop"));
+    let events = format!("data: {content}\n\ndata: {stop}\n\ndata: [DONE]\n\n");
+    stream.set_write_timeout(Some(remaining(deadline))).unwrap();
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{events}",
+        events.len(),
+    )
+    .unwrap();
+}
+
+fn assert_closed(stream: &mut TcpStream, deadline: Instant) {
+    stream.set_read_timeout(Some(remaining(deadline))).unwrap();
+    assert_eq!(
+        stream.read(&mut [0]).unwrap(),
+        0,
+        "the loopback connection did not close cleanly"
+    );
+}
+
+enum End {
+    Pending,
+    Confirmed,
+    NotSent(Fault),
+    Unknown(Fault),
+}
+
+struct Receipt<'a> {
+    consent: &'a Consent,
+    revision: Option<u64>,
+    end: End,
+}
+
+fn recover(records: &Path, expected: &[Receipt<'_>]) -> Vec<RecoveryRecord> {
+    let mut reader = HostLaunch::Recovery { records }
+        .spawn(Path::new(HOST))
+        .unwrap();
+    let reply = call(&mut reader.connection, Request::Recovery);
+    let Reply::Recovery(rows) = reply else {
+        panic!("missing reopened receipt inventory: {reply:?}");
+    };
+    assert_eq!(rows.len(), expected.len(), "{rows:?}");
+    assert_eq!(fs::read_dir(records).unwrap().count(), expected.len());
+    for Receipt {
+        consent,
+        revision,
+        end,
+    } in expected
+    {
+        let (state, terminal) = match *end {
+            End::Pending => (RecordState::Pending, None),
+            End::Confirmed => (RecordState::Confirmed, Some((true, true, None))),
+            End::NotSent(cause) => (RecordState::NotSent, Some((false, false, Some(cause)))),
+            End::Unknown(cause) => (RecordState::Unknown, Some((true, false, Some(cause)))),
+        };
+        let row = RecoveryRecord {
+            session: consent.session.clone(),
+            kind: RecordKind::Review,
+            state,
+            archived: false,
+        };
+        assert!(rows.contains(&row), "missing {row:?} in {rows:?}");
+        let reply = call(
+            &mut reader.connection,
+            Request::RecordDetail {
+                session: consent.session.clone(),
+                kind: RecordKind::Review,
+            },
+        );
+        let Reply::RecordDetail(detail) = reply else {
+            panic!("missing reopened receipt evidence: {reply:?}");
+        };
+        assert_eq!(detail.record, row);
+        let RecordEvidence::Review {
+            revision: recovered_revision,
+            bundle,
+            target,
+            missing_from: None,
+        } = detail.evidence
+        else {
+            panic!("wrong receipt evidence: {:?}", detail.evidence);
+        };
+        assert_eq!(bundle, consent.bundle);
+        if let Some(revision) = revision {
+            assert_eq!(recovered_revision, *revision);
+        }
+        let path = records.join(format!("{}.review", consent.session));
+        let meta = path.symlink_metadata().unwrap();
+        assert!(meta.is_file());
+        assert_eq!(meta.permissions().mode() & 0o7777, 0o600);
+        let raw = fs::read_to_string(path).unwrap();
+        assert!(!raw.contains(PRIVATE));
+        let mut lines = raw.lines();
+        let start: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+        assert_eq!(
+            start,
+            json!({
+                "session": consent.session, "revision": recovered_revision,
+                "bundle": bundle, "target": target
+            })
+        );
+        if let Some((started, confirmed, cause)) = terminal {
+            let end: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+            assert_eq!(
+                end,
+                json!({
+                    "session": consent.session, "started": started,
+                    "cause": cause, "confirmed": confirmed
+                })
+            );
+        }
+        assert!(lines.next().is_none());
+    }
+    assert!(reader.shutdown().unwrap().success());
+    rows
+}
+
+#[test]
+fn macos_local_denials_leave_no_request_or_receipt() {
+    let records = private_dir();
+    let records_path = records.path().canonicalize().unwrap();
+    let mut local = Local::start(Path::new(INERT), &records_path);
+    let (_, first) = local.chat(None, "test-private-superseded");
+    let (_, replacement) = local.chat(None, "test-private-replacement");
+    local.reject(first.decision(&first.phrase), Fault::Denied);
+    local.reject(replacement.decision(&replacement.phrase), Fault::Denied);
+
+    let (_, declined) = local.chat(None, "test-private-declined");
+    let Reply::Window { window } = local.call(Request::OpenWindow) else {
+        panic!("missing independent window");
+    };
+    local.reject(
+        Request::InWindow {
+            window,
+            request: Box::new(declined.decision(&declined.phrase)),
+        },
+        Fault::Denied,
+    );
+    local.reject(declined.decision(""), Fault::Denied);
+    local.reject(declined.decision(&declined.phrase), Fault::Denied);
+
+    let project = private_dir();
+    let root = project.path().canonicalize().unwrap();
+    let (_, _, changed) = local.review(&root);
+    const NEWER: &str = "pub const COUNT: u8 = 5; // test-private-after-offer\n";
+    fs::write(root.join(SELECTED), NEWER).unwrap();
+    local.reject(changed.decision(&changed.phrase), Fault::Changed);
+    local.finish();
+    assert_eq!(fs::read_to_string(root.join(SELECTED)).unwrap(), NEWER);
+    assert_eq!(fs::read_to_string(root.join(OMITTED)).unwrap(), OTHER_AFTER);
+    recover(&records_path, &[]);
+}
+
+#[test]
+fn macos_local_failed_start_recovers_as_not_sent() {
+    let records = private_dir();
+    let path = records.path().canonicalize().unwrap();
+    let mut local = Local::start(Path::new(INERT), &path);
+    let (_, consent) = local.chat(None, "test-private-failed-start");
+    local.approve(&consent);
+    let turn = local
+        .watch(&consent, Instant::now() + TURN_TIMEOUT)
+        .expect_err("a failed launch must not connect to loopback");
+    assert_eq!(turn.outcome(), TurnOutcome::NotSent, "{turn:?}");
+    assert!(!turn.storage_failed, "{turn:?}");
+    assert!(matches!(
+        local.call(Request::TurnUsage {
+            session: turn.session,
+            version: turn.version,
+        }),
+        Reply::TurnUsage {
+            attempted_body_bytes: None,
+            tokens: None,
+            ..
+        }
+    ));
+    local.reject(consent.decision(&consent.phrase), Fault::Denied);
+    local.finish();
+    recover(
+        &path,
+        &[Receipt {
+            consent: &consent,
+            revision: None,
+            end: End::NotSent(turn.cause.unwrap()),
+        }],
+    );
+}
+
+#[test]
+#[ignore = "requires a trusted native OMP executable via CATALY_OMP"]
+fn macos_local_live_omp() {
+    const FIRST: &str = "첫 질문입니다. test-private-first";
+    const FIRST_ANSWER: &str = "첫 응답입니다. test-private-first-answer";
+    const NEXT: &str = "이어서 답해 주세요. test-private-next";
+    const NEXT_ANSWER: &str = "두 번째 응답입니다. test-private-next-answer";
+    const REVIEW_ANSWER: &str = "선택한 변경만 확인했습니다. test-private-review-answer";
+
+    let engine = real_omp();
+    let records = private_dir();
+    let records_path = records.path().canonicalize().unwrap();
+    let mut local = Local::start(&engine, &records_path);
+
+    let (conversation, first) = local.chat(None, FIRST);
+    let first_turn = local.confirmed(&first, &[("user", FIRST)], FIRST_ANSWER);
+    let (same, next) = local.chat(Some(&first), NEXT);
+    assert_eq!(same, conversation);
+    assert_ne!(next.session, first.session);
+    local.confirmed(
+        &next,
+        &[("user", FIRST), ("assistant", FIRST_ANSWER), ("user", NEXT)],
+        NEXT_ANSWER,
+    );
+    local.end_chat(&conversation);
+
+    let project = private_dir();
+    let root = project.path().canonicalize().unwrap();
+    let (revision, bundle, review) = local.review(&root);
+    // Unsupported actions must not use or replace the pending review authority.
+    for request in [
+        Request::OfferDraft {
+            message: FIRST.into(),
+        },
+        Request::OfferCheck {
+            tool: INERT.into(),
+            paths: vec![SELECTED.into()],
+            args: vec![],
+        },
+        Request::OfferApply {
+            session: first.session.clone(),
+            sha256: first.bundle,
+            indices: vec![0],
+        },
+        Request::OfferSavedChat {
+            message: FIRST.into(),
+        },
+        Request::PrepareResume {
+            session: first.session.clone(),
+            message: NEXT.into(),
+        },
+        Request::PrepareContext {
+            source: ContextSource::Delegate {
+                session: first.session.clone(),
+                version: first_turn.version,
+            },
+            instruction: INSTRUCTION.into(),
+        },
+        Request::DetachTurns {
+            sessions: vec![first.session.clone()],
+        },
+        Request::ResumeTurns,
+    ] {
+        local.reject(request, Fault::Unsupported);
+    }
+    local.confirmed(&review, &[("user", &bundle)], REVIEW_ANSWER);
+    local.finish();
+
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+    assert_eq!(fs::read_to_string(root.join(SELECTED)).unwrap(), AFTER);
+    assert_eq!(fs::read_to_string(root.join(OMITTED)).unwrap(), OTHER_AFTER);
+    recover(
+        &records_path,
+        &[
+            Receipt {
+                consent: &first,
+                revision: None,
+                end: End::Confirmed,
+            },
+            Receipt {
+                consent: &next,
+                revision: None,
+                end: End::Confirmed,
+            },
+            Receipt {
+                consent: &review,
+                revision: Some(revision),
+                end: End::Confirmed,
+            },
+        ],
+    );
+}
+
+#[test]
+#[ignore = "requires a trusted native OMP executable via CATALY_OMP"]
+fn macos_local_controller_loss_does_not_replay() {
+    const MESSAGE: &str = "test-private-controller-loss";
+    let engine = real_omp();
+    let records = private_dir();
+    let path = records.path().canonicalize().unwrap();
+    let mut local = Local::start(&engine, &path);
+
+    let (_, interrupted) = local.chat(None, MESSAGE);
+    local.approve(&interrupted);
+    let (mut upstream, _, scratch) = local.posted(
+        &interrupted,
+        &[("user", MESSAGE)],
+        Instant::now() + TURN_TIMEOUT,
+        Scratch::validate,
+    );
+    // The complete POST arrived; no SSE bytes have been sent back.
+    local.crash();
+    let deadline = Instant::now() + IO_TIMEOUT;
+    assert_closed(&mut upstream, deadline);
+    scratch.await_removal(deadline);
+
+    let receipt = path.join(format!("{}.review", interrupted.session));
+    let saved = fs::read(&receipt).unwrap();
+    let evidence = recover(
+        &path,
+        &[Receipt {
+            consent: &interrupted,
+            revision: None,
+            end: End::Pending,
+        }],
+    );
+
+    // Keep the same listener and records directory so an automatic resend
+    // or a new authorization would have to cross the same observed boundary.
+    local.launch(&engine, &path);
+    let port = local.listener.local_addr().unwrap().port();
+    assert!(matches!(
+        local.call(Request::ProviderStatus),
+        Reply::ProviderStatus { port: actual, hold: Some(ProviderHold::Unresolved), .. }
+            if actual == port
+    ));
+    assert!(matches!(
+        local.call(Request::Recovery),
+        Reply::Recovery(rows) if rows == evidence
+    ));
+    assert!(matches!(
+        local.call(Request::PendingRecords),
+        Reply::PendingRecords { sessions } if sessions == [interrupted.session.clone()]
+    ));
+    local.reject(interrupted.decision(&interrupted.phrase), Fault::Busy);
+    local.reject(
+        Request::OfferChat {
+            previous: Some(interrupted.session.clone()),
+            message: "test-private-lost-continuation".into(),
+        },
+        Fault::UnknownSession,
+    );
+    let (_, fresh) = local.chat(None, "test-private-new-consent-after-loss");
+    local.reject(fresh.decision(&fresh.phrase), Fault::Busy);
+    assert!(matches!(
+        local.call(Request::WatchTurns),
+        Reply::Turns(rows) if rows.is_empty()
+    ));
+    local.finish();
+    assert_eq!(fs::read(receipt).unwrap(), saved);
+    assert_eq!(fs::read_dir(&path).unwrap().count(), 1);
+}
+
+#[test]
+#[ignore = "requires a trusted native OMP executable via CATALY_OMP"]
+fn macos_local_cancel_is_scoped() {
+    const CONTINUE: &str = "test-private-cancel-independent";
+    const STOP: &str = "test-private-cancel-target";
+    const ANSWER: &str = "독립 응답입니다. test-private-independent-answer";
+    let engine = real_omp();
+    let records = private_dir();
+    let path = records.path().canonicalize().unwrap();
+    let mut local = Local::start(&engine, &path);
+    let deadline = Instant::now() + TURN_TIMEOUT;
+
+    // Establish both in-flight POSTs before releasing either response.
+    // Accept one at a time so arrival order is not inferred from IPC order.
+    let (conversation, keep) = local.chat(None, CONTINUE);
+    local.approve(&keep);
+    let (mut kept_stream, kept_bytes, kept_scratch) =
+        local.posted(&keep, &[("user", CONTINUE)], deadline, Scratch::validate);
+    let (_, stop) = local.chat(None, STOP);
+    local.approve(&stop);
+    let (mut stopped_stream, stopped_bytes, stopped_scratch) =
+        local.posted(&stop, &[("user", STOP)], deadline, Scratch::validate);
+    assert_ne!(kept_scratch.home, stopped_scratch.home);
+    let Reply::Turns(in_flight) = local.call(Request::WatchTurns) else {
+        panic!("missing concurrent turn snapshot");
+    };
+    for consent in [&keep, &stop] {
+        assert!(in_flight.iter().any(|turn| {
+            turn.session == consent.session
+                && turn.started
+                && turn.bytes == 0
+                && turn.outcome() == TurnOutcome::Pending
+        }));
+    }
+
+    let requested = local.call(Request::StopTurn {
+        session: stop.session.clone(),
+    });
+    assert!(
+        matches!(&requested, Reply::Turn(turn)
+            if turn.session == stop.session && turn.started
+                && matches!(turn.phase, TurnPhase::Stopping | TurnPhase::Finished)),
+        "{requested:?}"
+    );
+    let io = deadline.min(Instant::now() + IO_TIMEOUT);
+    send_answer(&mut kept_stream, ANSWER, io);
+    assert_closed(&mut stopped_stream, io);
+    assert_closed(&mut kept_stream, io);
+    let stopped = local
+        .watch(&stop, deadline)
+        .expect_err("a cancelled turn must not send a second POST");
+    assert_eq!(stopped.outcome(), TurnOutcome::Unknown, "{stopped:?}");
+    assert_eq!(stopped.bytes, 0);
+    assert!(!stopped.storage_failed, "{stopped:?}");
+    let cause = stopped.cause.expect("missing terminal cause after stop");
+    assert!(
+        !matches!(cause, Fault::Deadline | Fault::Cleanup),
+        "{stopped:?}"
+    );
+    assert!(matches!(
+        local.call(Request::TurnUsage {
+            session: stop.session.clone(),
+            version: stopped.version,
+        }),
+        Reply::TurnUsage { attempted_body_bytes: Some(bytes), .. } if bytes == stopped_bytes
+    ));
+    local.reject(stop.decision(&stop.phrase), Fault::Denied);
+    local.completed_answer(&keep, kept_bytes, ANSWER, deadline);
+
+    // Cancellation closes its own conversation; the other still needs an
+    // explicit close. Observe both validated homes, without touching them.
+    local.end_chat(&conversation);
+    let cleanup = Instant::now() + IO_TIMEOUT;
+    stopped_scratch.await_removal(cleanup);
+    kept_scratch.await_removal(cleanup);
+    local.finish();
+    recover(
+        &path,
+        &[
+            Receipt {
+                consent: &stop,
+                revision: None,
+                end: End::Unknown(cause),
+            },
+            Receipt {
+                consent: &keep,
+                revision: None,
+                end: End::Confirmed,
+            },
+        ],
+    );
+}
+
+struct Scratch {
+    home: PathBuf,
+    identity: (u64, u64),
+}
+
+impl Scratch {
+    fn validate(workspace: &str) -> Self {
+        // The relay has already bound this reminder to the running OMP
+        // workspace. Independently restrict observation to one local name.
+        let home = Path::new(workspace).parent().unwrap();
+        let label = home.file_name().and_then(|part| part.to_str()).unwrap();
+        let suffix = label.strip_prefix("cataly-probe-").unwrap();
+        assert!(!suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric()));
+        let home = Path::new("/private/tmp").join(label);
+        assert_eq!(home.join("workspace").as_os_str(), workspace);
+        let metadata = home.symlink_metadata().unwrap();
+        assert!(metadata.is_dir());
+        assert_eq!(metadata.uid(), rustix::process::geteuid().as_raw());
+        assert_eq!(metadata.permissions().mode() & 0o7777, 0o700);
+        Self {
+            home,
+            identity: (metadata.dev(), metadata.ino()),
+        }
+    }
+
+    fn await_removal(self, deadline: Instant) {
+        loop {
+            match self.home.symlink_metadata() {
+                Err(error) if error.kind() == ErrorKind::NotFound => return,
+                Err(error) => panic!("could not observe scratch cleanup: {error}"),
+                Ok(metadata) => assert_eq!((metadata.dev(), metadata.ino()), self.identity),
+            }
+            // Observe only this validated directory. Never enumerate scratch
+            // homes, infer ownership from a PID, or remove anything here.
+            std::thread::park_timeout(remaining(deadline).min(Duration::from_millis(20)));
+        }
+    }
+}

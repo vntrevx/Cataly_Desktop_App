@@ -34,7 +34,11 @@ impl HostRole {
                 target_os = "linux",
                 all(target_os = "macos", feature = "macos-probe")
             )),
-            Self::Local | Self::LocalHistory => cfg!(target_os = "linux"),
+            Self::Local => cfg!(any(
+                target_os = "linux",
+                all(target_os = "macos", feature = "macos-local")
+            )),
+            Self::LocalHistory => cfg!(target_os = "linux"),
         }
     }
 
@@ -91,7 +95,7 @@ impl Capabilities {
         let local = matches!(role, HostRole::Local | HostRole::LocalHistory);
         let files = local || matches!(role, HostRole::Files | HostRole::Workspace);
         if (local && !hints)
-            || (standby && !local)
+            || (standby && (!local || cfg!(target_os = "macos")))
             || (hints
                 && matches!(
                     role,
@@ -120,6 +124,9 @@ pub fn accept(
     standby: bool,
 ) -> io::Result<()> {
     role.check_platform()?;
+    if cfg!(target_os = "macos") && standby {
+        return Err(ErrorKind::Unsupported.into());
+    }
     let Opening::Connect(expected) = recv(stream, 0, OPENING_LIMIT)?;
     if expected != role {
         return Err(ErrorKind::PermissionDenied.into());
@@ -222,8 +229,11 @@ impl Connection {
     }
 
     /// A standby socket can resume observation, never negotiate a primary role.
+    /// macOS does not support standby, even with `macos-local`.
     pub fn resume(socket: UnixStream, budget: Duration) -> io::Result<(Self, Reply)> {
-        HostRole::Local.check_platform()?;
+        if cfg!(target_os = "macos") {
+            return Err(ErrorKind::Unsupported.into());
+        }
         let mut connection = Self {
             socket: Some(socket),
             budget,

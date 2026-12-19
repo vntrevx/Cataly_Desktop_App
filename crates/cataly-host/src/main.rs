@@ -265,14 +265,46 @@ fn main() -> ExitCode {
         };
         return project::review::cli(first, args, mode);
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "macos", feature = "macos-local"))]
+    if let Some(action @ ("own-local-home" | "local-worker")) =
+        mode.as_deref().and_then(|s| s.to_str())
+    {
+        let result = (|| {
+            let engine = first.as_deref().map(std::path::Path::new)?;
+            let session = args.next()?;
+            let model = args.next()?;
+            let destination = args.next()?.to_str()?.parse::<u16>().ok()?;
+            let (session, model) = (session.to_str()?, model.to_str()?);
+            match (action, args.next()) {
+                ("own-local-home", None) => {
+                    probe::local::own_home(engine, session, model, destination).ok()
+                }
+                ("local-worker", Some(port)) if args.next().is_none() => {
+                    let port = port.to_str()?.parse::<u16>().ok()?;
+                    probe::darwin::local_exec(engine, session, model, port, destination).ok()
+                }
+                _ => None,
+            }
+        })();
+        return if result.is_some() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(2)
+        };
+    }
+    #[cfg(any(target_os = "linux", feature = "macos-local"))]
     if let Some(
         action @ ("review-local" | "local-worker" | "archive-worker" | "draft-worker"
         | "resume-worker" | "local" | "local-history"),
     ) = mode.as_deref().and_then(|s| s.to_str())
     {
+        #[cfg(target_os = "linux")]
         use project::review::Mode;
         use std::path::Path;
+        #[cfg(target_os = "macos")]
+        if !connect || action != "local" {
+            return ExitCode::from(2);
+        }
         let (Some(first), Some(second), Some(port), Some(model)) =
             (first, args.next(), args.next(), args.next())
         else {
@@ -281,6 +313,7 @@ fn main() -> ExitCode {
         let (Some(port), Some(model)) = (port.to_str(), model.to_str()) else {
             return ExitCode::from(2);
         };
+        #[cfg(target_os = "linux")]
         let profile = match action {
             "local-worker" => Some(probe::Profile::Ephemeral),
             "archive-worker" => Some(probe::Profile::Archive),
@@ -288,6 +321,7 @@ fn main() -> ExitCode {
             "draft-worker" => Some(probe::Profile::Draft),
             _ => None,
         };
+        #[cfg(target_os = "linux")]
         if let Some(profile) = profile {
             if let Some(other) = args.next().and_then(|s| s.to_str()?.parse().ok())
                 && let Some(session) = second.to_str()
@@ -311,17 +345,24 @@ fn main() -> ExitCode {
                 && records.is_absolute()
                 && args.next().is_none()
             {
-                let mut target = target;
-                if action == "local-history" {
-                    target.archive = Some(records.clone());
-                }
+                #[cfg(target_os = "linux")]
+                let target = {
+                    let mut target = target;
+                    if action == "local-history" {
+                        target.archive = Some(records.clone());
+                    }
+                    target
+                };
                 if ipc::serve(ipc::Role::Local(target, &records), connect).is_ok() {
                     return ExitCode::SUCCESS;
                 }
             }
             return ExitCode::from(2);
         }
+        #[cfg(target_os = "linux")]
         return project::review::cli(args.next(), args, Mode::Local(target));
+        #[cfg(target_os = "macos")]
+        return ExitCode::from(2);
     }
     let second = args.next();
     #[cfg(any(target_os = "linux", target_os = "macos"))]

@@ -50,33 +50,84 @@ fn rejects_invalid_discovery_and_closes() {
 
 #[cfg(target_os = "macos")]
 #[test]
-fn unavailable_roles_do_not_exchange_openings_or_resume() {
-    let role = HostRole::Local;
-    let mut opening = io::Cursor::new(frame(0, Opening::Connect(role)));
-    assert_eq!(
-        accept(&mut opening, role, true, false).unwrap_err().kind(),
-        ErrorKind::Unsupported
-    );
-    assert_eq!(opening.position(), 0);
+fn unavailable_roles_do_not_exchange_openings() {
+    let budget = Duration::from_secs(2);
+    let rejects_opening = |role| {
+        let mut opening = io::Cursor::new(frame(0, Opening::Connect(role)));
+        assert_eq!(
+            accept(&mut opening, role, true, false).unwrap_err().kind(),
+            ErrorKind::Unsupported
+        );
+        assert_eq!(opening.position(), 0);
 
+        let (socket, mut peer) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(budget)).unwrap();
+        let mut conn = Connection::new(socket, role, budget);
+        assert_eq!(
+            conn.call(Request::Check).unwrap_err().kind(),
+            ErrorKind::Unsupported
+        );
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+        assert_eq!(
+            conn.negotiate().unwrap_err().kind(),
+            ErrorKind::NotConnected
+        );
+    };
+    #[cfg(not(feature = "macos-local"))]
+    rejects_opening(HostRole::Local);
+    rejects_opening(HostRole::LocalHistory);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_refuses_resume_without_writing() {
     let (socket, mut peer) = UnixStream::pair().unwrap();
     let budget = Duration::from_secs(2);
-    let mut conn = Connection::new(socket, role, budget);
-    assert_eq!(
-        conn.call(Request::Check).unwrap_err().kind(),
-        ErrorKind::Unsupported
-    );
-    assert_eq!(peer.read(&mut [0]).unwrap(), 0);
-    assert_eq!(
-        conn.negotiate().unwrap_err().kind(),
-        ErrorKind::NotConnected
-    );
-
-    let (socket, mut peer) = UnixStream::pair().unwrap();
+    peer.set_read_timeout(Some(budget)).unwrap();
     assert!(matches!(
         Connection::resume(socket, budget), Err(e) if e.kind() == ErrorKind::Unsupported
     ));
     assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+}
+
+#[cfg(all(target_os = "macos", feature = "macos-local"))]
+#[test]
+fn macos_local_refuses_standby_before_reading_an_opening() {
+    let role = HostRole::Local;
+    let mut opening = io::Cursor::new(frame(0, Opening::Connect(role)));
+    assert_eq!(
+        accept(&mut opening, role, true, true).unwrap_err().kind(),
+        ErrorKind::Unsupported
+    );
+    assert_eq!(opening.position(), 0);
+}
+
+#[cfg(all(target_os = "macos", feature = "macos-local"))]
+#[test]
+fn macos_local_rejects_invalid_channel_capabilities() {
+    let role = HostRole::Local;
+    let valid = Capabilities::new(role, true, false).unwrap();
+    let budget = Duration::from_secs(2);
+    for (hints, standby) in [(false, false), (true, true)] {
+        let (socket, mut peer) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(budget)).unwrap();
+        let caps = Capabilities {
+            hints,
+            standby,
+            ..valid
+        };
+        send(&mut peer, 0, caps, OPENING_LIMIT).unwrap();
+        let mut conn = Connection::new(socket, role, budget);
+        assert_eq!(
+            conn.call(Request::Check).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+        assert!(matches!(
+            recv::<Opening>(&mut peer, 0, OPENING_LIMIT).unwrap(),
+            Opening::Connect(HostRole::Local)
+        ));
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+    }
 }
 
 #[cfg(target_os = "linux")]

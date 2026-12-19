@@ -184,7 +184,16 @@ pub(super) async fn forward(
     authorize: impl FnOnce(usize) -> Result<(), Failure>,
 ) -> Result<(), Failure> {
     hold.check()?;
+    #[cfg(target_os = "linux")]
     let mut up = idle(TcpStream::connect((Ipv4Addr::LOCALHOST, port))).await?;
+    #[cfg(target_os = "macos")]
+    let mut up = {
+        let socket = {
+            let _guard = super::spawn_guard();
+            tokio::net::TcpSocket::new_v4().map_err(|_| Failure::Io)?
+        };
+        idle(socket.connect((Ipv4Addr::LOCALHOST, port).into())).await?
+    };
     let len = body.as_ref().len();
     let request = format!(
         "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\

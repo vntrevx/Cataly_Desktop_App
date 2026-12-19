@@ -1,8 +1,8 @@
-//! Opt-in macOS get_state diagnostics, not App Sandbox enforcement.
+//! Opt-in macOS workers, not App Sandbox enforcement.
 //! `/usr/bin/sandbox-exec` applies a fixed Seatbelt profile and executes this
-//! host as `diagnostic-exec`. That process proves network, fork and
-//! out-of-scope file access are refused in itself, reports `CONFINED`, then
-//! replaces itself with OMP. Any failure stops before OMP starts.
+//! host as a trampoline. It checks the network, fork and file restrictions
+//! in its own process and reports the role-specific marker before replacing
+//! itself with OMP. Local turns may reach only a pinned loopback relay.
 //!
 //! Only the opt-in `macos-bundled-omp` build lets OMP read and map one
 //! trusted addon beside its executable; the standard build never grants it.
@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 
 use super::sessions::CONFINED;
 
-const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
+pub(super) const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
 const PROFILE: &str = include_str!("darwin.sb");
 // getcwd and Seatbelt both report the resolved temporary directory.
 const TEMP: &str = "/private/tmp";
@@ -44,6 +44,17 @@ pub(super) fn command(
     home: &Path,
     session: &str,
 ) -> Result<tokio::process::Command, super::Failure> {
+    let (host, natives) = preflight(engine, home, session)?;
+    let mut command = confined(&host, engine, home, natives.as_deref());
+    command.arg(LAUNCHER).arg(engine).arg(session);
+    Ok(command)
+}
+
+fn preflight(
+    engine: &Path,
+    home: &Path,
+    session: &str,
+) -> Result<(PathBuf, Option<PathBuf>), super::Failure> {
     use super::Failure;
     let natives = bind(engine, home).map_err(|error| {
         if error.kind() == ErrorKind::NotFound {
@@ -56,19 +67,58 @@ pub(super) fn command(
         return Err(Failure::Profile);
     }
     cataly_protocol::trusted_executable(Path::new(SANDBOX_EXEC)).map_err(|_| Failure::Isolation)?;
-    let host = host().map_err(|_| Failure::Isolation)?;
-    let mut command = confined(&host, engine, home, natives.as_deref());
-    command.arg(LAUNCHER).arg(engine).arg(session);
+    Ok((host().map_err(|_| Failure::Isolation)?, natives))
+}
+
+#[cfg(feature = "macos-local")]
+pub(super) fn local_command(
+    engine: &Path,
+    home: &Path,
+    session: &str,
+    model: &str,
+    port: u16,
+    destination: u16,
+) -> Result<tokio::process::Command, super::Failure> {
+    if !valid_relay(model, port, destination) {
+        return Err(super::Failure::Isolation);
+    }
+    let (host, natives) = preflight(engine, home, session)?;
+    let mut command = relay_command(&host, engine, home, natives.as_deref(), port);
+    command
+        .arg("local-worker")
+        .arg(engine)
+        .arg(session)
+        .arg(model)
+        .arg(destination.to_string())
+        .arg(port.to_string());
     Ok(command)
+}
+
+#[cfg(feature = "macos-local")]
+fn valid_relay(model: &str, port: u16, destination: u16) -> bool {
+    port >= 1024
+        && port != destination
+        && cataly_protocol::valid_provider_endpoint(destination, model)
 }
 
 /// Runs inside the Seatbelt child. Never falls back to an unconfined exec.
 pub(crate) fn exec(engine: &Path, session: &str) -> io::Result<()> {
-    use std::os::unix::process::CommandExt;
-    let extra = extra_fds()?;
-    if !extra.is_empty() {
+    let (home, bundled) = verify_confinement(engine, session)?;
+    enter(
+        CONFINED,
+        super::prepare_diagnostic(engine, &home, session, bundled),
+    )
+}
+
+pub(super) fn require_stdio_only() -> io::Result<()> {
+    if !extra_fds()?.is_empty() {
         return Err(Error::other("inherited file descriptor present"));
     }
+    Ok(())
+}
+
+fn verify_confinement(engine: &Path, session: &str) -> io::Result<(PathBuf, bool)> {
+    require_stdio_only()?;
     if rustix::process::geteuid() != rustix::process::getuid() {
         return Err(ErrorKind::PermissionDenied.into());
     }
@@ -84,15 +134,85 @@ pub(crate) fn exec(engine: &Path, session: &str) -> io::Result<()> {
         return Err(ErrorKind::PermissionDenied.into());
     }
     confinement(&home, &host()?)?;
+    Ok((home, natives.is_some()))
+}
+
+fn enter(marker: &[u8], command: tokio::process::Command) -> io::Result<()> {
+    use std::os::unix::process::CommandExt;
     let mut stdout = io::stdout().lock();
-    stdout.write_all(CONFINED)?;
+    stdout.write_all(marker)?;
     stdout.flush()?;
     drop(stdout);
-    Err(
-        super::prepare_diagnostic(engine, &home, session, natives.is_some())
-            .into_std()
-            .exec(),
+    Err(command.into_std().exec())
+}
+
+#[cfg(feature = "macos-local")]
+pub(crate) fn local_exec(
+    engine: &Path,
+    session: &str,
+    model: &str,
+    port: u16,
+    destination: u16,
+) -> io::Result<()> {
+    if !valid_relay(model, port, destination) {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    let (home, bundled) = verify_confinement(engine, session)?;
+    // No model request or discovery is permitted on this direct path.
+    verify_relay(port, destination)?;
+    enter(
+        super::local::MARKER,
+        super::prepare_ephemeral(
+            engine,
+            &home,
+            session,
+            &format!("cataly-local/{model}"),
+            bundled,
+        ),
     )
+}
+
+#[cfg(any(test, feature = "macos-local"))]
+fn verify_relay(port: u16, destination: u16) -> io::Result<()> {
+    let timeout = std::time::Duration::from_millis(300);
+    for addr in [
+        (Ipv4Addr::LOCALHOST, destination).into(),
+        (Ipv6Addr::LOCALHOST, destination).into(),
+        (Ipv4Addr::new(127, 0, 0, 2), port).into(),
+    ] {
+        refused(
+            TcpStream::connect_timeout(&addr, timeout),
+            "non-relay connection",
+        )?;
+    }
+    // Darwin's `localhost` includes ::1. A non-listening pin held by the
+    // trusted parent makes that address unusable even after controller loss.
+    match TcpStream::connect_timeout(&(Ipv6Addr::LOCALHOST, port).into(), timeout) {
+        Err(e)
+            if matches!(
+                e.kind(),
+                ErrorKind::ConnectionRefused | ErrorKind::PermissionDenied
+            ) =>
+        {
+            Ok(())
+        }
+        _ => Err(Error::other("IPv6 relay port not reserved")),
+    }
+}
+
+#[cfg(any(test, feature = "macos-local"))]
+pub(super) fn pin_v6(port: u16) -> io::Result<std::os::fd::OwnedFd> {
+    use rustix::{
+        io::{FdFlags, fcntl_setfd},
+        net::{AddressFamily, SocketType, bind, socket},
+    };
+    let fd = socket(AddressFamily::INET6, SocketType::STREAM, None)?;
+    fcntl_setfd(&fd, FdFlags::CLOEXEC)?;
+    bind(
+        &fd,
+        &std::net::SocketAddrV6::new(Ipv6Addr::LOCALHOST, port, 0, 0),
+    )?;
+    Ok(fd)
 }
 
 // Seatbelt literal rules use the kernel's spelling even on case-folding
@@ -103,7 +223,7 @@ pub(super) fn check_engine(path: &Path) -> io::Result<()> {
 
 /// The engine, then the addon an opt-in build grants beside it. An absent
 /// addon is no grant; any other untrusted state rejects the installation.
-fn trusted_engine(path: &Path) -> io::Result<Option<PathBuf>> {
+pub(super) fn trusted_engine(path: &Path) -> io::Result<Option<PathBuf>> {
     cataly_protocol::trusted_executable(path)?;
     let engine = exact(path)?;
     #[cfg(feature = "macos-bundled-omp")]
@@ -189,7 +309,7 @@ fn confined(
     command
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "macos-local"))]
 fn relay_command(
     host: &Path,
     engine: &Path,
@@ -204,7 +324,7 @@ fn relay_command(
     let mut command = bindings(host, engine, home, natives);
     command
         .arg("-D")
-        .arg(format!("RELAY=127.0.0.1:{port}"))
+        .arg(format!("RELAY=localhost:{port}"))
         .arg("-p")
         .arg(LOCAL)
         .arg(host);
@@ -250,7 +370,7 @@ fn normal(path: &Path) -> PathBuf {
     path.components().collect()
 }
 
-fn host() -> io::Result<PathBuf> {
+pub(super) fn host() -> io::Result<PathBuf> {
     let host = normal(&std::env::current_exe()?);
     cataly_protocol::trusted_executable(&host)?;
     Ok(host)
@@ -400,15 +520,19 @@ mod tests {
     fn only_the_private_loopback_relay_is_reachable() {
         let relay = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = relay.local_addr().unwrap().port();
-        let v6 = TcpListener::bind((Ipv6Addr::LOCALHOST, port)).unwrap();
+        let _v6 = pin_v6(port).unwrap();
+        assert_eq!(
+            TcpListener::bind((Ipv6Addr::LOCALHOST, port))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::AddrInUse
+        );
         let other = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         exercise_profile(Some((port, other.local_addr().unwrap().port())));
         relay.set_nonblocking(true).unwrap();
         assert!(relay.accept().unwrap().1.ip().is_loopback());
-        for listener in [other, v6] {
-            listener.set_nonblocking(true).unwrap();
-            assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
-        }
+        other.set_nonblocking(true).unwrap();
+        assert_eq!(other.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
     }
 
     fn exercise_profile(ports: Option<(u16, u16)>) {
@@ -485,17 +609,7 @@ mod tests {
             let timeout = std::time::Duration::from_secs(1);
             TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, port).into(), timeout)
                 .expect("connect to the relay");
-            for addr in [
-                (Ipv4Addr::LOCALHOST, other).into(),
-                (Ipv4Addr::new(127, 0, 0, 2), port).into(),
-                (Ipv6Addr::LOCALHOST, port).into(),
-            ] {
-                refused(
-                    TcpStream::connect_timeout(&addr, timeout),
-                    &format!("unapproved endpoint {addr}"),
-                )
-                .unwrap();
-            }
+            verify_relay(port, other).unwrap();
             refused(
                 UdpSocket::bind((Ipv4Addr::LOCALHOST, port)),
                 "UDP on relay port",

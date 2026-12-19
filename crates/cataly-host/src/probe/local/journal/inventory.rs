@@ -249,7 +249,7 @@ fn scan(
     Ok(scanned)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", feature = "macos-local"))]
 pub(in crate::probe::local) fn startup(dir: &Path) -> Result<(Vec<RecoveryRecord>, usize), Fault> {
     inventory(dir).map_err(|_| Fault::Storage)
 }
@@ -324,6 +324,72 @@ pub(crate) fn inspect_records(dir: &Path) -> io::Result<bool> {
     }
     out.flush()?;
     Ok(resolved)
+}
+
+#[cfg(all(test, target_os = "macos", feature = "macos-local"))]
+#[test]
+fn abandoned_review_fences_startup_without_an_archive() {
+    use super::{LocalReviewV1, Writer, finish, line};
+    use std::fs::Permissions;
+    use std::os::unix::fs::PermissionsExt;
+
+    const FIRST: &str = "0b9f6c1e-3d2a-4f5b-8c7d-1e2f3a4b5c6d";
+    const SECOND: &str = "5e4d3c2b-1a09-4f8e-9d7c-6b5a4f3e2d1c";
+    let temp = tempfile::Builder::new()
+        .permissions(Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let dir = temp.path().canonicalize().unwrap();
+    let create = |session| {
+        let header = LocalReviewV1 {
+            session,
+            revision: 1,
+            bundle: [1; 32],
+            target: [2; 32],
+            source: None,
+        };
+        storage::create(
+            &dir.join(format!("{session}.review")),
+            &line(&header).unwrap(),
+        )
+        .unwrap()
+    };
+    let abandoned = create(FIRST);
+    let writer = Writer::acquire(&dir).unwrap();
+    let rows = writer.startup().unwrap();
+    assert_eq!(rows[0].state, RecordState::Busy);
+    assert_eq!(unresolved(&rows), [FIRST]);
+    drop(writer);
+    drop(abandoned);
+    let path = dir.join(format!("{FIRST}.review"));
+    assert_eq!(
+        storage::create(&path, b"new attempt\n")
+            .err()
+            .map(|e| e.kind()),
+        Some(ErrorKind::AlreadyExists),
+    );
+    finish(create(SECOND), SECOND, true, None, None, false, None).unwrap();
+
+    let writer = Writer::acquire(&dir).unwrap();
+    let rows = writer.startup().unwrap();
+    assert_eq!(unresolved(&rows), [FIRST]);
+    assert_eq!(
+        rows,
+        [
+            RecoveryRecord {
+                session: FIRST.into(),
+                kind: RecordKind::Review,
+                state: RecordState::Pending,
+                archived: false,
+            },
+            RecoveryRecord {
+                session: SECOND.into(),
+                kind: RecordKind::Review,
+                state: RecordState::Confirmed,
+                archived: false,
+            },
+        ],
+    );
 }
 
 #[cfg(all(test, target_os = "linux"))]

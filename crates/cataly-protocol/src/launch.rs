@@ -182,6 +182,8 @@ impl HostLaunch<'_> {
     /// Supply a trusted installed host, never an executable named by the project.
     /// The first `negotiate` or `call` verifies the role and inherited channels.
     /// Spawn success alone is not readiness or permission to start work.
+    /// On macOS, `Local` requires `macos-local`, the exact guard path
+    /// `/usr/bin/sandbox-exec`, and both history and standby disabled.
     ///
     /// Linux pins the host inode. macOS requires a link-free system or private
     /// build path and trusts root and the launching account through spawn.
@@ -204,14 +206,15 @@ impl HostLaunch<'_> {
         };
         role.check_platform()?;
         #[cfg(target_os = "macos")]
-        if matches!(
-            self,
+        match self {
             Self::Engine {
-                receipt: Some(_),
-                ..
+                receipt: Some(_), ..
             }
-        ) {
-            return Err(ErrorKind::Unsupported.into());
+            | Self::Local { standby: true, .. } => return Err(ErrorKind::Unsupported.into()),
+            Self::Local { guard, .. } if guard.as_os_str() != "/usr/bin/sandbox-exec" => {
+                return Err(ErrorKind::PermissionDenied.into());
+            }
+            _ => {}
         }
 
         #[cfg(target_os = "linux")]

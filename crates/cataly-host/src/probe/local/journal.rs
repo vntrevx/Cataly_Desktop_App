@@ -2,17 +2,17 @@
 mod inventory;
 pub(crate) mod snapshot;
 mod writer;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", feature = "macos-local"))]
 pub(in crate::probe::local) use inventory::{MAX_SCAN, startup, unresolved};
 pub(crate) use inventory::{inspect_records, record_detail, recovery};
 pub(super) use writer::Writer;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", feature = "macos-local"))]
 use super::Target;
 use super::history::{self, MAX_TURNS};
+#[cfg(any(target_os = "linux", feature = "macos-local"))]
+use crate::probe::receipt::Pending;
 use crate::probe::receipt::storage;
-#[cfg(target_os = "linux")]
-use crate::probe::receipt::storage::Pending;
 use crate::project::Project;
 use cataly_protocol::{Fault, Reply, review_digest};
 use serde::{Deserialize, Serialize};
@@ -78,14 +78,14 @@ impl End<'_> {
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", feature = "macos-local", test))]
 fn line(value: &impl Serialize) -> io::Result<Vec<u8>> {
     let mut bytes = serde_json::to_vec(value)?;
     bytes.push(b'\n');
     Ok(bytes)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", feature = "macos-local"))]
 pub(super) fn start(
     dir: &Path,
     session: &str,
@@ -93,6 +93,10 @@ pub(super) fn start(
     bundle: [u8; 32],
     target: &Target,
 ) -> io::Result<Pending> {
+    #[cfg(target_os = "macos")]
+    if !cataly_core::valid_session(session) {
+        return Err(ErrorKind::InvalidInput.into());
+    }
     begin(dir, session, revision, bundle, target, None)
 }
 
@@ -125,12 +129,12 @@ pub(super) fn start_resume(
     )
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", feature = "macos-local"))]
 pub(super) fn target_digest(port: u16, model: &str) -> [u8; 32] {
     review_digest(format!("127.0.0.1:{port}\n{model}").as_bytes())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", feature = "macos-local"))]
 fn begin(
     dir: &Path,
     session: &str,
@@ -149,7 +153,7 @@ fn begin(
     storage::create(&dir.join(format!("{session}.review")), &line(&record)?)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", feature = "macos-local"))]
 pub(super) fn finish(
     pending: Pending,
     session: &str,
@@ -159,6 +163,10 @@ pub(super) fn finish(
     archive_failed: bool,
     missing_from: Option<u64>,
 ) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    if history.is_some() || archive_failed {
+        return Err(ErrorKind::Unsupported.into());
+    }
     let end = End {
         session,
         started,

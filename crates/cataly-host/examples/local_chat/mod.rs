@@ -215,6 +215,7 @@ impl Client {
             Some((path, leaf)) => Some((path, leaf, self.branch(path, leaf)?)),
             None => None,
         };
+        #[cfg(target_os = "linux")]
         if matches!(mode, Mode::Chat) {
             writeln!(
                 self.out,
@@ -230,6 +231,14 @@ impl Client {
             let line = message.trim_start();
             if line.is_empty() {
                 break;
+            }
+            #[cfg(target_os = "macos")]
+            if line.starts_with(':') {
+                writeln!(
+                    self.out,
+                    "This client supports plain chat only. Nothing sent."
+                )?;
+                continue;
             }
             let (source, instruction) = if line.starts_with(':') {
                 let (command, arg) = line.split_once(char::is_whitespace).unwrap_or((line, ""));

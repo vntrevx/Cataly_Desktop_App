@@ -20,6 +20,8 @@
 //! `hints` roles take a hint socket on stdout; `standby` roles accept an
 //! optional standby socket on stderr. On macOS `macos-probe` adds Engine,
 //! Sessions and Workspace for status diagnostics without cancellation receipts.
+//! The opt-in `macos-local` build also supports Local, with
+//! `/usr/bin/sandbox-exec` as its guard and no standby or LocalHistory.
 //!
 //! `capabilities --schema 2` adds the opening frame and viewport byte ceilings,
 //! the window and session ceilings, and each role's `diagnostic_policy`.

@@ -15,7 +15,7 @@ OMP에 코딩 작업을 맡기고 변경 사항을 검토하는 네이티브 데
 | 경로 | 역할 |
 | --- | --- |
 | [crates/cataly-protocol](crates/cataly-protocol) | 화면과 호스트가 공유하는 요청·응답 타입과 연결 API |
-| [crates/cataly-host](crates/cataly-host) | 파일 검토, 대화 기록, 복구 및 Linux에서의 OMP 실행 |
+| [crates/cataly-host](crates/cataly-host) | 파일 검토, 대화 기록, 복구 및 Linux·macOS에서의 OMP 실행 |
 | [crates/cataly-core](crates/cataly-core) | 호스트가 사용하는 공통 처리 로직 |
 | [crates/cataly-desktop](crates/cataly-desktop) | Linux용 GTK 데스크톱 앱 |
 | [scripts](scripts) | 워크스페이스 의존성 검사, macOS 검증, Linux 설치 |
@@ -52,7 +52,7 @@ Apple Silicon과 Intel 모두 **Mac에서 직접** 최신 안정 Rust와 Xcode C
 | `HostLaunch::Files` | 창별 폴더 탐색·UTF-8 페이지, 기준선·변경 비교·수정 입력 미리보기·검토 자료 준비와 재검증, 보관한 검토와 대화의 분기·발췌·검색·원문 복사, 저장된 허브 상태 |
 | `HostLaunch::Recovery` | 영수증 목록과 상세 증거 조회. 원문·권한·작업은 복구하지 않음 |
 
-- `HostRole::supported_here()`로 현재 빌드가 지원하는 역할을 구분하세요. Mac 기본 빌드는 `Files`·`Recovery`만 지원합니다. `Local`·`LocalHistory`는 지원하지 않습니다. 검토 자료를 확인해도 파일이나 대화가 전송되지 않습니다.
+- `HostRole::supported_here()`로 현재 빌드가 지원하는 역할을 구분하세요. Mac 기본 빌드는 `Files`·`Recovery`만 지원합니다. 모델 연결은 선택 사항입니다. 검토 자료를 확인해도 파일이나 대화가 전송되지 않습니다.
 - 사용자가 선택한 실제 로컬 경로를 넘기세요. `/tmp`와 `/var`는 Mac에서 링크이므로 임시 폴더를 만들었다면 폴더의 `canonicalize()` 결과를 사용합니다. 프로젝트 안의 링크를 먼저 풀어서 우회하지 마세요. 파일명은 목록에서 받은 그대로 사용하고, 화면의 글자 수를 원문 바이트 위치로 사용하지 마세요.
 - Mac에서 클라우드 원본만 남은 파일·폴더는 먼저 Finder에서 내려받으세요. 호스트가 `SF_DATALESS` 표시를 확인하면 내용을 읽지 않습니다. 프로젝트 조회에서는 `Unsupported`가 올 수 있습니다. 확인 직후 운영체제가 로컬 사본을 회수하는 경우까지 차단하지는 못합니다.
 - 호스트는 프로젝트가 아닌 신뢰하는 설치 위치에서 실행하세요. 호스트 경로와 상위 폴더에 다른 쓰기 주체가 없고 실행 중 교체되지 않아야 합니다. Mac의 경로·소유자·권한 검사는 코드 서명, ACL 검증 또는 실행 파일 고정을 대신하지 않습니다. 개발용 연결이며 서명된 App Sandbox 배포본 검증은 별도입니다.
@@ -112,6 +112,26 @@ cargo build --frozen -p cataly-host --features macos-bundled-omp
 
 `macos-bundled-omp`는 `macos-probe`를 포함하는 **호스트 전용** 기능입니다. 이 구성에서는 정확히 일치하는 모듈 파일 하나를 추가로 읽고 실행용으로 매핑할 수 있습니다. 링크·공동 쓰기 등 안전하지 않은 모듈은 거절합니다. 모듈이 없을 때에는 추가 권한 없이 기존 진단을 수행합니다. 진단 실패를 이유로 다른 설치본이나 덜 제한된 방식으로 재시도하지 않습니다.
 
+#### Mac에서 로컬 AI에 질문하거나 변경분 검토 요청하기 (선택)
+
+Mac 안에서만 동작하는 무과금 모델 서버와 위에서 설명한 OMP·네이티브 모듈을 직접 준비한 경우에만 `macos-local`을 켜세요. 아래 `11434`와 `local-model`을 실제 포트와 모델 이름으로 바꾸세요. 서버가 외부로 중계하지 않는지는 사용자가 확인해야 합니다.
+
+```sh
+cargo build --frozen -p cataly-host --features macos-local --bin cataly-host --example local_chat
+records=$(mktemp -d "$HOME/.cataly-records.XXXXXXXX")
+target/debug/examples/local_chat "$PWD/target/debug/cataly-host" /usr/bin/sandbox-exec /absolute/omp 11434 local-model "$records"
+```
+
+터미널 예제는 일반 대화만 지원합니다. 질문마다 내용을 확인하고 `CHAT-ONCE` 문구를 입력합니다. Enter는 거절입니다. 이어서 질문하면 같은 대화의 앞선 내용도 같은 모델에 전달됩니다. 미결 작업이 있으면 새 폴더로 우회하지 말고 기존 기록을 먼저 확인하세요.
+
+화면에서는 `cataly-protocol`에도 `macos-local`을 켜고 `HostLaunch::Local`에 `guard: Path::new("/usr/bin/sandbox-exec")`, `keep_history: false`, `standby: false`를 지정하세요. 직접 연결하는 경우 인수 순서는 `connect local /usr/bin/sandbox-exec /절대/omp 포트 모델 /절대/기록폴더`입니다. 제어 소켓과 별도 알림 소켓이 필요합니다.
+
+1. 대화는 `OfferChat`, 코드 검토는 `Open` → `Baseline` → `Compare` → `PrepareReview`로 사용자가 선택한 자료를 확인한 뒤 `OfferTurn`으로 시작합니다. 이 단계에서는 모델에 전송하지 않습니다.
+2. 사용자에게 대상·내용과 일회 문구를 보여 주고 확인을 받은 뒤에만 같은 창에서 `DecideTurn`을 한 번 보냅니다. `WatchTurns`로 상태를 갱신하고 `ReadTurn`으로 응답을 읽습니다. `StopTurn`은 중지 요청이지 취소 확인이 아닙니다.
+3. 기록 폴더에는 중복 실행 방지용 `.review` 영수증만 남습니다. 질문과 답변 원문은 보관하지 않습니다. 연결을 잃었을 때는 `Recovery`로 증거를 조회하고 승인 문구를 다시 사용하지 마세요.
+
+개발용 격리입니다. 엔진은 작업별 로컬 중계 포트 하나만 사용할 수 있습니다. 프로젝트 파일 쓰기, 도구 실행, 대화 원문 저장과 예비 연결은 제공하지 않습니다. 설치 파일은 실행·전송 시점에 다시 검사하지만 교체를 상시 감시하지 않으므로 사용 중 설치본을 변경하지 마세요. `./scripts/check-macos.sh --local /absolute/omp`는 사용자의 모델 서버가 아니라 테스트용 로컬 응답기로 검증합니다.
+
 ### 새 화면에서 호스트 연결하기
 
 macOS와 Linux 모두 화면 쪽 Rust 패키지에는 `cataly-protocol`만 필요합니다. [offline_review.rs](crates/cataly-host/examples/offline_review.rs)는 GTK 없이 실행할 수 있는 예제입니다. 같은 빌드의 신뢰하는 `cataly-host` 절대 경로를 넘기세요. 프로젝트에서 지정한 실행 파일은 사용하지 마세요.
@@ -141,7 +161,7 @@ fn open(host: &Path, project: String) -> io::Result<Reply> {
 - `Connection::call`은 JSON으로 인코딩한 요청이 32 KiB를 넘으면 요청을 전송하지 않고 `Reply::Error(Fault::TooLarge)`를 반환합니다. 연결과 다른 창의 기준선은 유지됩니다. 같은 오류는 호스트에서도 올 수 있으므로 오류 이름만으로 전송 여부를 추측하지 마세요. ID를 직접 관리하는 저수준 `cataly_protocol::call`은 전송 전 크기 초과를 `InvalidInput`으로 구분하며 이때 ID는 소비되지 않습니다.
 - 승인처럼 전송 여부를 구분해야 하는 요청에는 `Connection::call_with_evidence`를 사용하세요. `Err(CallError::TooLarge)`는 로컬 크기 초과로, 연결과 다음 ID가 유지됩니다. `Err(CallError::NotWritten(_))`은 호스트가 해당 요청을 온전히 받지 못한 경우입니다. 연결 협상은 이미 시도했을 수 있습니다. 일부라도 쓰기가 확인된 뒤 응답 원문까지 확인하지 못하면 `Err(CallError::Unconfirmed(_))`입니다. 뒤의 두 경우에는 연결을 폐기하세요.
 - 이 구분은 화면에서 호스트까지의 단일 요청에만 해당합니다. `Ok(Reply::Error(...))`는 호스트가 반환한 응답입니다. 모델 전송·파일 적용·영수증 저장 여부는 별도로 확인하고, 이전 승인이나 결과가 불명확한 요청을 자동으로 다시 보내지 마세요.
-- `files`는 파일 검토, `engine`은 단발 진단, `sessions`는 세션 관리, `workspace`는 파일 검토와 세션 관리를 담당합니다. `local`과 `local-history`만 로컬 모델 요청 및 별도 승인 후 적용을 지원합니다. 후자만 원문 보관을 허용합니다.
+- `files`는 파일 검토, `engine`은 단발 진단, `sessions`는 세션 관리, `workspace`는 파일 검토와 세션 관리를 담당합니다. `local`과 `local-history`만 로컬 모델 요청을 지원합니다. 별도 승인 후 파일 반영은 Linux에서만, 원문 보관은 Linux의 `local-history`에서만 가능합니다.
 - `HostLaunch`가 익명 소켓을 연결합니다. 공개 포트나 별도 데몬은 없습니다. `hints: true`라면 `WatchSessions` 또는 `WatchTurns`로 처음부터 구독하세요. 보조 소켓에서 `read_session_change`를 한 번 읽은 뒤 해당 구독 요청으로 최신 상태를 다시 받습니다. 알림 자체는 완료 증거가 아닙니다.
 - `Local`에서 `standby: true`로 받은 예비 소켓은 정상 연결 후 제어선을 잃었을 때만 한 번 `Connection::resume`에 넘기세요. 기존 작업 조회·중지만 가능합니다. 최초 연결 실패나 중단된 명령을 재시도하는 수단이 아닙니다.
 - 기존 v2 클라이언트의 직접 실행 방식은 유지됩니다. 새 클라이언트는 호환되지 않는 호스트에 요청을 다시 보내지 않습니다. `Reply::Error`는 처리 결과이고, 통신 오류가 나면 그 연결은 끝납니다. 결과가 불명확한 작업은 영수증부터 확인하세요.

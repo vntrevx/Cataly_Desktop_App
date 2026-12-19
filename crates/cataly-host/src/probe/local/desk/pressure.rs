@@ -1,6 +1,9 @@
 //! A pressure notification is a request to shed work, not evidence that
 //! the child stopped. Weak links cannot prolong any turn's reservation.
-use super::{Job, Phase, Reply, checks, memory};
+//! macOS has no pressure events: it samples only while work is live.
+#[cfg(target_os = "linux")]
+use super::checks;
+use super::{Job, Phase, Reply, memory};
 use cataly_core::pressure;
 use std::io;
 use std::sync::{Arc, Mutex, Weak, mpsc};
@@ -9,10 +12,12 @@ use std::time::{Duration, Instant};
 #[derive(Default)]
 struct Active {
     jobs: Mutex<Vec<Weak<Job>>>,
+    #[cfg(target_os = "linux")]
     check: Mutex<Weak<checks::Live>>,
 }
 
 impl Active {
+    #[cfg(target_os = "linux")]
     fn check(&self) -> Option<Arc<checks::Live>> {
         self.check
             .lock()
@@ -22,6 +27,7 @@ impl Active {
 
     fn live(&self) -> bool {
         // Finished work can still be held for a later read or copy.
+        #[cfg(target_os = "linux")]
         if self.check().is_some_and(|task| task.active()) {
             return true;
         }
@@ -61,6 +67,7 @@ impl Active {
 
     fn shed(&self) {
         // Prefer stopping a disposable sandbox to losing a live answer.
+        #[cfg(target_os = "linux")]
         if self.check().is_some_and(|task| task.stop()) {
             return;
         }
@@ -92,10 +99,49 @@ pub(super) struct Monitor {
     active: Arc<Active>,
     // Drop the sole sender before Watch waits for its worker to exit.
     wake: mpsc::SyncSender<()>,
+    #[cfg(target_os = "linux")]
     watch: Option<memory::Watch>,
+    #[cfg(target_os = "macos")]
+    _sampler: Sampler,
+}
+
+// Joined after the wake sender drops, which ends the sampler's wait.
+#[cfg(target_os = "macos")]
+struct Sampler(Option<std::thread::JoinHandle<()>>);
+
+#[cfg(target_os = "macos")]
+impl Drop for Sampler {
+    fn drop(&mut self) {
+        if let Some(owner) = self.0.take() {
+            let _ = owner.join();
+        }
+    }
 }
 
 impl Monitor {
+    #[cfg(target_os = "macos")]
+    pub fn start() -> Self {
+        Self::sample(Duration::from_secs(1), memory::available)
+    }
+
+    // A failed spawn leaves admission-time checks only, as a failed Linux watch.
+    #[cfg(target_os = "macos")]
+    fn sample(period: Duration, measure: impl FnMut() -> io::Result<u64> + Send + 'static) -> Self {
+        let active = Arc::new(Active::default());
+        let (wake, receiver) = mpsc::sync_channel(1);
+        let fallback = active.clone();
+        let owner = std::thread::Builder::new()
+            .name("memory".into())
+            .spawn(move || fallback.sample(receiver, period, measure))
+            .ok();
+        Self {
+            active,
+            wake,
+            _sampler: Sampler(owner),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     pub fn start() -> Self {
         let active = Arc::new(Active::default());
         let (wake, receiver) = mpsc::sync_channel(1);
@@ -113,7 +159,12 @@ impl Monitor {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn sampling(measure: impl FnMut() -> io::Result<u64> + Send + 'static) -> Self {
+        Self::sample(Duration::from_millis(5), measure)
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
     pub(super) fn sampling(measure: impl FnMut() -> io::Result<u64> + Send + 'static) -> Self {
         let active = Arc::new(Active::default());
         let (wake, receiver) = mpsc::sync_channel(1);
@@ -128,6 +179,7 @@ impl Monitor {
         }
     }
 
+    #[cfg(target_os = "linux")]
     pub fn register_check(&self, task: &Arc<checks::Live>) {
         *self.active.check.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(task);
         let _ = self.wake.try_send(());
@@ -142,10 +194,12 @@ impl Monitor {
     }
 
     pub fn snapshot(&self, starting: usize) -> Reply {
-        memory::snapshot(
-            starting,
-            self.watch.as_ref().is_some_and(memory::Watch::active),
-        )
+        #[cfg(target_os = "linux")]
+        let watching = self.watch.as_ref().is_some_and(memory::Watch::active);
+        // Sampling is not an event watch.
+        #[cfg(target_os = "macos")]
+        let watching = false;
+        memory::snapshot(starting, watching)
     }
 }
 
@@ -155,18 +209,34 @@ mod tests {
     use super::*;
 
     fn jobs(budget: &Budget) -> impl Fn() -> Arc<Job> {
-        let exe = std::env::current_exe().unwrap();
-        let policy = Arc::new(Policy::capture(&exe, &exe, None).unwrap());
+        #[cfg(target_os = "linux")]
+        let policy = {
+            let exe = std::env::current_exe().unwrap();
+            Policy::capture(&exe, &exe, None).unwrap()
+        };
+        // macOS accepts only the system guard and a trusted engine.
+        #[cfg(target_os = "macos")]
+        let policy = Policy::capture(
+            std::path::Path::new(crate::probe::darwin::SANDBOX_EXEC),
+            std::path::Path::new("/usr/bin/true"),
+            None,
+        )
+        .unwrap();
+        let policy = Arc::new(policy);
         move || {
             Arc::new(Job {
+                #[cfg(target_os = "linux")]
                 delegated: false,
+                #[cfg(target_os = "linux")]
                 draft: 0,
                 session: String::new(),
                 root: String::new(),
                 window: 0,
+                #[cfg(target_os = "linux")]
                 project_generation: 0,
                 policy: policy.clone(),
                 changes: Arc::default(),
+                #[cfg(target_os = "linux")]
                 terminal: Default::default(),
                 cancel: Notify::new(),
                 state: Mutex::new(State::new(budget.enter().unwrap())),
@@ -192,7 +262,8 @@ mod tests {
                 Arc::downgrade(&second),
                 Arc::downgrade(&done),
             ]),
-            ..Active::default()
+            #[cfg(target_os = "linux")]
+            check: Mutex::default(),
         };
         jobs.shed();
         let version = second.info().version;

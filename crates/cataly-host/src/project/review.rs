@@ -328,7 +328,7 @@ impl Project {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", feature = "macos-local"))]
 impl Project {
     pub(crate) fn root(&self) -> &str {
         &self.root

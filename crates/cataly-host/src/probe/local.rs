@@ -1,17 +1,25 @@
-//! Approved local turns. Sandlock owns address enforcement;
-//! Landlock's TCP port rules alone cannot restrict the destination address.
+//! Approved local turns. One relay and one confined engine per live owner.
+//! Sandlock enforces addresses on Linux; Seatbelt binds the Mac relay port.
 mod answer;
 mod apply_record;
 mod dialogue;
+#[cfg(target_os = "linux")]
 mod draft;
+#[cfg_attr(target_os = "macos", path = "local/darwin_policy.rs")]
 mod policy;
 pub(crate) use apply_record::inspect_apply;
 mod body;
+#[cfg(target_os = "linux")]
 pub(crate) mod check;
+#[cfg(target_os = "macos")]
+mod check {
+    pub(super) mod journal;
+}
 pub(crate) use check::journal::inspect as inspect_check;
 mod desk;
 pub(crate) mod history;
 mod journal;
+#[cfg_attr(target_os = "macos", path = "local/darwin_lease.rs")]
 mod lease;
 pub(crate) use desk::serve;
 pub(crate) use journal::{
@@ -20,31 +28,41 @@ pub(crate) use journal::{
 };
 pub(crate) use lease::own_home;
 mod endpoint;
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests;
 mod transport;
 mod usage;
 
-use super::{Failure, Stage, review, sandbox, setup, supervise};
+#[cfg(target_os = "linux")]
+use super::sandbox;
+use super::{Failure, Stage, review, setup, supervise};
 use crate::project::Project;
 use crate::rpc;
 use cataly_protocol::Fault;
 use endpoint::Endpoint;
-use std::fs::{self, File};
-use std::io::{self, IsTerminal, Write};
-use std::net::{Ipv4Addr, TcpListener, TcpStream};
-use std::os::unix::process::CommandExt;
+use std::fs::File;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
 use std::time::{Duration, Instant};
+#[cfg(target_os = "linux")]
+use std::{
+    fs,
+    io::{IsTerminal, Write},
+    net::{Ipv4Addr, TcpListener, TcpStream},
+    os::unix::process::CommandExt,
+};
 use tokio::io::{AsyncWriteExt, BufReader};
-use tokio::process::{Child, Command};
+use tokio::process::Child;
+#[cfg(target_os = "linux")]
+use tokio::process::Command;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::timeout;
 
+#[cfg(target_os = "linux")]
 #[derive(Clone, Copy)]
 enum Operation<'a> {
     Normal,
@@ -55,6 +73,7 @@ enum Operation<'a> {
 /// The entry a live resume proved OMP appended to its staged copy before the
 /// prompt: a fresh child of the durable tip, under an opaque runtime label.
 /// The retained archive must continue from exactly this activation.
+#[cfg(target_os = "linux")]
 #[derive(Debug, PartialEq, Eq)]
 struct Activation {
     id: [u8; 8],
@@ -63,19 +82,31 @@ struct Activation {
 
 /// Live evidence binding a resumed archive: the preflight's activation and
 /// the SHA-256 of the system prompt the relay actually forwarded, if any.
+#[cfg(target_os = "linux")]
 struct Resumed<'a> {
     activation: &'a Activation,
     system: Option<[u8; 32]>,
 }
 
-const MARKER: &[u8] = b"local-confined\n";
+pub(super) const MARKER: &[u8] = b"local-confined\n";
 const START: Duration = Duration::from_secs(12);
 const TURN: Duration = Duration::from_secs(120);
 const DRAIN: Duration = Duration::from_secs(3);
 
 // wait(-1) must never race another thread's Child::wait. Only the final
 // supervisor reaps adopted descendants, excluding concurrent spawns.
+#[cfg(target_os = "linux")]
 static SUPERVISORS: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
+
+// Darwin cannot acquire every new socket atomically with close-on-exec.
+// Serialize only the descriptor creation windows, never RPC or a model turn.
+#[cfg(target_os = "macos")]
+fn spawn_guard() -> std::sync::MutexGuard<'static, ()> {
+    static SPAWN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    SPAWN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 fn phrase() -> Result<String, Fault> {
     let token = super::session_id().map_err(|_| Fault::Unavailable)?;
@@ -151,6 +182,17 @@ impl Target {
     }
 
     pub(crate) fn new(guard: &Path, engine: &Path, port: &str, model: &str) -> Result<Self, Fault> {
+        #[cfg(target_os = "macos")]
+        let trusted = |path: &Path| {
+            cataly_protocol::trusted_executable(path)
+                .map(Path::to_owned)
+                .map_err(|_| Fault::Denied)
+        };
+        #[cfg(target_os = "macos")]
+        if guard.as_os_str() != super::darwin::SANDBOX_EXEC {
+            return Err(Fault::Denied);
+        }
+        #[cfg(target_os = "linux")]
         let trusted = |path: &Path| {
             if !path.is_absolute() {
                 return Err(Fault::InvalidPath);
@@ -173,6 +215,7 @@ impl Target {
         })
     }
 
+    #[cfg(target_os = "linux")]
     fn command(
         &self,
         home: &Path,
@@ -220,6 +263,7 @@ impl Target {
         Ok(supervise::piped(cmd))
     }
 
+    #[cfg(target_os = "linux")]
     pub(crate) fn review(
         &self,
         project: &Project,
@@ -323,6 +367,7 @@ impl Target {
         grant.verify()?;
         self.isolated(
             session,
+            #[cfg(target_os = "linux")]
             Operation::Normal,
             permit,
             async |child, worker, permit| {
@@ -342,6 +387,7 @@ impl Target {
                     _ = grant.revoked() => return Err(Failure::Cancellation),
                     result = timeout(START + TURN, turn) => result.map_err(|_| Failure::Deadline)??,
                 };
+                #[cfg(target_os = "linux")]
                 if let (Some(dir), Some(live)) = (&self.archive, grant.live) {
                     grant.check_policy()?;
                     worker.retain(dir, live, session, grant.digest, &answer, None);
@@ -352,6 +398,74 @@ impl Target {
         .await
     }
 
+    #[cfg(target_os = "macos")]
+    async fn isolated<T>(
+        &self,
+        session: &str,
+        Launch {
+            permit,
+            mut signals,
+        }: Launch,
+        run: impl AsyncFnOnce(&mut Child, &Worker<'_>, OwnedSemaphorePermit) -> Result<T, Failure>,
+    ) -> Result<T, Failure> {
+        let nonce = super::session_id().map_err(|_| Failure::Profile)?;
+        self.policy().map_err(|_| Failure::Denied)?;
+        let mut lease = lease::launch(
+            &self.engine,
+            session,
+            &self.endpoint.model,
+            self.endpoint.port,
+            &nonce,
+        )
+        .await?;
+        let result = async {
+            let model = format!("cataly-local/{}", self.endpoint.model);
+            let workspace = lease.home.join("workspace");
+            let worker = Worker {
+                workspace: &workspace,
+                route: rpc::LocalRoute {
+                    history: None,
+                    model: &model,
+                    base_url: &lease.base_url,
+                    draft: false,
+                    prior_messages: 0,
+                },
+                listener: &lease.listener,
+                relay_port: lease
+                    .listener
+                    .local_addr()
+                    .map_err(|_| Failure::Isolation)?
+                    .port(),
+                path: format!("/{nonce}/v1/chat/completions"),
+                endpoint: &self.endpoint,
+            };
+            self.drive(&mut signals, run(&mut lease.child, &worker, permit))
+                .await
+        }
+        .await;
+        lease.finish().await?;
+        result
+    }
+
+    async fn drive<T>(
+        &self,
+        signals: &mut Interrupts,
+        work: impl Future<Output = Result<T, Failure>>,
+    ) -> Result<T, Failure> {
+        let result = tokio::select! {
+            biased;
+            _ = signals.cancelled() => Err(Failure::Cancellation),
+            _ = self.endpoint.hold.blocked() => Err(Failure::Denied),
+            result = work => result,
+        };
+        // Fence other workers before awaiting child cleanup.
+        if let Err(Failure::ProviderHold(reason)) = &result {
+            self.endpoint.hold.block(*reason);
+        }
+        result
+    }
+
+    #[cfg(target_os = "linux")]
     async fn isolated<T>(
         &self,
         session: &str,
@@ -438,17 +552,9 @@ impl Target {
                     path: format!("/{nonce}/v1/chat/completions"),
                     endpoint: &self.endpoint,
                 };
-                let result = tokio::select! {
-                    biased;
-                    _ = signals.cancelled() => Err(Failure::Cancellation),
-                    _ = self.endpoint.hold.blocked() => Err(Failure::Denied),
-                    result = run(&mut child, &worker, permit) => result,
-                };
-                // A local-only profile can never authorize a reported charge.
-                // Fence other workers before awaiting child cleanup.
-                if let Err(Failure::ProviderHold(reason)) = &result {
-                    self.endpoint.hold.block(*reason);
-                }
+                let result = self
+                    .drive(&mut signals, run(&mut child, &worker, permit))
+                    .await;
                 // A successful review has already reaped its child. A dialogue
                 // still owns a live process even when closed normally.
                 if child.id().is_some() {
@@ -464,7 +570,9 @@ impl Target {
 }
 
 struct Worker<'a> {
+    #[cfg(target_os = "linux")]
     home: &'a Path,
+    #[cfg(target_os = "linux")]
     operation: Operation<'a>,
     workspace: &'a Path,
     route: rpc::LocalRoute<'a>,
@@ -478,6 +586,7 @@ impl Worker<'_> {
     // Only after the single OMP writer exits; isolate verification and fsync
     // from other sessions sharing the same small runtime. A resume retains
     // nothing without the live evidence it observed.
+    #[cfg(target_os = "linux")]
     fn retain(
         &self,
         dir: &Path,
@@ -499,6 +608,19 @@ impl Worker<'_> {
         }));
     }
 
+    async fn accept(
+        listener: &tokio::net::TcpListener,
+    ) -> io::Result<(tokio::net::TcpStream, std::net::SocketAddr)> {
+        #[cfg(target_os = "linux")]
+        return listener.accept().await;
+        #[cfg(target_os = "macos")]
+        std::future::poll_fn(|cx| {
+            let _guard = spawn_guard();
+            listener.poll_accept(cx)
+        })
+        .await
+    }
+
     // Once the approved POST starts, another connection cannot belong to
     // this turn. Reject it even if OMP is waiting on it to finish the RPC.
     async fn no_followup<T>(
@@ -507,7 +629,7 @@ impl Worker<'_> {
     ) -> Result<T, Failure> {
         tokio::select! {
             biased;
-            _ = listener.accept() => Err(Failure::Denied),
+            _ = Self::accept(listener) => Err(Failure::Denied),
             result = work => result,
         }
     }
@@ -544,7 +666,7 @@ impl Worker<'_> {
         authorize: impl FnOnce(usize) -> Result<(), Failure>,
     ) -> Result<(), Failure> {
         // The static profile needs exactly one connection, after the prompt.
-        let (mut client, _) = self.listener.accept().await.map_err(|_| Failure::Io)?;
+        let (mut client, _) = Self::accept(self.listener).await.map_err(|_| Failure::Io)?;
         if !started.load(Ordering::Relaxed) {
             return Err(Failure::Denied);
         }
@@ -556,6 +678,7 @@ impl Worker<'_> {
                 text,
                 self.workspace,
                 history,
+                #[cfg(target_os = "linux")]
                 self.operation,
             )?;
             transport::forward(
@@ -567,18 +690,19 @@ impl Worker<'_> {
             )
             .await
         };
+        #[cfg(target_os = "linux")]
         if matches!(self.operation, Operation::Draft) {
             // A tool result can make OMP open another socket. Never accept
             // or forward it; keep reading the correlated result on RPC.
-            sending.await
-        } else {
-            Self::no_followup(self.listener, sending).await
+            return sending.await;
         }
+        Self::no_followup(self.listener, sending).await
     }
 }
 
 // Called inside the trusted supervisor. Only allow the precise profile
 // requested by the parent. Never fall back to an unconfined engine.
+#[cfg(target_os = "linux")]
 pub(crate) fn worker(
     engine: &Path,
     session: &str,
@@ -688,10 +812,16 @@ fn verify_live(
     pending: &super::receipt::Pending,
     tty: &File,
 ) -> Result<(), Failure> {
-    use rustix::event::{PollFd, PollFlags, Timespec, poll};
     pending.check().map_err(|_| Failure::Storage)?;
-    let mut fds = [PollFd::new(tty, PollFlags::RDHUP)];
-    if job.stopped() || !matches!(poll(&mut fds, Some(&Timespec::default())), Ok(0)) {
+    #[cfg(target_os = "linux")]
+    let connected = {
+        use rustix::event::{PollFd, PollFlags, Timespec, poll};
+        let mut fds = [PollFd::new(tty, PollFlags::RDHUP)];
+        matches!(poll(&mut fds, Some(&Timespec::default())), Ok(0))
+    };
+    #[cfg(target_os = "macos")]
+    let connected = review::still_connected(tty);
+    if job.stopped() || !connected {
         return Err(Failure::Denied);
     }
     Ok(())
@@ -707,7 +837,15 @@ async fn exchange(
     permit: OwnedSemaphorePermit,
 ) -> Result<String, Failure> {
     let mut pipes = Pipes::take(child)?;
-    pipes.configure(session, route, None, permit).await?;
+    pipes
+        .configure(
+            session,
+            route,
+            #[cfg(target_os = "linux")]
+            None,
+            permit,
+        )
+        .await?;
     pipes
         .prompt(
             Completion::Review(child),
@@ -730,6 +868,11 @@ enum Completion<'a> {
     Chat(&'a str),
 }
 
+#[cfg(target_os = "linux")]
+type Startup = Option<Activation>;
+#[cfg(target_os = "macos")]
+type Startup = ();
+
 impl Pipes {
     fn take(child: &mut Child) -> Result<Self, Failure> {
         Ok(Self {
@@ -743,11 +886,17 @@ impl Pipes {
         &mut self,
         session: &str,
         route: rpc::LocalRoute<'_>,
-        resume: Option<&history::Continuation>,
+        #[cfg(target_os = "linux")] resume: Option<&history::Continuation>,
         _permit: OwnedSemaphorePermit,
-    ) -> Result<Option<Activation>, Failure> {
-        self.start(session, route, resume, tokio::time::Instant::now() + START)
-            .await
+    ) -> Result<Startup, Failure> {
+        self.start(
+            session,
+            route,
+            #[cfg(target_os = "linux")]
+            resume,
+            tokio::time::Instant::now() + START,
+        )
+        .await
     }
 
     /// Setup and, for a live resume only, its activation preflight share one
@@ -756,9 +905,9 @@ impl Pipes {
         &mut self,
         session: &str,
         route: rpc::LocalRoute<'_>,
-        resume: Option<&history::Continuation>,
+        #[cfg(target_os = "linux")] resume: Option<&history::Continuation>,
         deadline: tokio::time::Instant,
-    ) -> Result<Option<Activation>, Failure> {
+    ) -> Result<Startup, Failure> {
         tokio::time::timeout_at(deadline, async {
             supervise::expect_marker(&mut self.reader, MARKER).await?;
             setup::negotiate(
@@ -771,6 +920,9 @@ impl Pipes {
                 &mut Stage::Ready,
             )
             .await?;
+            #[cfg(target_os = "macos")]
+            return Ok(());
+            #[cfg(target_os = "linux")]
             match resume {
                 Some(plan) => self.activation(plan, deadline).await.map(Some),
                 None => Ok(None),
@@ -784,6 +936,7 @@ impl Pipes {
     /// staged copy must have appended exactly one fresh activation, which is
     /// also OMP's leaf. Any other reply, a failure or silence ends the turn
     /// unsent; nothing is retried and no file is read while OMP can write.
+    #[cfg(target_os = "linux")]
     async fn activation(
         &mut self,
         plan: &history::Continuation,

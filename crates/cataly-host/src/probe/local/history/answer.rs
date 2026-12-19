@@ -18,7 +18,7 @@ pub(in crate::probe::local) enum Error {
 
 pub(in crate::probe::local) enum Source {
     Archive,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", feature = "macos-local"))]
     Rpc {
         chat: bool,
     },
@@ -49,7 +49,7 @@ pub(in crate::probe::local) fn read_text(
     }
     let (rpc, chat) = match source {
         Source::Archive => (false, false),
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", feature = "macos-local"))]
         Source::Rpc { chat } => (true, chat),
     };
     match a.stop_reason {

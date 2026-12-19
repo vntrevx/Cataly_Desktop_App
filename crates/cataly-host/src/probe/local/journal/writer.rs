@@ -2,17 +2,16 @@
 //! startup inventory, not on the first send after an old clean snapshot.
 use crate::probe::receipt::storage;
 use cataly_protocol::Fault;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", feature = "macos-local"))]
 use cataly_protocol::RecoveryRecord;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", feature = "macos-local"))]
 use std::cell::Cell;
 use std::{fs::File, io, path::Path};
 
-// Darwin only copies offline records, so it never reserves receipt slots.
 pub(in crate::probe::local) struct Writer<'a> {
     path: &'a str,
     lock: File,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", feature = "macos-local"))]
     remaining: Cell<Option<usize>>,
 }
 
@@ -37,14 +36,14 @@ impl<'a> Writer<'a> {
         let writer = Self {
             path,
             lock,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", feature = "macos-local"))]
             remaining: Cell::new(None),
         };
         writer.verify()?;
         Ok(writer)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", feature = "macos-local"))]
     pub(in crate::probe::local) fn startup(&self) -> Result<Vec<RecoveryRecord>, Fault> {
         // A reservation may precede its file by an entire turn. A second scan
         // would give those slots back, so even a failed startup is final.
@@ -58,7 +57,7 @@ impl<'a> Writer<'a> {
         Ok(records)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", feature = "macos-local"))]
     pub(in crate::probe::local) fn reserve(&self, count: usize) -> Result<(), Fault> {
         let remaining = self
             .remaining
@@ -86,7 +85,7 @@ impl<'a> Writer<'a> {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", feature = "macos-local"))]
 #[test]
 fn reservations_count_ignored_entries_and_cannot_be_refilled() {
     use std::os::unix::fs::PermissionsExt;
@@ -94,8 +93,14 @@ fn reservations_count_ignored_entries_and_cannot_be_refilled() {
         .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir()
         .unwrap();
-    std::fs::write(dir.path().join("ignored"), b"").unwrap();
-    let writer = Writer::acquire(dir.path()).unwrap();
+    #[cfg(target_os = "linux")]
+    let path = dir.path();
+    #[cfg(target_os = "macos")]
+    let canonical = dir.path().canonicalize().unwrap();
+    #[cfg(target_os = "macos")]
+    let path = canonical.as_path();
+    std::fs::write(path.join("ignored"), b"").unwrap();
+    let writer = Writer::acquire(path).unwrap();
     assert_eq!(writer.reserve(1), Err(Fault::Capacity));
     assert!(writer.startup().unwrap().is_empty());
     assert_eq!(writer.reserve(usize::MAX), Err(Fault::Capacity));
@@ -130,7 +135,7 @@ fn competing_writer_and_replacement_do_not_inherit_authority() {
     std::fs::rename(&path, root.path().join("old")).unwrap();
     create();
     assert_eq!(next.verify(), Err(Fault::Changed));
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", feature = "macos-local"))]
     {
         assert!(matches!(next.startup(), Err(Fault::Changed)));
         assert_eq!(next.reserve(1), Err(Fault::Capacity));

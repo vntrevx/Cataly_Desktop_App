@@ -20,6 +20,8 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 const FALSE: &str = "/bin/false";
 #[cfg(target_os = "macos")]
 const FALSE: &str = "/usr/bin/false";
+#[cfg(target_os = "macos")]
+const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
 
 #[test]
 fn files_windows_share_one_host_but_not_a_project() {
@@ -254,37 +256,89 @@ fn denied(path: &Path) {
 fn macos_rejects_unavailable_roles_before_even_resolving_the_host() {
     let engine = Path::new(FALSE);
     let local = |keep_history| HostLaunch::Local {
-        guard: engine,
+        guard: Path::new(SANDBOX_EXEC),
         engine,
         port: "11434",
         model: "synthetic",
         records: Path::new("/"),
         keep_history,
-        standby: true,
+        standby: false,
     };
-    for host in [Path::new(HOST), Path::new("relative")] {
-        for (role, launch) in [
-            #[cfg(not(feature = "macos-probe"))]
-            (
+    for host in [Path::new("relative"), Path::new(HOST)] {
+        let rejects_launch = |role: HostRole, launch: HostLaunch<'_>| {
+            assert!(!role.supported_here());
+            assert!(matches!(
+                launch.spawn(host), Err(e) if e.kind() == ErrorKind::Unsupported
+            ));
+        };
+        #[cfg(not(feature = "macos-probe"))]
+        {
+            rejects_launch(
                 HostRole::Engine,
                 HostLaunch::Engine {
                     engine,
                     receipt: None,
                 },
-            ),
-            #[cfg(not(feature = "macos-probe"))]
-            (HostRole::Sessions, HostLaunch::Sessions { engine }),
-            #[cfg(not(feature = "macos-probe"))]
-            (HostRole::Workspace, HostLaunch::Workspace { engine }),
-            (HostRole::Local, local(false)),
-            (HostRole::LocalHistory, local(true)),
-        ] {
-            assert!(!role.supported_here());
-            assert!(matches!(
-                launch.spawn(host), Err(e) if e.kind() == ErrorKind::Unsupported
-            ));
+            );
+            rejects_launch(HostRole::Sessions, HostLaunch::Sessions { engine });
+            rejects_launch(HostRole::Workspace, HostLaunch::Workspace { engine });
         }
+        #[cfg(not(feature = "macos-local"))]
+        rejects_launch(HostRole::Local, local(false));
+        rejects_launch(HostRole::LocalHistory, local(true));
     }
+}
+
+#[cfg(all(target_os = "macos", feature = "macos-local"))]
+#[test]
+fn macos_local_rejects_other_guards_and_standby_before_resolving_the_host() {
+    for (guard, standby, kind) in [
+        (FALSE, false, ErrorKind::PermissionDenied),
+        ("/usr/bin//sandbox-exec", false, ErrorKind::PermissionDenied),
+        (SANDBOX_EXEC, true, ErrorKind::Unsupported),
+    ] {
+        let launch = HostLaunch::Local {
+            guard: Path::new(guard),
+            engine: Path::new(FALSE),
+            port: "11434",
+            model: "synthetic",
+            records: Path::new("/"),
+            keep_history: false,
+            standby,
+        };
+        assert!(matches!(
+            launch.spawn(Path::new("relative")), Err(e) if e.kind() == kind
+        ));
+    }
+}
+
+#[cfg(all(target_os = "macos", feature = "macos-local"))]
+#[test]
+fn macos_local_negotiates_only_the_hint_channel_without_starting_a_worker() {
+    let records = tempdir().unwrap();
+    fs::set_permissions(records.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let mut host = HostLaunch::Local {
+        guard: Path::new(SANDBOX_EXEC),
+        engine: Path::new(FALSE),
+        port: "11434",
+        model: "synthetic",
+        records: &records.path().canonicalize().unwrap(),
+        keep_history: false,
+        standby: false,
+    }
+    .spawn(Path::new(HOST))
+    .unwrap();
+    let caps = host.connection.negotiate().unwrap();
+    assert_eq!(caps.role, HostRole::Local);
+    assert!(caps.hints && host.hints.is_some());
+    assert!(!caps.standby && host.standby.is_none());
+    assert_eq!(caps.turn_limit, 4);
+    assert!(matches!(
+        host.connection.call(Request::WatchTurns).unwrap(),
+        Reply::Turns(rows) if rows.is_empty()
+    ));
+    assert!(host.shutdown().unwrap().success());
+    assert!(fs::read_dir(records.path()).unwrap().next().is_none());
 }
 
 #[cfg(target_os = "macos")]

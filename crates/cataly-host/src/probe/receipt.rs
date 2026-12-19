@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serde::Serialize;
 use std::io::{self, ErrorKind, Write};
 use std::path::Path;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", feature = "macos-local"))]
 pub(super) use storage::Pending;
 
 const LIMIT: usize = 1024;

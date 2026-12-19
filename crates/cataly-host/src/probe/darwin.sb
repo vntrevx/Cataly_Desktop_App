@@ -1,8 +1,9 @@
 (version 1)
-; Opt-in status diagnostics only; not App Sandbox enforcement.
+; Shared deny-by-default profile, not App Sandbox enforcement. The opt-in
+; local worker appends one parameterized loopback TCP rule after the denials.
 ; Paths arrive as -D parameters and are never interpolated into this text.
 ; Seatbelt matches resolved paths: callers pass canonical, link-free paths.
-; A later matching rule takes precedence, so the explicit denials come last.
+; The diagnostic profile ends at the explicit denials.
 (deny default)
 
 ; Exec only replaces the current image; fork and posix_spawn stay denied.

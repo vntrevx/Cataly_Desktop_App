@@ -39,6 +39,7 @@ fn expected_line(
 ) -> String {
     let linux = cfg!(target_os = "linux");
     let diagnostics = linux || cfg!(feature = "macos-probe");
+    let local = linux || cfg!(feature = "macos-local");
     format!(
         concat!(
             r#"{{"schema":{schema},"protocol":2,"limits":{{"request":32768,"reply":196608,"text":131072,"review_files":16,"turn_limit":4{extra_limits}}},"roles":["#,
@@ -47,13 +48,14 @@ fn expected_line(
             r#"{{"argument":"engine","wire":"Engine","supported":{diagnostics},"args":["engine"],"optional":[{receipt}],"hints":false,"standby":false{engine_policy}}},"#,
             r#"{{"argument":"sessions","wire":"Sessions","supported":{diagnostics},"args":["engine"],"optional":[],"hints":{diagnostics},"standby":false{engine_policy}}},"#,
             r#"{{"argument":"workspace","wire":"Workspace","supported":{diagnostics},"args":["engine"],"optional":[],"hints":{diagnostics},"standby":false{workspace_policy}}},"#,
-            r#"{{"argument":"local","wire":"Local","supported":{linux},"args":["guard","engine","port","model","records"],"optional":[],"hints":{linux},"standby":{linux}{null_policy}}},"#,
+            r#"{{"argument":"local","wire":"Local","supported":{local},"args":["guard","engine","port","model","records"],"optional":[],"hints":{local},"standby":{linux}{null_policy}}},"#,
             r#"{{"argument":"local-history","wire":"LocalHistory","supported":{linux},"args":["guard","engine","port","model","records"],"optional":[],"hints":{linux},"standby":{linux}{null_policy}}}]}}"#,
             "\n",
         ),
         schema = schema,
         extra_limits = extra_limits,
         diagnostics = diagnostics,
+        local = local,
         linux = linux,
         receipt = if linux { r#""receipt""# } else { "" },
         null_policy = if schema == 2 { NULL_POLICY } else { "" },
@@ -89,7 +91,7 @@ fn schema_two_adds_only_static_limits_and_diagnostic_policies() {
         } else {
             r#","diagnostic_policy":"seatbelt""#
         };
-        (SESSION_CAPACITY, policy, policy)
+        (4, policy, policy)
     } else {
         (0, NULL_POLICY, NULL_POLICY)
     };

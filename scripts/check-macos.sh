@@ -9,6 +9,7 @@ live=no
 case ${1:-} in
     --probe) feature=macos-probe ;;
     --probe-bundled) feature=macos-bundled-omp ;;
+    --local) feature=macos-local ;;
 esac
 if [ -n "$feature" ]; then
     shift
@@ -16,7 +17,7 @@ if [ -n "$feature" ]; then
         /*) engine=$1; shift ;;
     esac
 fi
-[ "$#" -eq 0 ] || fail "Usage: $0 [--probe|--probe-bundled [/absolute/omp]]"
+[ "$#" -eq 0 ] || fail "Usage: $0 [--probe|--probe-bundled|--local [/absolute/omp]]"
 [ "$(/usr/bin/uname -s)" = Darwin ] || fail 'This gate requires native macOS.'
 [ "$(/usr/bin/id -u)" != 0 ] || fail 'Run as an unprivileged developer account.'
 
@@ -34,7 +35,7 @@ case "$machine:$arm" in
 esac
 
 # A bundled live check cannot pass by running the ordinary no-addon case.
-if [ "$feature" = macos-bundled-omp ] && [ -n "$engine" ]; then
+if [ "$feature" != macos-probe ] && [ -n "$engine" ]; then
     addon=${engine%/*}/pi_natives.darwin-$arch.node
     if [ ! -f "$addon" ] || [ -L "$addon" ]; then
         fail "Missing regular pi_natives.darwin-$arch.node beside OMP."
@@ -100,7 +101,8 @@ require_passed() {
 
 run_tests -p cataly-core -p cataly-protocol -p cataly-host --tests
 require_passed \
-    connection::tests::unavailable_roles_do_not_exchange_openings_or_resume \
+    connection::tests::unavailable_roles_do_not_exchange_openings \
+    connection::tests::macos_refuses_resume_without_writing \
     connection::tests::typed_local_too_large_keeps_ids_and_host_faults_stay_replies \
     connection::tests::a_write_deadline_on_a_full_socket_is_not_written \
     connection::tests::cut_or_mismatched_replies_and_bodies_are_unconfirmed \
@@ -172,6 +174,7 @@ if [ -n "$feature" ]; then
         discovery_rejects_invalid_schema_and_extra_arguments \
         the_launcher_refuses_every_role_and_receipt_discovery_omits \
         probe::darwin::tests::profile_refuses_network_fork_and_outside_files_in_a_real_child \
+        probe::darwin::tests::only_the_private_loopback_relay_is_reachable \
         probe::darwin::tests::descriptor_table_reports_open_files \
         tests::macos_engine_check_reports_missing \
         tests::macos_engine_rejects_relative_and_untrusted_paths \
@@ -185,12 +188,53 @@ if [ -n "$feature" ]; then
         tests::macos_workspace_rejects_inherited_fd_without_losing_project_or_control \
         tests::macos_session_roles_reject_missing_engine_and_excess_capacity \
         probe::memory::darwin::tests::native_memory_sample_is_available
-    if [ "$feature" = macos-bundled-omp ]; then
+    if [ "$feature" != macos-probe ]; then
         require_passed \
             probe::darwin::tests::bundled_natives_are_mapped_only_when_bound \
             probe::darwin::tests::bundled_natives_never_widen_writers \
             probe::darwin::tests::bundled_natives_in_the_writable_home_are_isolation \
             tests::macos_bundled_natives_reject_unsafe_installs
+    fi
+    if [ "$feature" = macos-local ]; then
+        require_passed \
+            macos_local_rejects_other_guards_and_standby_before_resolving_the_host \
+            macos_local_negotiates_only_the_hint_channel_without_starting_a_worker \
+            probe::local::policy::replacing_a_trusted_engine_invalidates_existing_approval_permanently \
+            probe::receipt::storage::pending_review_refuses_a_replaced_name_or_parent \
+            probe::local::journal::writer::reservations_count_ignored_entries_and_cannot_be_refilled \
+            probe::review::control_close_is_detected_without_stealing_a_request
+        run_tests -p cataly-protocol --features macos-local --lib
+        require_passed \
+            connection::tests::macos_local_refuses_standby_before_reading_an_opening \
+            connection::tests::macos_local_rejects_invalid_channel_capabilities
+        cargo_native build -p cataly-host --features macos-local --bin cataly-host --example local_chat
+        run_tests -p cataly-host --features macos-local --test macos_local
+        require_passed macos_local_denials_leave_no_request_or_receipt \
+            macos_local_failed_start_recovers_as_not_sent
+        # Exercise the actual terminal path, not just the protocol. Decline
+        # without a model installed; neither a POST nor a receipt is allowed.
+        python3 - "$built" "$scratch" <<'PY'
+import os, pathlib, pty, select, socket, subprocess, sys
+
+built, scratch = map(pathlib.Path, sys.argv[1:])
+records = scratch / "declined"
+records.mkdir(mode=0o700)
+with socket.socket() as peer:
+    peer.bind(("127.0.0.1", 0))
+    peer.listen()
+    master, slave = pty.openpty()
+    os.write(master, b"synthetic question\n\n\n")
+    subprocess.run([built / "examples/local_chat", built / "cataly-host",
+                    "/usr/bin/sandbox-exec", "/usr/bin/false", str(peer.getsockname()[1]),
+                    "synthetic", records], stdin=slave, stdout=slave, check=True, timeout=15)
+    screen = bytearray()
+    while select.select([master], [], [], 0)[0]:
+        screen.extend(os.read(master, 4096))
+    if (b"CHAT-ONCE " not in screen or screen.count(b"Question (Enter to end):") != 2
+            or list(records.iterdir()) or select.select([peer], [], [], 0)[0]):
+        sys.exit("Terminal decline was not isolated.")
+    print("Local terminal decline passed.")
+PY
     fi
     if [ -n "$engine" ]; then
         export CATALY_OMP="$engine"
@@ -199,6 +243,16 @@ if [ -n "$feature" ]; then
             { /bin/cat "$report" >&2; fail 'Live OMP diagnostic failed.'; }
         /bin/cat "$report"
         require_passed tests::macos_engine_check_live_omp
+        if [ "$feature" = macos-local ]; then
+            cargo_native test -p cataly-host --features macos-local --test macos_local -- \
+                --ignored --exact macos_local_live_omp macos_local_controller_loss_does_not_replay \
+                macos_local_cancel_is_scoped \
+                --format pretty --color never > "$report" ||
+                { /bin/cat "$report" >&2; fail 'Confined local OMP turn failed.'; }
+            /bin/cat "$report"
+            require_passed macos_local_live_omp macos_local_controller_loss_does_not_replay \
+                macos_local_cancel_is_scoped
+        fi
         live=yes
     fi
 fi

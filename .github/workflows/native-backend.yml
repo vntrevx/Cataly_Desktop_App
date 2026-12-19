@@ -25,7 +25,7 @@ jobs:
         run: |
           rustc -vV
           cargo fetch --locked --target "$(rustc -vV | awk '/^host:/ { print $2 }')"
-      - name: Test the offline host, confinement and real OMP setup without a prompt
+      - name: Test offline, confined diagnostics and real OMP against a synthetic loopback peer
         shell: bash
         run: |
           set -euo pipefail
@@ -71,7 +71,7 @@ jobs:
           import sys
 
           gate = subprocess.run(
-              ["./scripts/check-macos.sh", "--probe-bundled", sys.argv[1]],
+              ["./scripts/check-macos.sh", "--local", sys.argv[1]],
               stdin=subprocess.DEVNULL, close_fds=True,
           )
           sys.exit(gate.returncode)

@@ -1,17 +1,17 @@
 //! Interactive local OMP conversations and separately approved one-shot operations.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", all(target_os = "macos", feature = "macos-local"))))]
 fn main() -> std::io::Result<()> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
-        "local chat requires Linux",
+        "local chat requires Linux or the macOS macos-local feature",
     ))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", feature = "macos-local")))]
 #[path = "local_chat/mod.rs"]
 mod local_chat;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", feature = "macos-local")))]
 fn main() -> std::io::Result<()> {
     use cataly_core::valid_session;
     use cataly_protocol::{HostLaunch, MAX_DRAFT_FILES, SpawnedHost, valid_entry_id};
@@ -23,6 +23,10 @@ fn main() -> std::io::Result<()> {
         time::Duration,
     };
 
+    #[cfg(target_os = "macos")]
+    const USAGE: &str =
+        "usage: local_chat /abs/host /usr/bin/sandbox-exec /abs/omp 11434 local-model /abs/records";
+    #[cfg(target_os = "linux")]
     const USAGE: &str = "usage: local_chat /abs/host /abs/sandlock /abs/omp 11434 local-model /abs/records [--save-once | --resume SESSION_UUID | --draft [--project /abs/project --replace relative/file [--replace relative/file ...] (up to 4 files) [--verify-with /absolute/tool]] | [--branch /abs/session.jsonl LEAF] [--project /abs/project]]";
 
     fn absolute(path: &OsStr) -> io::Result<&str> {
@@ -32,14 +36,18 @@ fn main() -> std::io::Result<()> {
     }
 
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let [host, sandlock, omp, port, model, records, options @ ..] = args.as_slice() else {
+    let [host, guard, omp, port, model, records, options @ ..] = args.as_slice() else {
         return Err(io::Error::other(USAGE));
     };
-    if ![host, sandlock, omp, records]
+    if ![host, guard, omp, records]
         .iter()
         .all(|path| Path::new(path).is_absolute())
     {
         return Err(io::Error::other("absolute paths required"));
+    }
+    #[cfg(target_os = "macos")]
+    if !options.is_empty() {
+        return Err(io::Error::other(USAGE));
     }
     let mut project = None;
     let mut branch = None;
@@ -137,7 +145,7 @@ fn main() -> std::io::Result<()> {
         hints,
         ..
     } = HostLaunch::Local {
-        guard: Path::new(sandlock),
+        guard: Path::new(guard),
         engine: Path::new(omp),
         port: port.to_str().ok_or_else(|| io::Error::other(USAGE))?,
         model: model.to_str().ok_or_else(|| io::Error::other(USAGE))?,
