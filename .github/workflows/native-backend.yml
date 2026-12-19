@@ -64,7 +64,18 @@ jobs:
             codesign --verify --strict "$component"
           done
           printf 'GATE_STARTED=%s\n' "$(date '+%Y-%m-%d %H:%M:%S')" >> "$GITHUB_ENV"
-          ./scripts/check-macos.sh --probe-bundled "$scratch/omp"
+          # The runner can pass its own open descriptors to this shell.
+          # Start the gate with stdio only. The inherited-FD rejection test
+          # still injects a descriptor inside the gate.
+          python3 - "$scratch/omp" <<'PY'
+          import subprocess
+          import sys
+
+          subprocess.run(
+              ["./scripts/check-macos.sh", "--probe-bundled", sys.argv[1]],
+              stdin=subprocess.DEVNULL, close_fds=True, check=True,
+          )
+          PY
       - name: Classify test sandbox denials without logging paths or messages
         if: failure() && env.GATE_STARTED != ''
         shell: bash
