@@ -193,22 +193,47 @@ PY
     }
     original=$(package_state)
     offline_examples "$host"
-    # Prove the independent wire harness does not silently test Cargo's
-    # debug binary when asked to run the extracted release host.
+    # Each integration binary must actually use the selected host. A Cargo
+    # error, an omitted test or a silent fallback to debug is not proof.
+    set -- files_v2_native_client files_windows_share_one_host_but_not_a_project \
+        discovery_reports_only_the_launched_role_and_never_grants_an_operation \
+        bare_discovery_preserves_schema_one_bytes tests::macos_engine_check_reports_missing \
+        macos_local_denials_leave_no_request_or_receipt \
+        file_comparison_accepts_two_mib_and_preserves_crlf \
+        restores_v1_snapshot_and_shows_the_same_outcomes_over_ipc_and_cli \
+        pending_receipt_round_trips_and_existing_targets_are_preserved
     export CATALY_TEST_MACOS_HOST=/usr/bin/false
-    if cargo_native test -p cataly-host --features macos-local --test native_wire -- \
-            --exact files_v2_native_client --format pretty --color never >"$report" 2>&1 ||
-        ! /usr/bin/grep -Fxq 'test files_v2_native_client ... FAILED' "$report"; then
-        fail 'Could not prove the installed host selection.'
+    if cargo_native test --no-fail-fast -p cataly-host --features macos-local \
+            --test native_wire --test host_launch --test desktop --test capabilities \
+            --test macos_probe --test macos_local --test windows --test recovery --test record_backup \
+            -- --exact "$@" --format pretty --color never >"$report" 2>&1; then
+        fail 'Tests passed without a working host.'
     fi
+    for name do
+        /usr/bin/grep -Fxq "test $name ... FAILED" "$report" ||
+            fail "Could not prove the installed host selection: $name"
+    done
+    printf 'Verified installed host selection in %s integration binaries.\n' "$#"
     export CATALY_TEST_MACOS_HOST="$host"
     printf 'Testing extracted release binaries (%s).\n' "$native"
 fi
 
 if [ -n "$feature" ]; then
-    run_tests -p cataly-host --features "$feature" --bin cataly-host \
-        --test host_launch --test desktop --test native_wire --test macos_probe --test capabilities
+    set -- --test host_launch --test desktop --test native_wire --test macos_probe --test capabilities
+    if [ -n "$output" ]; then
+        set -- "$@" --test windows --test recovery --test record_backup
+    fi
+    run_tests -p cataly-host --features "$feature" --bin cataly-host "$@"
+    if [ -n "$output" ]; then
+        require_passed file_comparison_accepts_two_mib_and_preserves_crlf \
+            file_comparison_isolated_by_window_root_and_review_kind \
+            restores_v1_snapshot_and_shows_the_same_outcomes_over_ipc_and_cli \
+            pending_receipt_round_trips_and_existing_targets_are_preserved \
+            backup_rejects_busy_linked_and_damaged_sources_without_partial_targets
+    fi
     require_passed engine_v2_native_client \
+        files_windows_share_one_host_but_not_a_project \
+        discovery_reports_only_the_launched_role_and_never_grants_an_operation \
         file_comparison_v2_native_client \
         probe::sessions::startup_tests::early_close_retains_partial_marker_and_requires_the_rest \
         probe::sessions::startup_tests::unresponsive_launcher_uses_the_close_budget_and_is_reaped \
@@ -239,6 +264,7 @@ if [ -n "$feature" ]; then
         tests::macos_probe_cli_reports_rpc_and_shutdown_stages_without_engine_output \
         tests::macos_natives_sidecar_follows_build_opt_in \
         tests::macos_sessions_and_workspace_use_confined_peers \
+        tests::macos_ready_sessions_are_reaped_on_control_eof \
         tests::macos_workspace_rejects_inherited_fd_without_losing_project_or_control \
         tests::macos_session_roles_reject_missing_engine_and_excess_capacity \
         probe::memory::darwin::tests::native_memory_sample_is_available
@@ -253,6 +279,8 @@ if [ -n "$feature" ]; then
         require_passed \
             macos_local_rejects_other_guards_and_standby_before_resolving_the_host \
             macos_local_negotiates_only_the_hint_channel_without_starting_a_worker \
+            local_writer_conflict_requires_a_fresh_host \
+            local_turn_controls_require_an_open_window \
             probe::local::policy::replacing_a_trusted_engine_invalidates_existing_approval_permanently \
             probe::local::body::tests::workspace_spelling_never_changes_the_approved_directory \
             probe::receipt::storage::pending_review_refuses_a_replaced_name_or_parent \
@@ -301,7 +329,8 @@ PY
         /bin/cat "$report"
         require_passed tests::macos_engine_check_live_omp
         if [ "$feature" = macos-local ]; then
-            set -- macos_local_live_omp macos_local_controller_loss_does_not_replay macos_local_cancel_is_scoped
+            set -- macos_local_live_omp macos_local_controller_loss_does_not_replay \
+                macos_local_client_eof_does_not_replay macos_local_cancel_is_scoped
             if [ -n "$output" ]; then
                 set -- "$@" macos_packaged_terminal_approves_once
             fi

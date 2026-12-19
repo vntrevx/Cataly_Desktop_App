@@ -8,12 +8,16 @@ use std::os::unix::net::UnixStream;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
+#[path = "support/host_path.rs"]
+mod host_path;
+use host_path::test_host;
+
 fn launch(args: &[&str]) -> (UnixStream, Child) {
     let (socket, peer) = UnixStream::pair().unwrap();
     socket
         .set_read_timeout(Some(Duration::from_secs(3)))
         .unwrap();
-    let child = Command::new(env!("CARGO_BIN_EXE_cataly-host"))
+    let child = Command::new(test_host().as_os_str())
         .env_clear()
         .args(args)
         .stdin(Stdio::from(OwnedFd::from(peer)))
@@ -97,7 +101,7 @@ fn setup_refuses_receipts_without_creating_a_record() {
         engine: Path::new("/bin/false"),
         receipt: Some(&record),
     }
-    .spawn(Path::new(env!("CARGO_BIN_EXE_cataly-host")))
+    .spawn(test_host().as_ref())
     .unwrap();
     let result = host.connection.call(Request::CheckSetup);
     assert!(host.shutdown().unwrap().success());

@@ -9,6 +9,10 @@ use std::process::{Command, Output};
 use serde_json::json;
 use tempfile::TempDir;
 
+#[path = "support/host_path.rs"]
+mod host_path;
+use host_path::test_host;
+
 const NAME: &str = "custom.check";
 const SESSION: &str = "11111111-1111-4111-8111-111111111111";
 
@@ -40,7 +44,7 @@ fn fixture() -> (TempDir, PathBuf, String) {
 }
 
 fn run(op: &str, src: &Path, sha: Option<&str>, new: Option<&Path>) -> Output {
-    let output = Command::new(env!("CARGO_BIN_EXE_cataly-host"))
+    let output = Command::new(test_host().as_os_str())
         .env_clear()
         .arg(op)
         .arg(src)

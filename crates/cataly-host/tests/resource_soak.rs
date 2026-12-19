@@ -257,6 +257,7 @@ fn local_host_resource_soak() {
         cycle(&mut client, &project, &transcript);
     }
     let baseline = sample(&proc, 0);
+    assert_eq!(baseline.1, 1, "unapproved work started a background thread");
     let interval = cycles.div_ceil(4);
     for index in 1..=cycles {
         cycle(&mut client, &project, &transcript);

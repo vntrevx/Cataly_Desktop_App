@@ -613,6 +613,8 @@ fn forget(client: &mut Connection, session: &str, version: u64) {
 
 fn idle(client: &mut Connection, host: &Host) {
     // EndChat signals the owner; it doesn't wait for the sandbox to exit.
+    // Allow /proc to catch up with the last exiting thread as well.
+    let tasks = format!("/proc/{}/task", host.child.id());
     let deadline = Instant::now() + TIMEOUT;
     loop {
         let Reply::Resources {
@@ -625,12 +627,13 @@ fn idle(client: &mut Connection, host: &Host) {
         else {
             panic!("missing live resource snapshot");
         };
-        if (occupied, conversations, reserved) == (0, 0, 0) {
+        let threads = fs::read_dir(&tasks).unwrap().count();
+        if (occupied, conversations, reserved, threads) == (0, 0, 0, 1) {
             break;
         }
         assert!(
             Instant::now() < deadline,
-            "leak: occupied={occupied} conversations={conversations} reserved={reserved}"
+            "leak: occupied={occupied} conversations={conversations} reserved={reserved} threads={threads}"
         );
         thread::sleep(Duration::from_millis(10));
     }
@@ -843,6 +846,8 @@ fn run_host(sandlock: &Path, omp: &Path, first: usize, count: usize, answers: &[
         mut client,
     } = launch(sandlock, omp, HostRole::Local);
     let address = listener.local_addr().unwrap();
+    let fd_dir = format!("/proc/{}/fd", host.child.id());
+    let mut idle_fds = None;
     for cycle in first..first + count {
         let mut conversation = None;
         let mut previous = None;
@@ -908,8 +913,12 @@ fn run_host(sandlock: &Path, omp: &Path, first: usize, count: usize, answers: &[
         }
         idle(&mut client, &host);
         no_post(&listener);
+        // Compare warm cycles: process-wide signal and policy handles may
+        // legitimately survive the first dialogue, but not grow per restart.
+        let fds = fs::read_dir(&fd_dir).unwrap().count();
+        assert_eq!(*idle_fds.get_or_insert(fds), fds, "cycle {cycle}: idle fds");
         eprintln!(
-            "cycle {cycle}: {} confirmed turns; host idle",
+            "cycle {cycle}: {} confirmed turns; host idle, fds={fds}",
             answers.len()
         );
     }

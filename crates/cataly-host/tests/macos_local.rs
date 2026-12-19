@@ -21,9 +21,12 @@ use std::time::{Duration, Instant};
 
 #[path = "support/host_path.rs"]
 mod host_path;
+#[path = "support/macos_wait.rs"]
+mod macos_wait;
 #[path = "support/openai_loopback.rs"]
 mod openai_loopback;
 use host_path::{installed_host, test_host};
+use macos_wait::{disconnect, wait_for_exit, wait_until};
 use openai_loopback::{MODEL, Sse, read_post, remaining};
 
 const GUARD: &str = "/usr/bin/sandbox-exec";
@@ -340,14 +343,18 @@ impl Local {
         messages: &[(&str, &str)],
         answer: &str,
         sse: Sse,
-    ) -> TurnInfo {
+    ) -> (TurnInfo, Scratch) {
         self.approve(consent);
         let deadline = Instant::now() + TURN_TIMEOUT;
-        let (mut stream, posted, ()) = self.posted(consent, messages, deadline, |_| ());
+        let (mut stream, posted, scratch) =
+            self.posted(consent, messages, deadline, Scratch::validate);
         let io = deadline.min(Instant::now() + IO_TIMEOUT);
         sse.write_to(&mut stream, io);
         assert_closed(&mut stream, io);
-        self.completed_answer(consent, posted, answer, &sse, deadline)
+        (
+            self.completed_answer(consent, posted, answer, &sse, deadline),
+            scratch,
+        )
     }
 
     fn completed_answer(
@@ -389,6 +396,43 @@ impl Local {
         no_post(&self.listener);
     }
 
+    fn forget(&mut self, turn: &TurnInfo) {
+        assert!(matches!(
+            self.call(Request::ForgetTurn {
+                session: turn.session.clone(),
+                version: turn.version,
+            }),
+            Reply::Acknowledged { id } if id == turn.session
+        ));
+    }
+
+    fn await_idle(&mut self, deadline: Instant) {
+        // Terminal turn hints can arrive before the conversation owner exits.
+        let mut last = None;
+        assert!(
+            wait_until(deadline, || {
+                let reply = self.call(Request::Resources);
+                if matches!(
+                    reply,
+                    Reply::Resources {
+                        occupied: 0,
+                        conversations: 0,
+                        reserved: 0,
+                        revoked: false,
+                        ..
+                    }
+                ) {
+                    return Some(());
+                }
+                last = Some(reply);
+                None
+            })
+            .is_some(),
+            "Local resources were not released: {last:?}"
+        );
+        no_post(&self.listener);
+    }
+
     fn crash(&mut self) {
         let host = self.host.as_mut().unwrap();
         // Child is the direct process created by this test. Do not signal its
@@ -399,9 +443,17 @@ impl Local {
         no_post(&self.listener);
     }
 
-    fn finish(mut self) {
-        assert!(self.host.take().unwrap().shutdown().unwrap().success());
+    fn client_eof(&mut self, deadline: Instant) {
+        let mut child = disconnect(self.host.take().unwrap());
+        let status = wait_for_exit(&mut child, deadline)
+            .expect("could not wait for Local host")
+            .expect("Local host did not exit after control EOF");
+        assert!(status.success(), "Local host exited with {status}");
         no_post(&self.listener);
+    }
+
+    fn finish(mut self) {
+        self.client_eof(Instant::now() + IO_TIMEOUT);
     }
 }
 
@@ -409,7 +461,7 @@ impl Drop for Local {
     fn drop(&mut self) {
         if let Some(host) = self.host.take() {
             // Closing the existing control channel lets the owner clean up.
-            let _ = host.shutdown();
+            let _ = wait_for_exit(&mut disconnect(host), Instant::now() + IO_TIMEOUT);
         }
     }
 }
@@ -650,29 +702,41 @@ fn macos_local_failed_start_recovers_as_not_sent() {
     let records = private_dir();
     let path = records.path().canonicalize().unwrap();
     let mut local = Local::start(Path::new(INERT), &path);
-    let (_, consent) = local.chat(None, "test-private-failed-start");
-    local.approve(&consent);
-    let turn = local
-        .watch(&consent, Instant::now() + TURN_TIMEOUT)
-        .expect_err("a failed launch must not connect to loopback");
-    assert_eq!(turn.outcome(), TurnOutcome::NotSent, "{turn:?}");
-    assert!(!turn.storage_failed, "{turn:?}");
-    assert!(matches!(
-        local.call(Request::TurnUsage {
-            session: turn.session,
-            version: turn.version,
-        }),
-        Reply::TurnUsage {
-            attempted_body_bytes: None,
-            tokens: None,
-            ..
-        }
-    ));
-    local.reject(consent.decision(&consent.phrase), Fault::Denied);
+    let failed = [
+        "test-private-failed-start-first",
+        "test-private-failed-start-second",
+        "test-private-failed-start-third",
+    ]
+    .map(|message| {
+        let (_, consent) = local.chat(None, message);
+        local.approve(&consent);
+        let turn = local
+            .watch(&consent, Instant::now() + TURN_TIMEOUT)
+            .expect_err("a failed launch must not connect to loopback");
+        assert_eq!(turn.outcome(), TurnOutcome::NotSent, "{turn:?}");
+        assert!(!turn.storage_failed, "{turn:?}");
+        assert!(matches!(
+            local.call(Request::TurnUsage {
+                session: turn.session.clone(),
+                version: turn.version,
+            }),
+            Reply::TurnUsage {
+                attempted_body_bytes: None,
+                tokens: None,
+                ..
+            }
+        ));
+        local.reject(consent.decision(&consent.phrase), Fault::Denied);
+        local.forget(&turn);
+        local.await_idle(Instant::now() + IO_TIMEOUT);
+        (consent, turn.cause.unwrap())
+    });
     local.finish();
     recover(
         &path,
-        &[consent.receipt(None, End::NotSent(turn.cause.unwrap()))],
+        &failed
+            .each_ref()
+            .map(|(consent, cause)| consent.receipt(None, End::NotSent(*cause))),
     );
 }
 
@@ -691,7 +755,7 @@ fn macos_local_live_omp() {
     let mut local = Local::start(&engine, &records_path);
 
     let (conversation, first) = local.chat(None, FIRST);
-    let first_turn = local.confirmed(
+    let (first_turn, first_scratch) = local.confirmed(
         &first,
         &[("user", FIRST)],
         FIRST_ANSWER,
@@ -700,13 +764,22 @@ fn macos_local_live_omp() {
     let (same, next) = local.chat(Some(&first), NEXT);
     assert_eq!(same, conversation);
     assert_ne!(next.session, first.session);
-    local.confirmed(
+    let (next_turn, next_scratch) = local.confirmed(
         &next,
         &[("user", FIRST), ("assistant", FIRST_ANSWER), ("user", NEXT)],
         NEXT_ANSWER,
         Sse::chunked_chat(COMPLETION_ID, NEXT_ANSWER),
     );
+    assert!(
+        first_scratch.home == next_scratch.home && first_scratch.identity == next_scratch.identity,
+        "continuation did not use the live chat worker"
+    );
+    local.forget(&first_turn);
+    local.forget(&next_turn);
     local.end_chat(&conversation);
+    let cleanup = Instant::now() + IO_TIMEOUT;
+    local.await_idle(cleanup);
+    next_scratch.await_removal(cleanup);
 
     let project = private_dir();
     let root = project.path().canonicalize().unwrap();
@@ -771,6 +844,21 @@ fn macos_local_live_omp() {
 #[test]
 #[ignore = "requires a trusted native OMP executable via CATALY_OMP"]
 fn macos_local_controller_loss_does_not_replay() {
+    exercise_controller_loss(ControllerLoss::Sigkill);
+}
+
+#[test]
+#[ignore = "requires a trusted native OMP executable via CATALY_OMP"]
+fn macos_local_client_eof_does_not_replay() {
+    exercise_controller_loss(ControllerLoss::Eof);
+}
+
+enum ControllerLoss {
+    Sigkill,
+    Eof,
+}
+
+fn exercise_controller_loss(loss: ControllerLoss) {
     const MESSAGE: &str = "test-private-controller-loss";
     let engine = real_omp();
     let records = private_dir();
@@ -786,14 +874,24 @@ fn macos_local_controller_loss_does_not_replay() {
         Scratch::validate,
     );
     // The complete POST arrived; no SSE bytes have been sent back.
-    local.crash();
     let deadline = Instant::now() + IO_TIMEOUT;
+    let end = match loss {
+        ControllerLoss::Sigkill => {
+            local.crash();
+            End::Pending
+        }
+        ControllerLoss::Eof => {
+            local.client_eof(deadline);
+            End::Unknown(Fault::Unavailable)
+        }
+    };
     assert_closed(&mut upstream, deadline);
     scratch.await_removal(deadline);
 
     let receipt = path.join(format!("{}.review", interrupted.session));
     let saved = fs::read(&receipt).unwrap();
-    let evidence = recover(&path, &[interrupted.receipt(None, End::Pending)]);
+    let evidence = recover(&path, &[interrupted.receipt(None, end)]);
+    assert!(evidence[0].state.unresolved());
 
     // Keep the same listener and records directory so an automatic resend
     // or a new authorization would have to cross the same observed boundary.
@@ -1141,15 +1239,19 @@ impl Scratch {
     }
 
     fn await_removal(self, deadline: Instant) {
-        loop {
-            match self.home.symlink_metadata() {
-                Err(error) if error.kind() == ErrorKind::NotFound => return,
+        // Observe only this validated directory. Never enumerate scratch
+        // homes, infer ownership from a PID, or remove anything here.
+        assert!(
+            wait_until(deadline, || match self.home.symlink_metadata() {
+                Err(error) if error.kind() == ErrorKind::NotFound => Some(()),
                 Err(error) => panic!("could not observe scratch cleanup: {error}"),
-                Ok(metadata) => assert_eq!((metadata.dev(), metadata.ino()), self.identity),
-            }
-            // Observe only this validated directory. Never enumerate scratch
-            // homes, infer ownership from a PID, or remove anything here.
-            std::thread::park_timeout(remaining(deadline).min(Duration::from_millis(20)));
-        }
+                Ok(metadata) => {
+                    assert_eq!((metadata.dev(), metadata.ino()), self.identity);
+                    None
+                }
+            })
+            .is_some(),
+            "private scratch was not removed"
+        );
     }
 }

@@ -13,7 +13,10 @@ use std::path::Path;
 use std::time::Duration;
 use tempfile::tempdir;
 
-const HOST: &str = env!("CARGO_BIN_EXE_cataly-host");
+#[path = "support/host_path.rs"]
+mod host_path;
+use host_path::test_host;
+
 #[cfg(any(target_os = "linux", feature = "macos-probe"))]
 const TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(target_os = "linux")]
@@ -31,7 +34,7 @@ fn files_windows_share_one_host_but_not_a_project() {
         mut connection,
         hints,
         standby,
-    } = HostLaunch::Files.spawn(Path::new(HOST)).unwrap();
+    } = HostLaunch::Files.spawn(test_host().as_ref()).unwrap();
     assert!(hints.is_none() && standby.is_none());
     // The first business request also performs discovery.
     let Reply::Window { window } = connection.call(Request::OpenWindow).unwrap() else {
@@ -83,7 +86,7 @@ fn recovery_has_a_dedicated_connection_without_auxiliary_channels() {
     let mut host = HostLaunch::Recovery {
         records: &dir.path().canonicalize().unwrap(),
     }
-    .spawn(Path::new(HOST))
+    .spawn(test_host().as_ref())
     .unwrap();
     let caps = host.connection.negotiate().unwrap();
     assert_eq!(caps.role, HostRole::Recovery);
@@ -100,11 +103,12 @@ fn recovery_has_a_dedicated_connection_without_auxiliary_channels() {
 #[test]
 fn session_watch_is_available_without_starting_a_worker() {
     let engine = Path::new(FALSE);
+    let host_path = test_host();
     for (launch, role) in [
         (HostLaunch::Workspace { engine }, HostRole::Workspace),
         (HostLaunch::Sessions { engine }, HostRole::Sessions),
     ] {
-        let mut host = launch.spawn(Path::new(HOST)).unwrap();
+        let mut host = launch.spawn(host_path.as_ref()).unwrap();
         let caps = host.connection.negotiate().unwrap();
         assert_eq!(caps.role, role);
         assert!(caps.hints && !caps.standby && host.standby.is_none());
@@ -137,10 +141,11 @@ fn raw_clients_sharing_one_socket_stay_snapshot_only() {
     use std::os::unix::net::UnixStream;
     use std::process::{Command, Stdio};
 
+    let host_path = test_host();
     for role in [HostRole::Workspace, HostRole::Sessions] {
         let (client, peer) = UnixStream::pair().unwrap();
         let mut raw = client.try_clone().unwrap();
-        let mut child = Command::new(HOST)
+        let mut child = Command::new(host_path.as_os_str())
             .env_clear()
             .current_dir("/")
             .args(["connect", role.argument(), FALSE])
@@ -191,6 +196,7 @@ fn raw_clients_sharing_one_socket_stay_snapshot_only() {
 #[test]
 fn local_history_and_standby_are_independent_choices() {
     let inert = Path::new(FALSE);
+    let host_path = test_host();
     for (keep_history, role) in [(false, HostRole::Local), (true, HostRole::LocalHistory)] {
         for standby in [false, true] {
             let records = tempdir().unwrap();
@@ -204,7 +210,7 @@ fn local_history_and_standby_are_independent_choices() {
                 keep_history,
                 standby,
             }
-            .spawn(Path::new(HOST))
+            .spawn(host_path.as_ref())
             .unwrap();
             let caps = host.connection.negotiate().unwrap();
             assert_eq!(caps.role, role);
@@ -264,7 +270,8 @@ fn macos_rejects_unavailable_roles_before_even_resolving_the_host() {
         keep_history,
         standby: false,
     };
-    for host in [Path::new("relative"), Path::new(HOST)] {
+    let host_path = test_host();
+    for host in [Path::new("relative"), host_path.as_ref()] {
         let rejects_launch = |role: HostRole, launch: HostLaunch<'_>| {
             assert!(!role.supported_here());
             assert!(matches!(
@@ -312,22 +319,205 @@ fn macos_local_rejects_other_guards_and_standby_before_resolving_the_host() {
     }
 }
 
-#[cfg(all(target_os = "macos", feature = "macos-local"))]
-#[test]
-fn macos_local_negotiates_only_the_hint_channel_without_starting_a_worker() {
-    let records = tempdir().unwrap();
+#[cfg(any(target_os = "linux", feature = "macos-local"))]
+fn local_records() -> tempfile::TempDir {
+    let records = tempfile::Builder::new()
+        .tempdir_in(std::env::temp_dir().canonicalize().unwrap())
+        .unwrap();
     fs::set_permissions(records.path(), fs::Permissions::from_mode(0o700)).unwrap();
-    let mut host = HostLaunch::Local {
-        guard: Path::new(SANDBOX_EXEC),
-        engine: Path::new(FALSE),
+    records
+}
+
+#[cfg(any(target_os = "linux", feature = "macos-local"))]
+fn launch_inert_local(host: &Path, records: &Path) -> SpawnedHost {
+    let engine = Path::new(FALSE);
+    #[cfg(target_os = "linux")]
+    let guard = engine;
+    #[cfg(target_os = "macos")]
+    let guard = Path::new(SANDBOX_EXEC);
+    HostLaunch::Local {
+        guard,
+        engine,
         port: "11434",
         model: "synthetic",
-        records: &records.path().canonicalize().unwrap(),
+        records,
         keep_history: false,
         standby: false,
     }
-    .spawn(Path::new(HOST))
-    .unwrap();
+    .spawn(host)
+    .unwrap()
+}
+
+#[cfg(any(target_os = "linux", feature = "macos-local"))]
+fn synthetic_chat() -> Request {
+    Request::OfferChat {
+        previous: None,
+        message: "Synthetic question".into(),
+    }
+}
+
+#[cfg(any(target_os = "linux", feature = "macos-local"))]
+fn assert_local_fault(conn: &mut Connection, request: Request, expected: Fault) {
+    let reply = conn.call(request).unwrap();
+    assert!(
+        matches!(reply, Reply::Error(fault) if fault == expected),
+        "expected {expected:?}, got {reply:?}"
+    );
+}
+
+#[cfg(any(target_os = "linux", feature = "macos-local"))]
+#[test]
+fn local_writer_conflict_requires_a_fresh_host() {
+    use cataly_protocol::ProviderHold;
+
+    let records = local_records();
+    let host_path = test_host();
+    let launch = || launch_inert_local(host_path.as_ref(), records.path());
+    let mut owner = launch();
+    assert!(matches!(
+        owner.connection.call(Request::Recovery).unwrap(),
+        Reply::Recovery(rows) if rows.is_empty()
+    ));
+
+    let mut competing = launch();
+    let conn = &mut competing.connection;
+    assert_local_fault(conn, Request::Recovery, Fault::Busy);
+    assert!(matches!(
+        conn.call(Request::ProviderStatus).unwrap(),
+        Reply::ProviderStatus {
+            hold: Some(ProviderHold::Unresolved),
+            ..
+        }
+    ));
+    let decide_fresh = |conn: &mut Connection, expected| {
+        let reply = conn.call(synthetic_chat()).unwrap();
+        let Reply::ChatOffer {
+            session, phrase, ..
+        } = reply
+        else {
+            panic!("expected a chat offer, got {reply:?}");
+        };
+        assert_local_fault(
+            conn,
+            Request::DecideTurn {
+                session,
+                input: phrase,
+            },
+            expected,
+        );
+    };
+    decide_fresh(conn, Fault::Busy);
+
+    assert!(owner.shutdown().unwrap().success());
+    assert_local_fault(conn, Request::Recovery, Fault::Busy);
+    decide_fresh(conn, Fault::Storage);
+    assert!(matches!(
+        conn.call(Request::WatchTurns).unwrap(),
+        Reply::Turns(rows) if rows.is_empty()
+    ));
+    assert!(competing.shutdown().unwrap().success());
+
+    let mut fresh = launch();
+    assert!(matches!(
+        fresh.connection.call(Request::Recovery).unwrap(),
+        Reply::Recovery(rows) if rows.is_empty()
+    ));
+    assert!(matches!(
+        fresh.connection.call(Request::ProviderStatus).unwrap(),
+        Reply::ProviderStatus { hold: None, .. }
+    ));
+    assert!(matches!(
+        fresh.connection.call(Request::PendingRecords).unwrap(),
+        Reply::PendingRecords { sessions } if sessions.is_empty()
+    ));
+    assert!(fresh.shutdown().unwrap().success());
+    assert!(fs::read_dir(records.path()).unwrap().next().is_none());
+}
+
+#[cfg(any(target_os = "linux", feature = "macos-local"))]
+#[test]
+fn local_turn_controls_require_an_open_window() {
+    let records = local_records();
+    let mut host = launch_inert_local(test_host().as_ref(), records.path());
+    let conn = &mut host.connection;
+    let reply = conn.call(synthetic_chat()).unwrap();
+    let Reply::ChatOffer {
+        session, phrase, ..
+    } = reply
+    else {
+        panic!("expected a chat offer, got {reply:?}");
+    };
+    assert!(matches!(
+        conn.call(Request::CloseWindow { window: 0 }).unwrap(),
+        Reply::WindowClosed { window: 0 }
+    ));
+    for request in [
+        Request::WatchTurns,
+        Request::ReadTurn {
+            session: session.clone(),
+            version: 1,
+            offset: 0,
+        },
+        Request::StopTurn {
+            session: session.clone(),
+        },
+    ] {
+        assert_local_fault(conn, request, Fault::Changed);
+    }
+    assert!(matches!(
+        conn.call(Request::Resources).unwrap(),
+        Reply::Resources {
+            occupied: 0,
+            revoked: false,
+            ..
+        }
+    ));
+    assert!(matches!(
+        conn.call(Request::Memory).unwrap(),
+        Reply::Memory {
+            starting: 0,
+            watching: false,
+            ..
+        }
+    ));
+
+    let reply = conn.call(Request::OpenWindow).unwrap();
+    let Reply::Window { window } = reply else {
+        panic!("expected a replacement window, got {reply:?}");
+    };
+    assert!(matches!(
+        conn.call(Request::WatchTurns).unwrap(),
+        Reply::Turns(rows) if rows.is_empty()
+    ));
+    assert_local_fault(conn, synthetic_chat(), Fault::Changed);
+    assert_local_fault(
+        conn,
+        Request::InWindow {
+            window,
+            request: Box::new(Request::DecideTurn {
+                session,
+                input: phrase,
+            }),
+        },
+        Fault::Denied,
+    );
+    assert!(matches!(
+        conn.call(Request::CloseWindow { window }).unwrap(),
+        Reply::WindowClosed { window: closed } if closed == window
+    ));
+    assert!(matches!(
+        conn.call(Request::Revoke).unwrap(),
+        Reply::Revoked
+    ));
+    assert!(host.shutdown().unwrap().success());
+    assert!(fs::read_dir(records.path()).unwrap().next().is_none());
+}
+
+#[cfg(all(target_os = "macos", feature = "macos-local"))]
+#[test]
+fn macos_local_negotiates_only_the_hint_channel_without_starting_a_worker() {
+    let records = local_records();
+    let mut host = launch_inert_local(test_host().as_ref(), records.path());
     let caps = host.connection.negotiate().unwrap();
     assert_eq!(caps.role, HostRole::Local);
     assert!(caps.hints && host.hints.is_some());
@@ -356,7 +546,7 @@ fn macos_accepts_system_paths_but_not_links_or_writable_ancestors() {
     fs::create_dir(&private).unwrap();
     fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).unwrap();
     let host = private.join("host");
-    fs::copy(HOST, &host).unwrap();
+    fs::copy(test_host().as_ref(), &host).unwrap();
     fs::set_permissions(&host, fs::Permissions::from_mode(0o700)).unwrap();
     let mut trusted = HostLaunch::Files.spawn(&host).unwrap();
     assert_eq!(

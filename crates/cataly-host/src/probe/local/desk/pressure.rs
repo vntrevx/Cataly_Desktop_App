@@ -1,9 +1,11 @@
 //! A pressure notification is a request to shed work, not evidence that
 //! the child stopped. Weak links cannot prolong any turn's reservation.
-//! macOS has no pressure events: it samples only while work is live.
+//! The scheduler owns the monitor: no watch runs before approved work or
+//! after it is all joined. macOS has no pressure events: it samples only
+//! while work is live.
 #[cfg(target_os = "linux")]
 use super::checks;
-use super::{Job, Phase, Reply, memory};
+use super::{Job, Phase, memory};
 use cataly_core::pressure;
 use std::io;
 use std::sync::{Arc, Mutex, Weak, mpsc};
@@ -193,13 +195,15 @@ impl Monitor {
         let _ = self.wake.try_send(());
     }
 
-    pub fn snapshot(&self, starting: usize) -> Reply {
-        #[cfg(target_os = "linux")]
-        let watching = self.watch.as_ref().is_some_and(memory::Watch::active);
-        // Sampling is not an event watch.
-        #[cfg(target_os = "macos")]
-        let watching = false;
-        memory::snapshot(starting, watching)
+    #[cfg(target_os = "linux")]
+    pub fn watching(&self) -> bool {
+        self.watch.as_ref().is_some_and(memory::Watch::active)
+    }
+
+    // Sampling is not an event watch.
+    #[cfg(target_os = "macos")]
+    pub fn watching(&self) -> bool {
+        false
     }
 }
 

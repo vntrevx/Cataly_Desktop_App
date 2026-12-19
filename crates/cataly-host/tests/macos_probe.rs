@@ -19,10 +19,17 @@ const ADDON: &[u8] = b"cataly inert natives fixture\n";
 #[cfg(test)]
 #[path = "support/host_path.rs"]
 mod host_path;
+#[cfg(test)]
+#[path = "support/macos_wait.rs"]
+mod macos_wait;
 
 #[cfg(test)]
 mod tests {
-    use super::{CANARY, host_path::test_host};
+    use super::{
+        CANARY,
+        host_path::test_host,
+        macos_wait::{disconnect, wait_for_exit},
+    };
     use cataly_protocol::{
         Connection, Deadline, Fault, HostLaunch, HostRole, Reply, Request, SessionInfo,
         SessionPhase, SpawnedHost, read_session_change,
@@ -36,8 +43,6 @@ mod tests {
     use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
-    use std::sync::mpsc;
-    use std::thread;
     use std::time::{Duration, Instant};
 
     fn host() -> PathBuf {
@@ -579,8 +584,6 @@ mod tests {
         role: HostRole,
         check: impl FnOnce(&mut dyn FnMut(Request) -> Reply, SessionHints<'_>),
     ) {
-        use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
-
         let result = catch_unwind(AssertUnwindSafe(|| {
             let limit = Instant::now() + Duration::from_secs(25);
             let hints = SessionHints {
@@ -602,44 +605,18 @@ mod tests {
 
         // Also close the connection on an assertion failure so the host can
         // finish cleanup. A stuck host must not hang the native gate.
-        let SpawnedHost {
-            mut child,
-            connection,
-            hints,
-            standby,
-        } = launched;
-        drop((connection, hints, standby));
-        let pid = Pid::from_child(&child);
-        let (notify, exit) = mpsc::channel();
-        let observed = thread::scope(|scope| {
-            scope.spawn(move || {
-                // Observe without reaping so the timeout cannot signal a
-                // recycled PID; the test's Child remains the only reaper.
-                let observed = rustix::io::retry_on_intr(|| {
-                    waitid(
-                        WaitId::Pid(pid),
-                        WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
-                    )
-                })
-                .map(|status| status.is_some());
-                let _ = notify.send(observed);
-            });
-            let observed = exit.recv_timeout(Duration::from_secs(10));
-            if !matches!(observed, Ok(Ok(true))) {
-                let _ = child.kill();
-            }
-            observed
-        });
-        let status = child.wait().unwrap();
+        let mut child = disconnect(launched);
+        let exit = wait_for_exit(&mut child, Instant::now() + Duration::from_secs(10));
+        if !matches!(exit, Ok(Some(_))) {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
         if let Err(panic) = result {
             resume_unwind(panic);
         }
-        assert!(
-            observed
-                .expect("session host did not exit after control EOF")
-                .expect("waitid for session host failed"),
-            "waitid did not report session host exit"
-        );
+        let status = exit
+            .expect("could not wait for session host")
+            .expect("session host did not exit after control EOF");
         assert!(status.success(), "{role:?} host exited with {status}");
     }
 
@@ -754,6 +731,31 @@ mod tests {
         for (launch, role) in session_launches(&engine) {
             exercise_sessions(launch, role, Some(&project), 4, 2);
             assert_project_unchanged(&project);
+        }
+    }
+
+    #[test]
+    fn macos_ready_sessions_are_reaped_on_control_eof() {
+        let dir = tempfile::tempdir_in("/private/tmp").unwrap();
+        // This peer expects only the initial get_state and then engine stdin EOF.
+        let engine = compile_peer(dir.path(), "check-peer");
+        for (launch, role) in session_launches(&engine) {
+            with_session_host(launch, role, |call, hints| {
+                assert!(snapshot(call(Request::WatchSessions)).is_empty());
+                let ids: [String; 2] = std::array::from_fn(|_| {
+                    let opened = session(call(Request::OpenSession));
+                    assert_eq!(
+                        (opened.phase, opened.revision),
+                        (SessionPhase::Opening, 0),
+                        "{opened:?}"
+                    );
+                    opened.id
+                });
+                assert_ne!(ids[0], ids[1]);
+                await_sessions(call, &hints, &ids, SessionPhase::Ready, 1);
+                // Leave both workers live; with_session_host closes the
+                // controller sockets and requires a bounded clean host exit.
+            });
         }
     }
 

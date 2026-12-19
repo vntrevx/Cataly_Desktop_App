@@ -1,6 +1,6 @@
 //! A check is not a model turn. A host owns one bounded output until the
 //! initiating view forgets it. Closing the view cancels, never detaches.
-use super::{Changes, Fault, Lease, Reply, fault, pressure, wire};
+use super::{Changes, Fault, Lease, Reply, fault, wire};
 use crate::probe::local::check::{Approved, Gate};
 use std::sync::{Arc, OnceLock};
 use wire::{CheckInfo, CheckPhase};
@@ -204,7 +204,6 @@ impl Checks {
         approved: Approved,
         reservation: Lease,
         changes: &Arc<Changes>,
-        monitor: &pressure::Monitor,
         scheduler: &super::Scheduler,
     ) -> Result<Reply, Fault> {
         let (window, generation, session) = identity;
@@ -212,7 +211,7 @@ impl Checks {
             gate: Gate::watched(changes.clone()),
             done: OnceLock::new(),
         });
-        monitor.register_check(&live);
+        scheduler.monitor.register_check(&live);
         let mut completion = Completion {
             live: live.clone(),
             changes: changes.clone(),
@@ -358,7 +357,7 @@ mod tests {
         task.gate.begin(|| Ok(())).unwrap();
         let (tx, rx) = mpsc::channel();
         let weak = Arc::downgrade(&task);
-        let monitor = pressure::Monitor::sampling(move || {
+        let monitor = super::super::pressure::Monitor::sampling(move || {
             if let Some(task) = weak.upgrade() {
                 let _ = tx.send(task.gate.snapshot().0);
             }

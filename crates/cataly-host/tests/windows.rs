@@ -7,6 +7,10 @@ use std::path::Path;
 use std::process::Child;
 use tempfile::tempdir;
 
+#[path = "support/host_path.rs"]
+mod host_path;
+use host_path::test_host;
+
 struct Host {
     control: Connection,
     _hints: Option<UnixStream>,
@@ -18,9 +22,7 @@ struct Reap(Child);
 
 impl Host {
     fn spawn(launch: HostLaunch<'_>) -> Self {
-        let host = launch
-            .spawn(Path::new(env!("CARGO_BIN_EXE_cataly-host")))
-            .unwrap();
+        let host = launch.spawn(test_host().as_ref()).unwrap();
         Self {
             control: host.connection,
             _hints: host.hints,

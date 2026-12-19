@@ -7,7 +7,10 @@ use cataly_protocol::{
 use serde_json::{Value, json};
 use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Child, time::SystemTime};
 
-const HOST: &str = env!("CARGO_BIN_EXE_cataly-host");
+#[path = "support/host_path.rs"]
+mod host_path;
+use host_path::test_host;
+
 const PENDING: &str = "11111111-1111-4111-8111-111111111111";
 const CONFIRMED: &str = "22222222-2222-4222-8222-222222222222";
 
@@ -33,7 +36,7 @@ fn receipt(session: &str) -> Value {
 
 fn connect(records: &Path) -> (Connection, Child) {
     let host = HostLaunch::Recovery { records }
-        .spawn(Path::new(HOST))
+        .spawn(test_host().as_ref())
         .unwrap();
     (host.connection, host.child)
 }
@@ -222,7 +225,8 @@ fn restores_v1_snapshot_and_shows_the_same_outcomes_over_ipc_and_cli() {
             &fs::read_to_string(entry.path()).unwrap(),
         );
     }
-    let restored = std::process::Command::new(HOST)
+    let host_path = test_host();
+    let restored = std::process::Command::new(host_path.as_os_str())
         .env_clear()
         .arg("restore-records")
         .arg(src.path())
@@ -292,7 +296,7 @@ fn restores_v1_snapshot_and_shows_the_same_outcomes_over_ipc_and_cli() {
         }
         let name = format!("{id}.{ext}");
         let path = records.join(&name);
-        let out = std::process::Command::new(HOST)
+        let out = std::process::Command::new(host_path.as_os_str())
             .env_clear()
             .arg(format!("inspect-{ext}"))
             .arg(&path)
@@ -435,7 +439,7 @@ fn busy_at_startup_has_no_detail_even_after_unlock() {
 
 #[test]
 fn files_role_denies_record_details() {
-    let mut host = HostLaunch::Files.spawn(Path::new(HOST)).unwrap();
+    let mut host = HostLaunch::Files.spawn(test_host().as_ref()).unwrap();
     assert_eq!(
         detail(&mut host.connection, PENDING, RecordKind::Review),
         Err(Fault::Denied)

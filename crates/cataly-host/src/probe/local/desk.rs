@@ -35,7 +35,6 @@ use cataly_core::budget::{Budget, Lease};
 use cataly_core::turn::{Phase, Turn};
 use cataly_protocol::{self as wire, Fault, Reply, Request, TurnInfo, TurnPhase};
 use std::{
-    cell::OnceCell,
     fs::File,
     io,
     os::{fd::OwnedFd, unix::net::UnixStream},
@@ -416,13 +415,18 @@ struct Offer {
     policy: Arc<Policy>,
     prompt: Option<chat::Prompt>,
 }
-// The synchronous IPC owner creates this only for the first approved job.
-// Never abort a task: it owns the lifeline until child teardown is complete.
-struct Scheduler(tokio::runtime::Runtime);
+// The synchronous IPC owner creates this, with its pressure watcher, only for
+// approved work and drops both once every owner is joined. Never abort a
+// task: it owns the lifeline until child teardown is complete.
+struct Scheduler {
+    // Dropped first. It holds only weak links to work.
+    monitor: pressure::Monitor,
+    runtime: tokio::runtime::Runtime,
+}
 
 impl Scheduler {
     fn start() -> Result<Self, Fault> {
-        tokio::runtime::Builder::new_multi_thread()
+        let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("turn-io")
             .max_blocking_threads(8)
@@ -430,8 +434,12 @@ impl Scheduler {
             .enable_io()
             .enable_time()
             .build()
-            .map(Self)
-            .map_err(|_| Fault::Unavailable)
+            .map_err(|_| Fault::Unavailable)?;
+        // Watch before any job or check is handed to a worker.
+        Ok(Self {
+            monitor: pressure::Monitor::start(),
+            runtime,
+        })
     }
 
     fn spawn<F>(&self, work: F) -> Task<F::Output>
@@ -439,7 +447,44 @@ impl Scheduler {
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        Task(self.0.handle().clone(), self.0.spawn(work))
+        Task(self.runtime.handle().clone(), self.runtime.spawn(work))
+    }
+
+    // A completed task leaves this count only after its join is woken, so a
+    // just-joined owner can defer release to a later event, never hasten it.
+    fn idle(&self) -> bool {
+        self.runtime.metrics().num_alive_tasks() == 0
+    }
+}
+
+// Absent before approved work and again once it is all joined. A failed start
+// stays: no later approval retries it.
+type Engine = Option<Result<Scheduler, Fault>>;
+
+fn runtime(engine: &mut Engine) -> Result<&Scheduler, Fault> {
+    engine
+        .get_or_insert_with(Scheduler::start)
+        .as_ref()
+        .map_err(|e| *e)
+}
+
+// Every task handle lives in a turn slot, a chat owner or the check run, and
+// leaves it only through a join. Empty containers and a runtime with no live
+// task prove no owner is left. Any cleanup, owner or journal failure keeps
+// the scheduler and watcher. Called on host events only, holding no lock.
+fn retire(
+    engine: &mut Engine,
+    slots: &[Slot],
+    chats: &chat::Chats,
+    #[cfg(target_os = "linux")] checks: &checks::Checks,
+    failed: bool,
+) {
+    let free = !failed && slots.is_empty() && chats.len() == 0 && chats.healthy();
+    #[cfg(target_os = "linux")]
+    let free = free && checks.occupied() == 0 && checks.ready().is_ok();
+    if free && matches!(&*engine, Some(Ok(scheduler)) if scheduler.idle()) {
+        // Stops the watch, then joins the idle runtime's threads.
+        *engine = None;
     }
 }
 
@@ -567,13 +612,7 @@ pub(crate) fn serve(
 ) -> io::Result<()> {
     let target = Arc::new(target);
     let changes = Arc::new(Changes::new(Some(hints)));
-    let scheduler = OnceCell::new();
-    let runtime = || {
-        scheduler
-            .get_or_init(Scheduler::start)
-            .as_ref()
-            .map_err(|e| *e)
-    };
+    let mut engine: Engine = None;
     let mut slots: Vec<Slot> = Vec::new();
     let role = if target.archive.is_some() {
         wire::HostRole::LocalHistory
@@ -604,8 +643,9 @@ pub(crate) fn serve(
         .as_ref()
         .map_err(|e| *e)
         .and_then(journal::Writer::startup);
-    let monitor = pressure::Monitor::start();
     let mut journal_failed = false;
+    // A forgotten turn whose owner failed to join leaves no slot to fence.
+    let mut owner_failed = false;
     let unresolved = startup.as_deref().map(journal::unresolved).map_err(|e| *e);
     let mut revoked = false;
     #[cfg(target_os = "linux")]
@@ -638,6 +678,14 @@ pub(crate) fn serve(
             chats.reap();
             #[cfg(target_os = "linux")]
             checks.reap();
+            retire(
+                &mut engine,
+                &slots,
+                &chats,
+                #[cfg(target_os = "linux")]
+                checks,
+                journal_failed || owner_failed,
+            );
             // Expire file pins and policy watchers on the next host event; no
             // idle timer. A revoked grant cannot keep a payload reservation.
             let now = Instant::now();
@@ -728,11 +776,16 @@ pub(crate) fn serve(
                     });
                 }
                 Request::Memory => {
-                    return Ok(monitor.snapshot(launching(
-                        &slots,
-                        #[cfg(target_os = "linux")]
-                        checks,
-                    )));
+                    // A live estimate; only a running event watch counts.
+                    let watching = matches!(&engine, Some(Ok(s)) if s.monitor.watching());
+                    return Ok(memory::snapshot(
+                        launching(
+                            &slots,
+                            #[cfg(target_os = "linux")]
+                            checks,
+                        ),
+                        watching,
+                    ));
                 }
                 Request::Resources => {
                     return Ok(Reply::Resources {
@@ -793,7 +846,7 @@ pub(crate) fn serve(
             }
             #[cfg(target_os = "linux")]
             let last = views.len() == 1;
-            views.dispatch(request, id, |view, window, request| {
+            let reply = views.dispatch(request, id, |view, window, request| {
                 // Take before any fallible admission check: a rejected decision
                 // is not a reusable grant, even when capacity changes later.
                 let pending_turn = if matches!(request, Request::DecideTurn { .. }) {
@@ -1023,7 +1076,7 @@ pub(crate) fn serve(
                                 channel,
                                 || {
                                     sessions::reserve(starting(&slots), true, memory::available)?;
-                                    runtime()
+                                    runtime(&mut engine)
                                 },
                             )
                             .inspect_err(|fault| {
@@ -1036,7 +1089,6 @@ pub(crate) fn serve(
                             approved,
                             lease,
                             &changes,
-                            &monitor,
                             scheduler,
                         )
                     }
@@ -1403,7 +1455,10 @@ pub(crate) fn serve(
                             .position(|s| s.job.session == session)
                             .ok_or(Fault::UnknownSession)?;
                         if let Some(owner) = slots.remove(pos).owner {
-                            owner.join().map_err(|_| Fault::Cleanup)?;
+                            owner.join().map_err(|_| {
+                                owner_failed = true;
+                                Fault::Cleanup
+                            })?;
                         }
                         changes.changed();
                         Ok(Reply::Acknowledged { id: session })
@@ -1707,7 +1762,7 @@ pub(crate) fn serve(
                         let tty = File::from(OwnedFd::from(
                             channel.try_clone().map_err(|_| Fault::Unavailable)?,
                         ));
-                        let scheduler = runtime()?;
+                        let scheduler = runtime(&mut engine)?;
                         writer
                             .as_ref()
                             .map_err(|e| *e)?
@@ -1738,7 +1793,7 @@ pub(crate) fn serve(
                             .map_err(|e| *e)?
                             .verify()
                             .inspect_err(|_| journal_failed = true)?;
-                        monitor.register(&job);
+                        scheduler.monitor.register(&job);
                         if let Some(prompt) = permission.prompt {
                             chats.submit(
                                 scheduler,
@@ -1850,7 +1905,18 @@ pub(crate) fn serve(
                         Ok(reply)
                     }
                 }
-            })
+            });
+            // A final ForgetTurn or ForgetCheck, or an approval that failed
+            // after starting the scheduler, can leave no owner.
+            retire(
+                &mut engine,
+                &slots,
+                &chats,
+                #[cfg(target_os = "linux")]
+                checks,
+                journal_failed || owner_failed,
+            );
+            reply
         };
     #[cfg(target_os = "macos")]
     let result = crate::ipc::serve_requests(channel, &mut dispatch);

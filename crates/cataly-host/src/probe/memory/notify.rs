@@ -1,4 +1,4 @@
-//! Watch the visible hierarchy at host startup. A notification is a hint, not
+//! Watch the visible hierarchy while the scheduler is alive. A hint is not
 //! proof of pressure: counters are cumulative and can include sibling activity.
 
 use super::{MEMBERSHIP, ROOT, available, hierarchy, invalid, number};
