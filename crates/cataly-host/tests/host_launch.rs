@@ -175,8 +175,8 @@ fn raw_clients_sharing_one_socket_stay_snapshot_only() {
         ));
         // Control EOF ends the host; every byte it ever wrote to the shared
         // socket must have been a reply frame the connection consumed.
-        raw.shutdown(Shutdown::Write).unwrap();
         raw.set_read_timeout(Some(TIMEOUT)).unwrap();
+        raw.shutdown(Shutdown::Write).unwrap();
         let mut stray = Vec::new();
         raw.read_to_end(&mut stray).unwrap();
         assert!(stray.is_empty(), "{role:?}: stray bytes {stray:?}");

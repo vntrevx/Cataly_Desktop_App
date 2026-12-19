@@ -77,8 +77,20 @@ fn timed_out() -> io::Error {
 
 impl Read for Deadline<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.socket.set_read_timeout(self.remaining()?)?;
-        let r = self.socket.read(buf);
+        let r = match self.socket.set_read_timeout(self.remaining()?) {
+            Ok(()) => self.socket.read(buf),
+            // Darwin can reject SO_RCVTIMEO after peer close even with
+            // unread data. Only an actual recv can distinguish it from EOF.
+            // Never risk blocking with the previous (possibly idle) timeout.
+            #[cfg(target_os = "macos")]
+            Err(error) if error.raw_os_error() == Some(rustix::io::Errno::INVAL.raw_os_error()) => {
+                use rustix::net::{RecvFlags, recv};
+                recv(self.socket, buf, RecvFlags::DONTWAIT)
+                    .map(|(n, _)| n)
+                    .map_err(Into::into)
+            }
+            Err(error) => return Err(error),
+        };
         if let Ok(1..) = r
             && let Some(b) = self.idle.take()
         {
@@ -110,6 +122,26 @@ impl Write for Deadline<'_> {
 mod tests {
     use super::*;
     use io::ErrorKind::{TimedOut, WouldBlock};
+
+    #[test]
+    fn peer_close_preserves_queued_bytes_then_reports_eof() {
+        for idle in [true, false] {
+            let (a, mut b) = UnixStream::pair().unwrap();
+            b.write_all(b"abc").unwrap();
+            drop(b);
+            let budget = Duration::from_secs(2);
+            let mut stream = if idle {
+                Deadline::idle(&a, budget)
+            } else {
+                Deadline::new(&a, Instant::now() + budget)
+            };
+            let mut bytes = [0; 3];
+            stream.read_exact(&mut bytes[..1]).unwrap();
+            stream.read_exact(&mut bytes[1..]).unwrap();
+            assert_eq!(&bytes, b"abc");
+            assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+        }
+    }
 
     #[test]
     fn expired_ready_read_consumes_nothing() {

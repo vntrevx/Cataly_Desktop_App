@@ -21,6 +21,8 @@ fn rejects_invalid_discovery_and_closes() {
     for half_closed in [true, false] {
         for response in [&elevated[..], &old, &future, &oversized] {
             let (socket, mut peer) = UnixStream::pair().unwrap();
+            let duplicate = socket.try_clone().unwrap();
+            peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
             peer.write_all(response).unwrap();
             if half_closed {
                 peer.shutdown(Shutdown::Write).unwrap();
@@ -34,15 +36,14 @@ fn rejects_invalid_discovery_and_closes() {
                 io::ErrorKind::NotConnected,
             );
 
-            // `conn` still lives: the failure itself closed the stream. A
-            // bounded blocking read waits for EOF instead of racing it.
-            peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            // Neither the failed object nor a duplicate can keep the peer
+            // waiting for another request.
             assert!(matches!(
                 recv::<Opening>(&mut peer, 0, OPENING_LIMIT).unwrap(),
                 Opening::Connect(HostRole::Files)
             ));
             assert_eq!(peer.read(&mut [0]).unwrap(), 0);
-            drop(conn);
+            drop((conn, duplicate));
         }
     }
 }

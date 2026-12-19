@@ -320,12 +320,24 @@ impl Connection {
         })();
         if result.is_ok() {
             self.next = next;
-        } else if let Some(socket) = self.socket.take() {
-            // Shutdown reaches the peer even through duplicated descriptors;
-            // dropping closes ours now, not when the caller drops `self`.
-            let _ = socket.shutdown(Shutdown::Both);
+        } else {
+            self.close();
         }
         result
+    }
+
+    fn close(&mut self) {
+        if let Some(socket) = self.socket.take() {
+            // Revoke duplicates too. On Darwin an already closed read half
+            // can prevent a combined shutdown from closing the write half.
+            #[cfg(target_os = "macos")]
+            {
+                let _ = socket.shutdown(Shutdown::Write);
+                let _ = socket.shutdown(Shutdown::Read);
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = socket.shutdown(Shutdown::Both);
+        }
     }
 }
 
@@ -347,8 +359,6 @@ fn discover(
 
 impl Drop for Connection {
     fn drop(&mut self) {
-        if let Some(socket) = &self.socket {
-            let _ = socket.shutdown(Shutdown::Both);
-        }
+        self.close();
     }
 }
