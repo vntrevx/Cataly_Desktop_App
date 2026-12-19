@@ -179,6 +179,19 @@ if [ -n "$output" ]; then
     installed="$scratch/Install Root 한글/$bundle"
     host=$installed/cataly-host
     chat=$installed/local_chat
+    # Remember the actual verified layout without duplicating the allowlist.
+    # Unlike shasum -c, this detects extra files, links and mode changes.
+    package_state() {
+        python3 - "$installed" "$scratch/package" <<'PY'
+import pathlib, sys
+
+for root in map(pathlib.Path, sys.argv[1:]):
+    for path in sorted(root.iterdir()):
+        s = path.lstat()
+        print(ascii((path.name, s.st_dev, s.st_ino, s.st_mode, s.st_size, s.st_ctime_ns)))
+PY
+    }
+    original=$(package_state)
     offline_examples "$host"
     # Prove the independent wire harness does not silently test Cargo's
     # debug binary when asked to run the extracted release host.
@@ -312,6 +325,8 @@ if [ -n "$output" ]; then
     probe_cli probe-setup 'rpc-ui=verified setup=acknowledged prompt=not-sent shutdown=confirmed'
     # Nothing is exported until the installed host and client both passed.
     # Never replace a prior release, even if it appeared during the tests.
+    current=$(package_state)
+    [ "$current" = "$original" ] || fail 'The package or its installed files changed during verification.'
     (cd "$installed" && /usr/bin/shasum -a 256 -c SHA256SUMS)
     archive=$bundle.tar.gz
     /bin/mkdir "$output"

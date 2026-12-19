@@ -55,6 +55,8 @@ cargo fetch --locked --target "$(rustc -vV | awk '/^host:/ {print $2}')"
 
 기본 빌드 검증 후 실제 압축을 푼 호스트와 터미널 클라이언트로 IPC·복구·로컬 응답기와의 대화를 검사합니다. 모두 통과해야 새 출력 폴더에 압축 파일과 체크섬을 만듭니다. 기존 출력 경로는 덮어쓰지 않습니다. GitHub에 자동 게시하지 않습니다.
 
+[Mac 검증](https://github.com/vntrevx/Cataly_Desktop_App/actions/runs/50511118849)은 macOS 15의 Apple Silicon·Intel에서 직접 만든 압축 파일을 풀어 실행한 결과입니다. 브라우저로 다운로드한 뒤의 Gatekeeper 동작이나 다른 macOS 버전은 확인하지 않았습니다. 배포할 때는 검사한 압축 파일과 체크섬을 그대로 함께 사용하세요.
+
 ### Mac에서 프론트 개발 시작하기
 
 Apple Silicon과 Intel 모두 **Mac에서 직접** 최신 안정 Rust와 Xcode Command Line Tools로 위 명령을 실행하세요. `cargo build --workspace`는 Linux용 GTK 앱까지 포함하므로 Mac 백엔드는 `-p cataly-host`로 빌드합니다. `cataly-protocol`은 Rust 라이브러리이며 Swift 패키지나 GUI 프레임워크는 아닙니다.

@@ -232,7 +232,7 @@ def build_info(triple: str, version: str, signature: str, commit: str | None) ->
     if commit is not None:
         if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit):
             raise PackageError("GITHUB_SHA is not a lowercase commit hash")
-        lines.append(f"source-commit={commit}")
+        lines.append(f"ci-event-sha={commit}")
     return ("\n".join(lines) + "\n").encode()
 
 
@@ -370,7 +370,9 @@ def main(argv: list) -> int:
 
     files = dict(images)
     files[STDLIB_NOTICE] = stdlib.read_bytes()
-    files["BUILD"] = build_info(triple, host["version"], kinds.pop(), os.environ.get("GITHUB_SHA"))
+    # Only the CI event's SHA, not a claim about the working tree that was built.
+    event = os.environ.get("GITHUB_SHA") if os.environ.get("GITHUB_ACTIONS") == "true" else None
+    files["BUILD"] = build_info(triple, host["version"], kinds.pop(), event)
     files["THIRD-PARTY-NOTICES"] = third_party_notices(metadata, built, triple)
     for name in ("BUILD", "THIRD-PARTY-NOTICES"):
         check_paths(files[name], mapping, name)
