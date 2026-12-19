@@ -264,7 +264,7 @@ if [ -n "$feature" ]; then
         tests::macos_probe_cli_reports_rpc_and_shutdown_stages_without_engine_output \
         tests::macos_natives_sidecar_follows_build_opt_in \
         tests::macos_sessions_and_workspace_use_confined_peers \
-        tests::macos_ready_sessions_are_reaped_on_control_eof \
+        tests::macos_host_exits_cleanly_on_control_eof_with_ready_sessions \
         tests::macos_workspace_rejects_inherited_fd_without_losing_project_or_control \
         tests::macos_session_roles_reject_missing_engine_and_excess_capacity \
         probe::memory::darwin::tests::native_memory_sample_is_available

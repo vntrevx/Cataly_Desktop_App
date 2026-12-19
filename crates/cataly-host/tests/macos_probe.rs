@@ -735,10 +735,11 @@ mod tests {
     }
 
     #[test]
-    fn macos_ready_sessions_are_reaped_on_control_eof() {
+    fn macos_host_exits_cleanly_on_control_eof_with_ready_sessions() {
         let dir = tempfile::tempdir_in("/private/tmp").unwrap();
         // This peer expects only the initial get_state and then engine stdin EOF.
         let engine = compile_peer(dir.path(), "check-peer");
+        let project = create_project(dir.path());
         for (launch, role) in session_launches(&engine) {
             with_session_host(launch, role, |call, hints| {
                 assert!(snapshot(call(Request::WatchSessions)).is_empty());
@@ -756,6 +757,7 @@ mod tests {
                 // Leave both workers live; with_session_host closes the
                 // controller sockets and requires a bounded clean host exit.
             });
+            assert_project_unchanged(&project);
         }
     }
 

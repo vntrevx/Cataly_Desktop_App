@@ -546,7 +546,9 @@ fn macos_accepts_system_paths_but_not_links_or_writable_ancestors() {
     fs::create_dir(&private).unwrap();
     fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).unwrap();
     let host = private.join("host");
-    fs::copy(test_host().as_ref(), &host).unwrap();
+    // Copy the bytes. An APFS clone could touch the metadata of an installed
+    // source that the package gate compares after these tests.
+    fs::write(&host, fs::read(test_host().as_ref()).unwrap()).unwrap();
     fs::set_permissions(&host, fs::Permissions::from_mode(0o700)).unwrap();
     let mut trusted = HostLaunch::Files.spawn(&host).unwrap();
     assert_eq!(
