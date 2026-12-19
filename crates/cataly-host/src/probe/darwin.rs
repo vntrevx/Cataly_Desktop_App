@@ -184,6 +184,39 @@ fn confined(
     home: &Path,
     natives: Option<&Path>,
 ) -> tokio::process::Command {
+    let mut command = bindings(host, engine, home, natives);
+    command.arg("-p").arg(PROFILE).arg(host);
+    command
+}
+
+#[cfg(test)]
+fn relay_command(
+    host: &Path,
+    engine: &Path,
+    home: &Path,
+    natives: Option<&Path>,
+    port: u16,
+) -> tokio::process::Command {
+    const LOCAL: &str = concat!(
+        include_str!("darwin.sb"),
+        "\n(allow network-outbound (remote tcp (param \"RELAY\")))\n"
+    );
+    let mut command = bindings(host, engine, home, natives);
+    command
+        .arg("-D")
+        .arg(format!("RELAY=localhost:{port}"))
+        .arg("-p")
+        .arg(LOCAL)
+        .arg(host);
+    command
+}
+
+fn bindings(
+    host: &Path,
+    engine: &Path,
+    home: &Path,
+    natives: Option<&Path>,
+) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(SANDBOX_EXEC);
     command
         .env_clear()
@@ -195,10 +228,7 @@ fn confined(
         .arg("-D")
         .arg(param("NATIVES", natives.unwrap_or(engine)))
         .arg("-D")
-        .arg(param("HOST", host))
-        .arg("-p")
-        .arg(PROFILE)
-        .arg(host);
+        .arg(param("HOST", host));
     #[cfg(feature = "macos-bundled-omp")]
     if natives.is_some() {
         command.env(BOUND, "1");
@@ -363,6 +393,25 @@ mod tests {
 
     #[test]
     fn profile_refuses_network_fork_and_outside_files_in_a_real_child() {
+        exercise_profile(None);
+    }
+
+    #[test]
+    fn only_the_private_loopback_relay_is_reachable() {
+        let relay = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = relay.local_addr().unwrap().port();
+        let v6 = TcpListener::bind((Ipv6Addr::LOCALHOST, port)).unwrap();
+        let other = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        exercise_profile(Some((port, other.local_addr().unwrap().port())));
+        relay.set_nonblocking(true).unwrap();
+        assert!(relay.accept().unwrap().1.ip().is_loopback());
+        for listener in [other, v6] {
+            listener.set_nonblocking(true).unwrap();
+            assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+        }
+    }
+
+    fn exercise_profile(ports: Option<(u16, u16)>) {
         let home = private();
         let sibling = private();
         let sample = sibling.path().join("outside");
@@ -370,7 +419,17 @@ mod tests {
         assert_eq!(fs::read(&sample).unwrap(), b"synthetic");
         let host = fs::canonicalize(std::env::current_exe().unwrap()).unwrap();
         let (_, module) = module_path!().split_once("::").unwrap();
-        let output = confined(&host, Path::new("/usr/bin/true"), home.path(), None)
+        let engine = Path::new("/usr/bin/true");
+        let launch = if let Some((port, other)) = ports {
+            let mut command = relay_command(&host, engine, home.path(), None, port);
+            command
+                .env("CATALY_TEST_PORT", port.to_string())
+                .env("CATALY_TEST_OTHER", other.to_string());
+            command
+        } else {
+            confined(&host, engine, home.path(), None)
+        };
+        let output = launch
             .into_std()
             .arg("--exact")
             .arg(format!("{module}::inside"))
@@ -420,6 +479,29 @@ mod tests {
         let natives = bind(Path::new("/usr/bin/true"), &home).expect("revalidate confined engine");
         assert!(natives.is_none());
         confinement(&home, &executable).unwrap();
+        if let Ok(port) = std::env::var("CATALY_TEST_PORT") {
+            let port: u16 = port.parse().unwrap();
+            let other: u16 = std::env::var("CATALY_TEST_OTHER").unwrap().parse().unwrap();
+            let timeout = std::time::Duration::from_secs(1);
+            TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, port).into(), timeout)
+                .expect("connect to the relay");
+            for addr in [
+                (Ipv4Addr::LOCALHOST, other).into(),
+                (Ipv4Addr::new(127, 0, 0, 2), port).into(),
+                (Ipv6Addr::LOCALHOST, port).into(),
+            ] {
+                refused(
+                    TcpStream::connect_timeout(&addr, timeout),
+                    &format!("unapproved endpoint {addr}"),
+                )
+                .unwrap();
+            }
+            refused(
+                UdpSocket::bind((Ipv4Addr::LOCALHOST, port)),
+                "UDP on relay port",
+            )
+            .unwrap();
+        }
         // A readable root descriptor must not grant access to its children.
         use rustix::fs::{Mode, OFlags, openat};
         let root = File::open("/").unwrap();
