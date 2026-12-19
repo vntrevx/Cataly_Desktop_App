@@ -226,11 +226,18 @@ impl Stamp {
 #[derive(Default)]
 pub(super) struct History {
     stamps: Vec<Stamp>,
+    /// A resume's relayed system prompt: SHA-256 of its JSON-decoded text.
+    system: Option<[u8; 32]>,
 }
 
 impl History {
     pub(super) fn answered(&mut self, text: &str) {
         self.stamps.push(Stamp::new(text));
+    }
+
+    /// The system prompt a validated resume request actually carried.
+    pub(super) fn system(&self) -> Option<[u8; 32]> {
+        self.system
     }
 
     fn check(&self, messages: &[&RawValue]) -> Result<(), Failure> {
@@ -249,6 +256,28 @@ impl History {
             }
         }
         Ok(())
+    }
+}
+
+/// SHA-256 of a JSON string's decoded text. The decoder lends the text to
+/// the visitor; it is neither copied nor retained here.
+struct TextDigest([u8; 32]);
+
+impl<'de> Deserialize<'de> for TextDigest {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Text;
+        impl serde::de::Visitor<'_> for Text {
+            type Value = TextDigest;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("system text")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<TextDigest, E> {
+                Ok(TextDigest(cataly_protocol::review_digest(text.as_bytes())))
+            }
+        }
+        d.deserialize_str(Text)
     }
 }
 
@@ -325,7 +354,14 @@ pub(super) fn validate(
         return Err(Failure::Denied);
     }
     if let Operation::Resume(source) = mode {
-        return resume(messages, source, text, workspace);
+        resume(messages, source, text, workspace)?;
+        // Evidence for a head OMP may append with a regenerated prompt.
+        if let Some(history) = history {
+            let TextDigest(system) =
+                serde_json::from_str(system.content.get()).map_err(|_| Failure::Protocol)?;
+            history.system = Some(system);
+        }
+        return Ok(());
     }
     if messages.len() != prior.max(1) {
         return Err(Failure::Protocol);
@@ -523,6 +559,46 @@ mod tests {
 
     fn reminder_text(body: &Value) -> &str {
         body["messages"][1]["content"][0]["text"].as_str().unwrap()
+    }
+
+    #[test]
+    fn resume_records_only_the_decoded_relayed_system_prompt() {
+        let (source, mut body) = continuation(1);
+        let system = "You are\n\"trusted\" \u{e9}";
+        body["messages"][0]["content"] = json!(system);
+        let resume = |body: &Value, history: &mut super::History| {
+            validate(
+                body.to_string().as_bytes(),
+                MODEL,
+                "next",
+                Path::new("/tmp/new/workspace"),
+                Some(history),
+                Operation::Resume(&source),
+            )
+        };
+        let mut history = super::History::default();
+        resume(&body, &mut history).unwrap();
+        assert_eq!(
+            history.system(),
+            Some(cataly_protocol::review_digest(system.as_bytes()))
+        );
+        // A refused request or another mode leaves no relay evidence.
+        let mut refused = super::History::default();
+        let mut changed = body.clone();
+        changed["messages"][2]["content"] = json!("other");
+        assert!(resume(&changed, &mut refused).is_err());
+        assert_eq!(refused.system(), None);
+        let mut normal = super::History::default();
+        validate(
+            BODY.as_bytes(),
+            MODEL,
+            APPROVED,
+            Path::new(WORKSPACE),
+            Some(&mut normal),
+            Operation::Normal,
+        )
+        .unwrap();
+        assert_eq!(normal.system(), None);
     }
 
     #[test]

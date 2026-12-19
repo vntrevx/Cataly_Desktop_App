@@ -25,11 +25,21 @@
 //! the window and session ceilings, and each role's `diagnostic_policy`.
 //! A policy name describes the build, not proof of isolation or permission.
 //! Unavailable diagnostic roles and roles without a diagnostic policy report null.
+//!
+//! `capabilities --schema 3` adds `wire_tags`: an object mapping each enum
+//! reachable from `Request` to the string tags declared by its Serde decoder.
+//! These are spellings, not a per-role request matrix, a grant, or evidence
+//! of engine support. The IPC opening and frame version are unchanged.
 use cataly_protocol::{
-    HostRole, MAX_REPLY, MAX_REQUEST, MAX_REVIEW_FILES, MAX_TEXT, MAX_WINDOWS, OPENING_LIMIT,
-    SESSION_CAPACITY, TURN_LIMIT, TURN_PAGE, VERSION,
+    ContextSource, Fault, HostRole, HubArea, MAX_REPLY, MAX_REQUEST, MAX_REVIEW_FILES, MAX_TEXT,
+    MAX_WINDOWS, OPENING_LIMIT, RecordKind, Request, ReviewSide, SESSION_CAPACITY, SessionPhase,
+    TURN_LIMIT, TURN_PAGE, TextQuery, TextSource, VERSION,
 };
-use serde::Serialize;
+use serde::{
+    Deserializer, Serialize, Serializer,
+    de::{self, DeserializeOwned, Visitor},
+};
+use std::fmt;
 use std::io::{self, Write};
 use std::process::ExitCode;
 
@@ -70,6 +80,81 @@ struct Discovery {
     protocol: u16,
     limits: Limits,
     roles: [Role; 7],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wire_tags: Option<WireTags>,
+}
+
+type EnumTags = (&'static str, &'static [&'static str]);
+
+#[derive(Debug)]
+struct TagProbeError(Option<EnumTags>);
+
+impl fmt::Display for TagProbeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("expected Serde wire enum metadata")
+    }
+}
+
+impl std::error::Error for TagProbeError {}
+
+impl de::Error for TagProbeError {
+    fn custom<T: fmt::Display>(_: T) -> Self {
+        Self(None)
+    }
+}
+
+struct TagProbe;
+
+impl<'de> Deserializer<'de> for TagProbe {
+    type Error = TagProbeError;
+
+    fn deserialize_enum<V: Visitor<'de>>(
+        self,
+        name: &'static str,
+        variants: &'static [&'static str],
+        _: V,
+    ) -> Result<V::Value, Self::Error> {
+        // Externally tagged derives supply their decoder names before reading any
+        // value, including serde renames. Stop here; do not construct a request.
+        Err(TagProbeError(Some((name, variants))))
+    }
+
+    fn deserialize_any<V: Visitor<'de>>(self, _: V) -> Result<V::Value, Self::Error> {
+        Err(TagProbeError(None))
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+        bytes byte_buf option unit unit_struct newtype_struct seq tuple
+        tuple_struct map struct identifier ignored_any
+    }
+}
+
+fn enum_tags<T: DeserializeOwned, E: serde::ser::Error>() -> Result<EnumTags, E> {
+    match T::deserialize(TagProbe) {
+        Err(TagProbeError(Some(tags))) => Ok(tags),
+        _ => Err(E::custom(TagProbeError(None))),
+    }
+}
+
+struct WireTags;
+
+impl Serialize for WireTags {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        // List enum types, not variants. SessionPhase and Fault are reachable
+        // through AcknowledgeSession's SessionInfo; InWindow recurs to Request.
+        serializer.collect_map([
+            enum_tags::<Request, S::Error>()?,
+            enum_tags::<ContextSource, S::Error>()?,
+            enum_tags::<Fault, S::Error>()?,
+            enum_tags::<HubArea, S::Error>()?,
+            enum_tags::<RecordKind, S::Error>()?,
+            enum_tags::<ReviewSide, S::Error>()?,
+            enum_tags::<SessionPhase, S::Error>()?,
+            enum_tags::<TextQuery, S::Error>()?,
+            enum_tags::<TextSource, S::Error>()?,
+        ])
+    }
 }
 
 fn diagnostic_policy(wire: HostRole, supported: bool) -> Option<&'static str> {
@@ -123,9 +208,10 @@ fn role(wire: HostRole, extended: bool) -> Role {
     }
 }
 
-fn discovery(extended: bool) -> Discovery {
+fn discovery(schema: u32) -> Discovery {
+    let extended = schema >= 2;
     Discovery {
-        schema: if extended { 2 } else { 1 },
+        schema,
         protocol: VERSION,
         limits: Limits {
             request: MAX_REQUEST,
@@ -154,11 +240,12 @@ fn discovery(extended: bool) -> Discovery {
             HostRole::LocalHistory,
         ]
         .map(|wire| role(wire, extended)),
+        wire_tags: (schema == 3).then_some(WireTags),
     }
 }
 
-pub(crate) fn cli(extended: bool) -> ExitCode {
-    let mut line = match serde_json::to_vec(&discovery(extended)) {
+pub(crate) fn cli(schema: u32) -> ExitCode {
+    let mut line = match serde_json::to_vec(&discovery(schema)) {
         Ok(line) => line,
         Err(_) => return ExitCode::from(2),
     };

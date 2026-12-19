@@ -95,31 +95,45 @@ pub(super) async fn negotiate(
         return Err(Failure::Protocol);
     }
     *stage = Stage::State;
+    let filter: &[u8] = if draft {
+        b"{\"type\":\"set_event_filter\",\"id\":\"set_event_filter\",\"events\":[\"message_end\",\"tool_execution_start\",\"tool_execution_end\"],\"messageUpdates\":\"delta\"}\n"
+    } else {
+        b"{\"type\":\"set_event_filter\",\"id\":\"set_event_filter\",\"events\":[\"message_update\",\"message_end\"],\"messageUpdates\":\"delta\"}\n"
+    };
     for (id, command) in [
-        ("probe",rpc::GET_STATE),
-        ("set_auto_retry",b"{\"type\":\"set_auto_retry\",\"id\":\"set_auto_retry\",\"enabled\":false}\n"),
-        ("set_cache_warming",b"{\"type\":\"set_cache_warming\",\"id\":\"set_cache_warming\",\"mode\":\"off\"}\n"),
-        ("set_auto_compaction",b"{\"type\":\"set_auto_compaction\",\"id\":\"set_auto_compaction\",\"enabled\":false}\n"),
-        ("set_event_filter",if draft {b"{\"type\":\"set_event_filter\",\"id\":\"set_event_filter\",\"events\":[\"message_end\",\"tool_execution_start\",\"tool_execution_end\"],\"messageUpdates\":\"delta\"}\n"} else {b"{\"type\":\"set_event_filter\",\"id\":\"set_event_filter\",\"events\":[\"message_update\",\"message_end\"],\"messageUpdates\":\"delta\"}\n"}),
+        ("probe", rpc::GET_STATE),
+        ("set_auto_retry", b"{\"type\":\"set_auto_retry\",\"id\":\"set_auto_retry\",\"enabled\":false}\n"),
+        ("set_cache_warming", b"{\"type\":\"set_cache_warming\",\"id\":\"set_cache_warming\",\"mode\":\"off\"}\n"),
+        ("set_auto_compaction", b"{\"type\":\"set_auto_compaction\",\"id\":\"set_auto_compaction\",\"enabled\":false}\n"),
+        ("set_event_filter", filter),
     ] {
-        if id != "probe" {
+        let state = id == "probe";
+        if !state {
             *stage = Stage::Setup;
         }
         stdin.write_all(command).await.map_err(|_| Failure::Io)?;
         loop {
-            if Instant::now() >= deadline { return Err(Failure::Deadline); }
-            line.clear();
-            if !supervise::read_frame(reader,line).await? { return Err(Failure::Protocol); }
-            // Saved sessions announce an empty advisor reset before get_state.
-            // Never discard an event carrying an amount or any extra fields.
-            if route.history.is_some() && id=="probe" && line.as_slice()==b"{\"type\":\"advisor_cost_changed\"}\n" {
-                continue;
+            if Instant::now() >= deadline {
+                return Err(Failure::Deadline);
             }
-            match rpc::decode(line,session,expected()) {
+            line.clear();
+            if !supervise::read_frame(reader, line).await? {
+                return Err(Failure::Protocol);
+            }
+            let signal = if state {
+                rpc::decode(line, session, expected())
+            } else {
+                match rpc::ack(line, id, id) {
+                    Ok(rpc::Received::Response(data)) if configured(data, id, draft) => break,
+                    Ok(rpc::Received::Event(signal)) => Ok(signal),
+                    _ => return Err(Failure::Protocol),
+                }
+            };
+            match signal {
                 Ok(Signal::Ignore) => continue,
                 Ok(Signal::StorageFailed) => return Err(Failure::Storage),
-                Ok(Signal::Session) if id == "probe" => break,
-                Err(()) if id != "probe" && configured(line,id,draft) => break,
+                Ok(Signal::Session) if state => break,
+                Err(()) if state && route.history.is_some() && empty_advisor_reset(line) => continue,
                 _ => return Err(Failure::Protocol),
             }
         }
@@ -127,28 +141,20 @@ pub(super) async fn negotiate(
     Ok(())
 }
 
-fn configured(line: &[u8], id: &str, draft: bool) -> bool {
+// Saved sessions can announce an empty advisor reset before get_state.
+// Ignore JSON whitespace, never an amount, a duplicate key or another field.
+fn empty_advisor_reset(line: &[u8]) -> bool {
     #[derive(serde::Deserialize)]
-    struct Ack<'a> {
-        #[serde(rename = "type")]
-        kind: &'a str,
-        command: &'a str,
-        id: &'a str,
-        success: bool,
-        #[serde(borrow)]
-        data: Option<&'a serde_json::value::RawValue>,
+    #[serde(deny_unknown_fields)]
+    struct Reset<'a> {
+        r#type: &'a str,
     }
-    let Ok(ack) = serde_json::from_slice::<Ack>(line) else {
-        return false;
-    };
-    if !line.starts_with(b"{")
-        || ack.kind != "response"
-        || !ack.success
-        || ack.id != id
-        || ack.command != id
-    {
-        return false;
-    }
+    line.trim_ascii_start().starts_with(b"{")
+        && serde_json::from_slice::<Reset>(line)
+            .is_ok_and(|event| event.r#type == "advisor_cost_changed")
+}
+
+fn configured(data: Option<&serde_json::value::RawValue>, id: &str, draft: bool) -> bool {
     #[derive(serde::Deserialize)]
     struct Warming<'a> {
         mode: &'a str,
@@ -161,9 +167,9 @@ fn configured(line: &[u8], id: &str, draft: bool) -> bool {
         message_updates: &'a str,
     }
     if matches!(id, "set_auto_retry" | "set_auto_compaction") {
-        return ack.data.is_none();
+        return data.is_none();
     }
-    let Some(data) = ack.data.map(|d| d.get()).filter(|s| s.starts_with('{')) else {
+    let Some(data) = data.map(|d| d.get()).filter(|s| s.starts_with('{')) else {
         return false;
     };
     match id {
@@ -172,11 +178,14 @@ fn configured(line: &[u8], id: &str, draft: bool) -> bool {
             d.message_updates == "delta"
                 && if draft {
                     serde_json::from_str::<[&str; 3]>(d.events.get()).is_ok_and(|v| {
-                        v == ["message_end", "tool_execution_start", "tool_execution_end"]
+                        // This is a subscription set, not a delivery sequence.
+                        ["message_end", "tool_execution_start", "tool_execution_end"]
+                            .iter()
+                            .all(|event| v.contains(event))
                     })
                 } else {
                     serde_json::from_str::<[&str; 2]>(d.events.get())
-                        .is_ok_and(|v| v == ["message_update", "message_end"])
+                        .is_ok_and(|v| v.contains(&"message_update") && v.contains(&"message_end"))
                 }
         }),
         _ => false,
@@ -304,4 +313,45 @@ async fn exchange(
         }
     }
     supervise::wait_success(child, deadline).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reset_must_be_empty_regardless_of_formatting() {
+        assert!(empty_advisor_reset(
+            b" { \"type\" : \"advisor_cost_changed\" }\r\n"
+        ));
+        for json in [
+            r#"{"type":"advisor_cost_changed","cost":0}"#,
+            r#"{"type":"advisor_cost_changed","type":"advisor_cost_changed"}"#,
+            r#"["advisor_cost_changed"]"#,
+            r#"{"type":"session_settled"}"#,
+        ] {
+            assert!(!empty_advisor_reset(json.as_bytes()));
+        }
+    }
+
+    #[test]
+    fn subscriptions_accept_permutations_but_not_replacements() {
+        let ack = |events: &[&str], draft| {
+            let data = json!({"messageUpdates":"delta","events":events}).to_string();
+            configured(
+                Some(serde_json::from_str(&data).unwrap()),
+                "set_event_filter",
+                draft,
+            )
+        };
+        let draft = ["tool_execution_end", "message_end", "tool_execution_start"];
+        assert!(ack(&draft, true));
+        assert!(!ack(&draft, false));
+        assert!(!ack(
+            &["message_end", "tool_execution_end", "tool_execution_end"],
+            true
+        ));
+        assert!(!ack(&["message_end", "message_end"], false));
+        assert!(!ack(&["message_end", "message_update", "extra"], false));
+    }
 }

@@ -200,10 +200,37 @@ fn inherited_descriptor_does_not_extend_a_completed_or_abandoned_lease() {
 }
 
 pub(in crate::probe) fn read(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
-    let (dir, _, name) = pin(path)?;
-    let (buf, st) = read_at(&dir, name, limit)?;
-    check_name(path, &st)?;
-    Ok(buf)
+    inspect_path(path, limit, ErrorKind::InvalidData, |input| input.bytes()).map(|(buf, _)| buf)
+}
+
+/// Recheck the approved bytes under the same lock and name checks as `read`.
+#[cfg(target_os = "linux")]
+pub(in crate::probe) fn matches(path: &Path, limit: usize, digest: &[u8; 32]) -> io::Result<bool> {
+    inspect_path(path, limit, ErrorKind::InvalidData, |mut input| {
+        input.matches(digest)
+    })
+    .map(|(same, _)| same)
+}
+
+/// The engine's retained output already holds the prefix. Compare it byte for
+/// byte with the locked original. Check the receipt at the prefix boundary,
+/// then finish the same hash for the full record.
+#[cfg(target_os = "linux")]
+pub(in crate::probe) fn verified_suffix<'a>(
+    path: &Path,
+    bytes: &'a [u8],
+    digest: &[u8; 32],
+) -> io::Result<(&'a [u8], [u8; 32])> {
+    let mut hash = cataly_protocol::ReviewDigest::default();
+    let (suffix, _) = inspect_path(path, bytes.len(), ErrorKind::InvalidData, |input| {
+        let (prefix, suffix) = bytes.split_at(input.size);
+        crate::project::verify_bytes(input.file, prefix).map_err(|_| ErrorKind::InvalidData)?;
+        if hash.extend(prefix) != *digest {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        Ok(suffix)
+    })?;
+    Ok((suffix, hash.extend(suffix)))
 }
 
 /// A locked, size-checked input. Never share the descriptor with a client or
@@ -247,8 +274,17 @@ pub(in crate::probe) fn read_input<T>(
     limit: usize,
     inspect: impl FnOnce(Input<'_>) -> io::Result<T>,
 ) -> io::Result<(T, Stat)> {
+    inspect_path(path, limit, ErrorKind::FileTooLarge, inspect)
+}
+
+fn inspect_path<T>(
+    path: &Path,
+    limit: usize,
+    oversized: ErrorKind,
+    inspect: impl FnOnce(Input<'_>) -> io::Result<T>,
+) -> io::Result<(T, Stat)> {
     let (dir, _, name) = pin(path)?;
-    let (value, st) = inspect_at(&dir, name, limit, ErrorKind::FileTooLarge, inspect)?;
+    let (value, st) = inspect_at(&dir, name, limit, oversized, inspect)?;
     check_name(path, &st)?;
     Ok((value, st))
 }
@@ -311,6 +347,36 @@ fn inspect_at<T>(
         return Err(ErrorKind::InvalidData.into());
     }
     Ok((value, st))
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn locked_source_must_match_both_the_receipt_and_the_extended_archive() {
+    use cataly_protocol::review_digest;
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let path = dir.path().join("original.jsonl");
+    let mut bytes = vec![b'a'; 65_537];
+    let len = bytes.len();
+    let digest = review_digest(&bytes);
+    let locked = create(&path, &bytes).unwrap();
+    bytes.extend_from_slice(b"next");
+    assert!(matches(&path, len, &digest).is_err());
+    assert!(verified_suffix(&path, &bytes, &digest).is_err());
+    drop(locked);
+    assert!(matches(&path, len, &digest).unwrap());
+    let (suffix, full_digest) = verified_suffix(&path, &bytes, &digest).unwrap();
+    assert_eq!(suffix, b"next");
+    assert_eq!(full_digest, review_digest(&bytes));
+    assert!(verified_suffix(&path, &bytes[..len - 1], &digest).is_err());
+
+    bytes[len - 1] = b'b';
+    assert!(verified_suffix(&path, &bytes, &digest).is_err());
+    fs::write(&path, &bytes[..len]).unwrap();
+    assert!(!matches(&path, len, &digest).unwrap());
+    assert!(verified_suffix(&path, &bytes, &digest).is_err());
 }
 
 #[cfg(target_os = "macos")]

@@ -1,6 +1,6 @@
 use std::cell::Cell;
-use std::io::{self, Write};
 
+#[cfg(test)]
 use cataly_protocol::MAX_TEXT;
 use serde::Serialize;
 use serde::ser::{Error as _, SerializeSeq, Serializer};
@@ -8,24 +8,6 @@ use serde::ser::{Error as _, SerializeSeq, Serializer};
 use super::Fault;
 
 const MAX_INSTRUCTION: usize = 4096;
-
-// Bounded sink: rejects any write that would push the encoded total past MAX_TEXT.
-struct Bounded {
-    buf: Vec<u8>,
-}
-
-impl Write for Bounded {
-    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
-        if b.len() > MAX_TEXT - self.buf.len() {
-            return Err(io::Error::other("review bundle exceeds MAX_TEXT"));
-        }
-        self.buf.extend_from_slice(b);
-        Ok(b.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
 
 #[derive(Serialize)]
 struct Doc<'d, T> {
@@ -90,7 +72,7 @@ pub(super) fn encode<'a>(
         instruction,
         untrusted: &items,
     };
-    serialize(&doc).map_err(|fault| items.fault.take().unwrap_or(fault))
+    crate::payload::json(&doc).map_err(|fault| items.fault.take().unwrap_or(fault))
 }
 
 pub(super) fn validate(instruction: &str) -> Result<(), Fault> {
@@ -101,12 +83,6 @@ pub(super) fn validate(instruction: &str) -> Result<(), Fault> {
         return Err(Fault::InvalidPath);
     }
     Ok(())
-}
-
-pub(super) fn serialize(doc: &impl Serialize) -> Result<String, Fault> {
-    let mut sink = Bounded { buf: Vec::new() };
-    serde_json::to_writer(&mut sink, doc).map_err(|_| Fault::TooLarge)?;
-    Ok(String::from_utf8(sink.buf).expect("serde_json emits UTF-8"))
 }
 
 #[cfg(test)]

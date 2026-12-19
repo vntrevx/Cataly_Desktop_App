@@ -52,6 +52,22 @@ enum Operation<'a> {
     Resume(&'a history::Continuation),
 }
 
+/// The entry a live resume proved OMP appended to its staged copy before the
+/// prompt: a fresh child of the durable tip, under an opaque runtime label.
+/// The retained archive must continue from exactly this activation.
+#[derive(Debug, PartialEq, Eq)]
+struct Activation {
+    id: [u8; 8],
+    version: String,
+}
+
+/// Live evidence binding a resumed archive: the preflight's activation and
+/// the SHA-256 of the system prompt the relay actually forwarded, if any.
+struct Resumed<'a> {
+    activation: &'a Activation,
+    system: Option<[u8; 32]>,
+}
+
 const MARKER: &[u8] = b"local-confined\n";
 const START: Duration = Duration::from_secs(12);
 const TURN: Duration = Duration::from_secs(120);
@@ -326,9 +342,9 @@ impl Target {
                     _ = grant.revoked() => return Err(Failure::Cancellation),
                     result = timeout(START + TURN, turn) => result.map_err(|_| Failure::Deadline)??,
                 };
-                if let (Some(dir), Some((job, pending))) = (&self.archive, grant.live) {
+                if let (Some(dir), Some(live)) = (&self.archive, grant.live) {
                     grant.check_policy()?;
-                    worker.retain(dir, job, pending, session, grant.digest, &answer);
+                    worker.retain(dir, live, session, grant.digest, &answer, None);
                 }
                 Ok(answer)
             },
@@ -460,19 +476,24 @@ struct Worker<'a> {
 
 impl Worker<'_> {
     // Only after the single OMP writer exits; isolate verification and fsync
-    // from other sessions sharing the same small runtime.
+    // from other sessions sharing the same small runtime. A resume retains
+    // nothing without the live evidence it observed.
     fn retain(
         &self,
         dir: &Path,
-        job: &desk::Job,
-        pending: &super::receipt::Pending,
+        (job, pending): (&desk::Job, &super::receipt::Pending),
         session: &str,
         digest: [u8; 32],
         answer: &str,
+        resumed: Option<Resumed<'_>>,
     ) {
         job.retained(tokio::task::block_in_place(|| {
             pending.check().and_then(|()| match self.operation {
-                Operation::Resume(plan) => plan.save(self.home, dir, session, digest, answer),
+                Operation::Resume(plan) => {
+                    let resumed =
+                        resumed.ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
+                    plan.save(self.home, dir, session, digest, answer, &resumed)
+                }
                 _ => history::save(self.home, dir, session, digest, answer),
             })
         }));
@@ -686,7 +707,7 @@ async fn exchange(
     permit: OwnedSemaphorePermit,
 ) -> Result<String, Failure> {
     let mut pipes = Pipes::take(child)?;
-    pipes.configure(session, route, permit).await?;
+    pipes.configure(session, route, None, permit).await?;
     pipes
         .prompt(
             Completion::Review(child),
@@ -722,9 +743,22 @@ impl Pipes {
         &mut self,
         session: &str,
         route: rpc::LocalRoute<'_>,
+        resume: Option<&history::Continuation>,
         _permit: OwnedSemaphorePermit,
-    ) -> Result<(), Failure> {
-        let deadline = tokio::time::Instant::now() + START;
+    ) -> Result<Option<Activation>, Failure> {
+        self.start(session, route, resume, tokio::time::Instant::now() + START)
+            .await
+    }
+
+    /// Setup and, for a live resume only, its activation preflight share one
+    /// absolute deadline that ends before any prompt can be written.
+    async fn start(
+        &mut self,
+        session: &str,
+        route: rpc::LocalRoute<'_>,
+        resume: Option<&history::Continuation>,
+        deadline: tokio::time::Instant,
+    ) -> Result<Option<Activation>, Failure> {
         tokio::time::timeout_at(deadline, async {
             supervise::expect_marker(&mut self.reader, MARKER).await?;
             setup::negotiate(
@@ -736,10 +770,58 @@ impl Pipes {
                 deadline,
                 &mut Stage::Ready,
             )
-            .await
+            .await?;
+            match resume {
+                Some(plan) => self.activation(plan, deadline).await.map(Some),
+                None => Ok(None),
+            }
         })
         .await
         .map_err(|_| Failure::Deadline)?
+    }
+
+    /// One public get_entries since the original durable tip. Loading the
+    /// staged copy must have appended exactly one fresh activation, which is
+    /// also OMP's leaf. Any other reply, a failure or silence ends the turn
+    /// unsent; nothing is retried and no file is read while OMP can write.
+    async fn activation(
+        &mut self,
+        plan: &history::Continuation,
+        deadline: tokio::time::Instant,
+    ) -> Result<Activation, Failure> {
+        let tip = plan.tip().map_err(|_| Failure::Protocol)?;
+        self.line.clear();
+        writeln!(
+            self.line,
+            "{{\"type\":\"get_entries\",\"id\":\"{}\",\"since\":\"{tip}\"}}",
+            rpc::ENTRIES
+        )
+        .map_err(|_| Failure::Io)?;
+        self.stdin
+            .as_mut()
+            .ok_or(Failure::Spawn)?
+            .write_all(&self.line)
+            .await
+            .map_err(|_| Failure::Io)?;
+        loop {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(Failure::Deadline);
+            }
+            self.line.clear();
+            if !supervise::read_frame(&mut self.reader, &mut self.line).await? {
+                return Err(Failure::Protocol);
+            }
+            match rpc::entries(&self.line) {
+                Ok(rpc::Received::Event(rpc::Signal::Ignore)) => {}
+                Ok(rpc::Received::Event(rpc::Signal::StorageFailed)) => {
+                    return Err(Failure::Storage);
+                }
+                Ok(rpc::Received::Response((entry, leaf))) => {
+                    return plan.activation(entry, leaf).map_err(|_| Failure::Protocol);
+                }
+                _ => return Err(Failure::Protocol),
+            }
+        }
     }
 
     async fn send_prompt(

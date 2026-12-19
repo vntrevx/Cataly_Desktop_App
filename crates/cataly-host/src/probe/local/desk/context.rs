@@ -1,9 +1,11 @@
 //! Only the new instruction is authoritative. Encode source text as data in
 //! one user message, never as OMP commands, settings or live conversation roles.
 use crate::probe::local::history;
-use cataly_protocol::{self as wire, ContextSource, Fault};
+#[cfg(test)]
+use cataly_protocol as wire;
+use cataly_protocol::{ContextSource, Fault};
 use serde::{Serialize, Serializer};
-use std::{io, path::Path};
+use std::path::Path;
 
 #[derive(Serialize)]
 struct Prompt<'a> {
@@ -46,38 +48,11 @@ impl Serialize for Messages<'_> {
     }
 }
 
-// Enforce the approval limit during escaping, not after allocating a full
-// serialization of a potentially much larger imported transcript.
-struct Bounded(Vec<u8>);
-
-impl io::Write for Bounded {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let len = self.0.len();
-        if bytes.len() > wire::MAX_TEXT - len {
-            return Err(io::ErrorKind::FileTooLarge.into());
-        }
-        let needed = len + bytes.len();
-        if needed > self.0.capacity() {
-            self.0
-                .reserve_exact(needed.max(256).next_power_of_two() - len);
-        }
-        self.0.extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
 fn encode(instruction: &str, untrusted_data: Data<'_>) -> Result<String, Fault> {
-    let prompt = Prompt {
+    crate::payload::json(&Prompt {
         instruction,
         untrusted_data,
-    };
-    let mut output = Bounded(Vec::new());
-    serde_json::to_writer(&mut output, &prompt).map_err(|_| Fault::TooLarge)?;
-    String::from_utf8(output.0).map_err(|_| Fault::Protocol)
+    })
 }
 
 fn branch<'a>(path: &str, leaf: &'a str, digest: &[u8; 32]) -> Result<history::Source<'a>, Fault> {
@@ -91,7 +66,9 @@ fn branch<'a>(path: &str, leaf: &'a str, digest: &[u8; 32]) -> Result<history::S
 
 pub(super) fn verify_branch(source: &ContextSource) -> Result<(), Fault> {
     if let ContextSource::Branch { path, leaf, digest } = source {
-        branch(path, leaf, digest)?;
+        let path = Path::new(path);
+        history::Source::verify_context(path, leaf, digest)?;
+        super::journal::check_archive(path, *digest)?;
     }
     Ok(())
 }

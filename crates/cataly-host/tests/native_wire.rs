@@ -385,6 +385,20 @@ fn review_v2_native_client() {
 }
 
 #[test]
+fn edit_input_v2_native_client() {
+    let fixture = include_str!("fixtures/edit-input-v2.jsonl");
+    let check = |role: &str, fixture: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::write(root.join("note.txt"), "한글\r\n").unwrap();
+        replay_steps(role, &root, fixture, Some(&dir));
+    };
+    check("files", fixture);
+    #[cfg(any(target_os = "linux", feature = "macos-probe"))]
+    check("workspace", &fixture.replace("\"Files\"", "\"Workspace\""));
+}
+
+#[test]
 fn file_comparison_v2_native_client() {
     let fixture = include_str!("fixtures/file-comparison-v2.jsonl");
     let check = |role: &str, fixture: &str| {

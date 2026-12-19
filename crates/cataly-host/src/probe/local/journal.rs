@@ -471,8 +471,12 @@ pub(crate) fn inspect(path: &Path) -> io::Result<bool> {
 mod tests {
     use super::*;
     #[cfg(target_os = "linux")]
+    use crate::probe::local::{Activation, Resumed};
+    #[cfg(target_os = "linux")]
     use history::Continuation;
-    use serde_json::json;
+    #[cfg(target_os = "linux")]
+    use serde_json::value::RawValue;
+    use serde_json::{Value, json};
     #[cfg(target_os = "linux")]
     use std::{fs, os::unix::fs::PermissionsExt};
 
@@ -482,6 +486,36 @@ mod tests {
     const THIRD: &str = "a959ef8a-d686-4f85-ab9c-377dc0afe331";
     const MODEL: &str = "test-local";
     const CWD: &str = "/tmp/cataly-probe-test/workspace";
+
+    /// A committed head under runtime `version` for `prompt`.
+    fn head_row(version: &str, prompt: [&str; 2]) -> Value {
+        let key = format!("cataly-local\0{MODEL}\0");
+        json!({"type":"custom","customType":"committed-head","data":{
+            "version":version,"modelKey":key,"parameterHashes":{},"systemPrompt":prompt,
+            "wire":{"modelKey":key,"tools":[],"standby":[],"dialect":"glm","intentTracing":false,"pruned":false}
+        },"runtime":{"version":version},"timestamp":"t"})
+    }
+
+    #[cfg(target_os = "linux")]
+    fn entries(rows: &str) -> Vec<Value> {
+        rows.lines()
+            .map(|row| serde_json::from_str(row).unwrap())
+            .collect()
+    }
+
+    /// Renumbers `rows` to extend the chain whose last entry ID is `last`.
+    #[cfg(target_os = "linux")]
+    fn chained(rows: Vec<Value>, last: usize) -> String {
+        rows.into_iter()
+            .enumerate()
+            .map(|(offset, mut row)| {
+                let id = last + 1 + offset;
+                row["id"] = json!(format!("{id:08x}"));
+                row["parentId"] = json!(format!("{:08x}", id - 1));
+                format!("{row}\n")
+            })
+            .collect()
+    }
 
     // Synthetic schema examples, independent of any user's OMP data.
     fn turn(index: usize, question: &str, answer: &str) -> String {
@@ -500,12 +534,13 @@ mod tests {
                 "conversation":"user:42:user","turn":"user:42:user","firstTurn":"abcde01234567890",
                 "placement":"prefix","reminder":format!("<system-reminder>\nToday: 2026-01-01; current working directory: '{CWD}'. Do not repeat this information in your reply.\n</system-reminder>")
             }}));
-            let key = format!("cataly-local\0{MODEL}\0");
-            rows.push(json!({"type":"custom","customType":"committed-head","data":{
-                "version":"19.8.1","modelKey":key,"parameterHashes":{},
-                "systemPrompt":["You are omp's trusted coding assistant.","<project-context>test</project-context>"],
-                "wire":{"modelKey":key,"tools":[],"standby":[],"dialect":"glm","intentTracing":false,"pruned":false}
-            }}));
+            rows.push(head_row(
+                "19.8.1",
+                [
+                    "You are omp's trusted coding assistant.",
+                    "<project-context>test</project-context>",
+                ],
+            ));
         }
         if index != 0 {
             rows.push(json!({"type":"custom","customType":"date-cwd-reminder","data":{
@@ -602,6 +637,18 @@ mod tests {
         (dir, target)
     }
 
+    /// The live preflight for `appended`: OMP reports its first entry as the
+    /// leaf of the staged copy.
+    #[cfg(target_os = "linux")]
+    fn observed(plan: &Continuation, appended: &str) -> Result<Activation, Fault> {
+        let line = appended.lines().next().unwrap();
+        let row: serde_json::Value = serde_json::from_str(line).unwrap();
+        plan.activation(
+            serde_json::from_str(line).unwrap(),
+            row["id"].as_str().unwrap(),
+        )
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn continuations_keep_the_engine_id_and_certify_each_new_pair() {
@@ -638,21 +685,46 @@ mod tests {
             assert_eq!(fs::read_to_string(&staged).unwrap(), original);
             let appended =
                 turn(index, q, a).replace(CWD, home.path().join("workspace").to_str().unwrap());
+            let live = observed(&plan, &appended).unwrap();
+            // No new head here: none needs relay evidence.
+            let save = |answer: &str, bundle: [u8; 32], activation: &Activation| {
+                let resumed = Resumed {
+                    activation,
+                    system: None,
+                };
+                plan.save(home.path(), records, next, bundle, answer, &resumed)
+            };
             fs::write(
                 &staged,
                 format!("{}{appended}", original.replace("\"a\"", "\"x\"")),
             )
             .unwrap();
-            assert!(plan.save(home.path(), records, next, bundle, a).is_err());
+            assert!(save(a, bundle, &live).is_err());
             fs::write(&staged, format!("{original}{}", appended.trim_end())).unwrap();
-            assert!(plan.save(home.path(), records, next, bundle, a).is_err());
+            assert!(save(a, bundle, &live).is_err());
+            // The runtime label may change only at the new activation.
+            let (head, exit) = appended.trim_end().rsplit_once('\n').unwrap();
+            let runtime = format!(r#"{{"version":"{}"}}"#, live.version);
+            let drifted = exit.replace(&runtime, r#"{"version":"drift"}"#);
+            assert_ne!(drifted, exit);
+            fs::write(&staged, format!("{original}{head}\n{drifted}\n")).unwrap();
+            assert!(save(a, bundle, &live).is_err());
             fs::write(&staged, format!("{original}{appended}")).unwrap();
-            assert!(
-                plan.save(home.path(), records, next, bundle, "foreign")
-                    .is_err()
-            );
-            assert!(plan.save(home.path(), records, next, [0; 32], a).is_err());
-            let digest = plan.save(home.path(), records, next, bundle, a).unwrap();
+            assert!(save("foreign", bundle, &live).is_err());
+            assert!(save(a, [0; 32], &live).is_err());
+            // A valid archive is still refused unless it continues from the
+            // exact activation, ID and runtime label, seen before the prompt.
+            let other_id = Activation {
+                id: *b"0000ffff",
+                version: live.version.clone(),
+            };
+            let other_runtime = Activation {
+                id: live.id,
+                version: "19.8.9".into(),
+            };
+            assert!(save(a, bundle, &other_id).is_err());
+            assert!(save(a, bundle, &other_runtime).is_err());
+            let digest = save(a, bundle, &live).unwrap();
             finish(pending, next, true, None, Some(digest), false, None).unwrap();
             let prior = records.join(format!("{parent}.jsonl"));
             assert_eq!(fs::read_to_string(prior).unwrap(), original);
@@ -811,15 +883,37 @@ mod tests {
         fs::write(&receipt, format!("{}\n", header.lines().next().unwrap())).unwrap();
         assert_eq!(plan.verify(records), Err(Fault::Busy));
 
+        // The runtime label is opaque: newer, older or prerelease releases
+        // are compatible when one well-formed label covers the activation.
+        let longest = "x".repeat(64);
+        for label in [
+            "19.8.4",
+            "19.8.3-rc.1",
+            "19.7.0",
+            "20.0.0+build.7",
+            longest.as_str(),
+        ] {
+            let (dir, _) = seed(&bytes.replace("19.8.1", label));
+            let plan = Continuation::load(dir.path(), FIRST, 11434, MODEL);
+            assert!(plan.is_ok(), "{label}");
+        }
+
+        let overlong = "x".repeat(65);
         for bytes in [
+            // Drift within one activation, or a head under another label.
             bytes.replacen("19.8.1", "19.8.2", 1),
             bytes.replacen("19.8.1", "19.8.3", 1),
-            bytes.replace("19.8.1", "19.8.4"),
-            bytes.replace("19.8.1", "19.8.3-rc.1"),
             bytes.replace(
                 r#""version":"19.8.1","wire""#,
                 r#""version":"19.8.2","wire""#,
             ),
+            // Malformed labels, even when consistent.
+            bytes.replace("19.8.1", ""),
+            bytes.replace("19.8.1", &overlong),
+            bytes.replace("19.8.1", "19.8 1"),
+            bytes.replace("19.8.1", "19.8.１"),
+            bytes.replace("19.8.1", r"19.8.\u0031"),
+            bytes.replace("\"19.8.1\"", "19"),
         ] {
             let (dir, _) = seed(&bytes);
             assert!(Continuation::load(dir.path(), FIRST, 11434, MODEL).is_err());
@@ -849,6 +943,223 @@ mod tests {
                 "{new}"
             );
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn live_activation_is_one_fresh_child_of_the_durable_tip() {
+        // Isolated OMP 19.8.4: the entry get_entries reported after get_state.
+        const OBSERVED: &str = r#"{"type":"custom","customType":"session_activation","id":"8067f379","parentId":"00000007","timestamp":"2026-12-19T09:38:44.476Z","runtime":{"version":"19.8.4"}}"#;
+        let (dir, _) = seed(&turn(0, "q", "a"));
+        let plan = Continuation::load(dir.path(), FIRST, 11434, MODEL).unwrap();
+        assert_eq!(plan.tip(), Ok("00000007"));
+        let check = |entry: &str, leaf: &str| {
+            plan.activation(serde_json::from_str::<&RawValue>(entry).unwrap(), leaf)
+        };
+        assert_eq!(
+            check(OBSERVED, "8067f379"),
+            Ok(Activation {
+                id: *b"8067f379",
+                version: "19.8.4".into()
+            })
+        );
+        let label = |version: &str| {
+            OBSERVED.replace(r#""version":"19.8.4""#, &format!(r#""version":{version}"#))
+        };
+        let longest = format!("\"{}\"", "x".repeat(64));
+        for version in [r#""19.7.0""#, r#""20.0.0-rc.1+build.7""#, longest.as_str()] {
+            let observed = check(&label(version), "8067f379").unwrap();
+            assert_eq!(format!("\"{}\"", observed.version), version);
+        }
+        let overlong = format!("\"{}\"", "x".repeat(65));
+        for version in [
+            r#""""#,
+            overlong.as_str(),
+            r#""19.8 4""#,
+            r#""19.8.４""#,
+            r#""19.8.\u0034""#,
+            r#""19\"8""#,
+            r#""19\\8""#,
+            r#""\t""#,
+            "19",
+            "null",
+        ] {
+            assert_eq!(
+                check(&label(version), "8067f379"),
+                Err(Fault::Protocol),
+                "{version}"
+            );
+        }
+        for (entry, leaf) in [
+            // OMP's leaf must be the reported entry itself.
+            (OBSERVED.to_owned(), "00000007"),
+            (OBSERVED.to_owned(), "8067f37a"),
+            // Wrong, missing or absent parent: not the durable tip.
+            (OBSERVED.replace("00000007", "00000006"), "8067f379"),
+            (OBSERVED.replace(r#""00000007""#, "null"), "8067f379"),
+            (
+                OBSERVED.replace(r#""parentId":"00000007","#, ""),
+                "8067f379",
+            ),
+            // Reused or malformed IDs.
+            (OBSERVED.replace("8067f379", "00000003"), "00000003"),
+            (OBSERVED.replace("8067f379", "00000007"), "00000007"),
+            (OBSERVED.replace("8067f379", "8067F379"), "8067F379"),
+            // Another kind of entry, or extra, duplicate or missing fields.
+            (
+                OBSERVED.replace("session_activation", "session_exit"),
+                "8067f379",
+            ),
+            (OBSERVED.replace(r#""custom""#, r#""message""#), "8067f379"),
+            (OBSERVED.replace(r#"}}"#, r#"},"data":{}}"#), "8067f379"),
+            (
+                OBSERVED.replace(r#""19.8.4"}"#, r#""19.8.4","build":"x"}"#),
+                "8067f379",
+            ),
+            (
+                OBSERVED.replace(r#""id":"8067f379""#, r#""id":"8067f379","id":"8067f379""#),
+                "8067f379",
+            ),
+            (
+                OBSERVED.replace(r#""timestamp":"2026-12-19T09:38:44.476Z","#, ""),
+                "8067f379",
+            ),
+            (format!("[{OBSERVED}]"), "8067f379"),
+        ] {
+            assert!(check(&entry, leaf).is_err(), "{entry}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn opaque_runtime_upgrade_after_a_normal_exit_is_retained() {
+        let original = turn(0, "q", "a").replace("19.8.1", "19.7.0");
+        let (dir, _) = seed(&original);
+        let records = dir.path();
+        let plan = Continuation::load(records, FIRST, 11434, MODEL).unwrap();
+        let home = tempfile::tempdir().unwrap();
+        fs::create_dir(home.path().join("history")).unwrap();
+        plan.stage(records, home.path()).unwrap();
+        let appended = turn(1, "next", "b")
+            .replace(CWD, home.path().join("workspace").to_str().unwrap())
+            .replace("19.8.2", "20.0.0-rc.1");
+        let live = observed(&plan, &appended).unwrap();
+        assert_eq!(live.version, "20.0.0-rc.1");
+        let staged = home.path().join(format!("history/cataly_{FIRST}.jsonl"));
+        fs::write(&staged, format!("{original}{appended}")).unwrap();
+        let bundle = review_digest(b"next");
+        let resumed = Resumed {
+            activation: &live,
+            system: None,
+        };
+        let digest = plan
+            .save(home.path(), records, SECOND, bundle, "b", &resumed)
+            .unwrap();
+        assert_eq!(
+            digest,
+            review_digest(format!("{original}{appended}").as_bytes())
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_later_head_is_retained_only_for_the_relayed_system_prompt() {
+        const PROMPT: [&str; 2] = [
+            "You are omp's trusted coding assistant. Regenerated.",
+            "<project-context>new</project-context>",
+        ];
+        let relayed = review_digest(format!("{}\n\n{}", PROMPT[0], PROMPT[1]).as_bytes());
+        let original = turn(0, "q", "a");
+        let (dir, target) = seed(&original);
+        let records = dir.path();
+        let plan = Continuation::load(records, FIRST, 11434, MODEL).unwrap();
+        let home = tempfile::tempdir().unwrap();
+        fs::create_dir(home.path().join("history")).unwrap();
+        plan.stage(records, home.path()).unwrap();
+        let workspace = home.path().join("workspace");
+        let plain = entries(&turn(1, "next", "b").replace(CWD, workspace.to_str().unwrap()));
+        // Insert heads after these rows: activation, reminder, user, ...
+        let headed = |heads: &[(usize, Value)]| {
+            let mut rows = plain.clone();
+            for (at, head) in heads {
+                rows.insert(*at, head.clone());
+            }
+            chained(rows, 7)
+        };
+        let head = head_row("19.8.2", PROMPT);
+        let appended = headed(&[(2, head.clone())]);
+        let live = observed(&plan, &appended).unwrap();
+        let staged = home.path().join(format!("history/cataly_{FIRST}.jsonl"));
+        let bundle = review_digest(b"next");
+        let pending = start_resume(records, SECOND, 2, bundle, &target, &plan).unwrap();
+        let save = |suffix: &str, system: Option<[u8; 32]>| {
+            fs::write(&staged, format!("{original}{suffix}")).unwrap();
+            let resumed = Resumed {
+                activation: &live,
+                system,
+            };
+            plan.save(home.path(), records, SECOND, bundle, "b", &resumed)
+        };
+
+        // No relay evidence, or evidence of another prompt, refuses it.
+        assert!(save(&appended, None).is_err());
+        let first_string = review_digest(PROMPT[0].as_bytes());
+        assert!(save(&appended, Some(first_string)).is_err());
+        // At most one head, only after the reminder, under the activation's
+        // label, for the same model and still without tools.
+        let mut foreign = head.clone();
+        let key = json!("cataly-local\0foreign\0");
+        foreign["data"]["modelKey"] = key.clone();
+        foreign["data"]["wire"]["modelKey"] = key;
+        let mut tools = head.clone();
+        tools["data"]["wire"]["tools"] = json!(["write"]);
+        for suffix in [
+            headed(&[(2, head.clone()), (3, head.clone())]),
+            headed(&[(1, head.clone())]),
+            headed(&[(3, head.clone())]),
+            headed(&[(2, head_row("19.8.1", PROMPT))]),
+            headed(&[(2, foreign)]),
+            headed(&[(2, tools)]),
+        ] {
+            assert!(save(&suffix, Some(relayed)).is_err(), "{suffix}");
+        }
+
+        let digest = save(&appended, Some(relayed)).unwrap();
+        finish(pending, SECOND, true, None, Some(digest), false, None).unwrap();
+        let receipt = records.join(format!("{SECOND}.review"));
+        assert_eq!(recover(&receipt).unwrap(), "b");
+        let full = review_source(&receipt).unwrap().parse().unwrap();
+        assert_eq!(full.blocks.len(), 4);
+
+        // Reopening relies on the receipt chain; a further turn need not
+        // record another head.
+        let plan = Continuation::load(records, SECOND, 11434, MODEL).unwrap();
+        assert_eq!(plan.messages, ["q", "a", "next", "b"]);
+        let home = tempfile::tempdir().unwrap();
+        fs::create_dir(home.path().join("history")).unwrap();
+        plan.stage(records, home.path()).unwrap();
+        let workspace = home.path().join("workspace");
+        let third = chained(
+            entries(&turn(2, "more", "c").replace(CWD, workspace.to_str().unwrap())),
+            13,
+        );
+        let live = observed(&plan, &third).unwrap();
+        let bundle = review_digest(b"more");
+        let pending = start_resume(records, THIRD, 3, bundle, &target, &plan).unwrap();
+        let staged = home.path().join(format!("history/cataly_{FIRST}.jsonl"));
+        fs::write(&staged, format!("{original}{appended}{third}")).unwrap();
+        let resumed = Resumed {
+            activation: &live,
+            system: None,
+        };
+        let digest = plan
+            .save(home.path(), records, THIRD, bundle, "c", &resumed)
+            .unwrap();
+        finish(pending, THIRD, true, None, Some(digest), false, None).unwrap();
+        assert_eq!(
+            recover(&records.join(format!("{THIRD}.review"))).unwrap(),
+            "c"
+        );
     }
 
     #[test]

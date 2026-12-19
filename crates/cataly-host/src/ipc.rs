@@ -254,6 +254,13 @@ pub(crate) fn read_only_files(
             .as_mut()
             .ok_or(Fault::Denied)?
             .release_file(baseline),
+        Request::PreviewEdit {
+            baseline,
+            instruction,
+        } => current
+            .as_ref()
+            .ok_or(Fault::Denied)?
+            .preview_edit(baseline, &instruction),
         other => files(current, other, id),
     }
 }

@@ -187,7 +187,7 @@ async fn rejects_redirect_before_exposing_location_to_worker() {
 }
 
 // A deterministic RPC peer for control ordering, not an inference server.
-const PEER: &str = r#"
+const SETUP: &str = r#"
 printf '%s\n' local-confined "$READY"
 IFS= read -r request
 printf '%s\n' "$STATE"
@@ -201,6 +201,8 @@ for setting in set_auto_retry set_cache_warming set_auto_compaction set_event_fi
     esac
     printf '{"type":"response","id":"%s","command":"%s","success":true%s}\n' "$setting" "$setting" "$data"
 done
+"#;
+const REVIEW: &str = r#"
 if ! IFS= read -r prompt; then exit 0; fi
 printf '%s\n' "$prompt" >> requests
 printf '%s\n' '{"type":"response","id":"review","command":"prompt","success":true}'
@@ -275,7 +277,7 @@ async fn exact_review_only_after_final_checks_and_never_replayed() {
             .env("MODE", mode)
             .env("READY", READY)
             .env("STATE", state.to_string())
-            .args(["-ec", PEER]);
+            .args(["-ec", &format!("{SETUP}{REVIEW}")]);
         let mut child = supervise::piped(cmd).spawn().unwrap();
         let started = AtomicBool::new(false);
         let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
@@ -328,5 +330,98 @@ async fn exact_review_only_after_final_checks_and_never_replayed() {
             }
             _ => assert_eq!(result, Err(Failure::Denied)),
         }
+    }
+}
+
+// A resumed engine answers get_entries with $ANSWER (if any), then logs
+// every further request until stdin closes.
+const RESUME: &str = r#"
+IFS= read -r request
+printf '%s\n' "$request" >> requests
+if [ -n "$ANSWER" ]; then printf '%s\n' "$ANSWER"; fi
+while IFS= read -r extra; do printf '%s\n' "$extra" >> requests; done
+"#;
+
+#[tokio::test]
+async fn live_resume_proves_its_activation_once_before_any_prompt() {
+    const URL: &str = "http://127.0.0.1:4321/private/v1";
+    const ENTRY: &str = r#"{"type":"custom","customType":"session_activation","id":"8067f379","parentId":"00000007","timestamp":"t","runtime":{"version":"19.8.4"}}"#;
+    let reply = |data: &str| {
+        format!(
+            r#"{{"id":"activation","type":"response","command":"get_entries","success":true,"data":{data}}}"#
+        )
+    };
+    let one = reply(&format!(r#"{{"entries":[{ENTRY}],"leafId":"8067f379"}}"#));
+    let observed = || {
+        Ok(Some(Activation {
+            id: *b"8067f379",
+            version: "19.8.4".into(),
+        }))
+    };
+    let cases = [
+        (one.clone(), observed()),
+        (format!("{{\"type\":\"session_settled\"}}\n{one}"), observed()),
+        (
+            r#"{"id":"activation","type":"response","command":"get_entries","success":false,"error":"Unknown entries cursor: 00000007","code":"unknown_since"}"#.into(),
+            Err(Failure::Protocol),
+        ),
+        (
+            reply(r#"{"entries":[],"leafId":"00000007"}"#),
+            Err(Failure::Protocol),
+        ),
+        (
+            reply(&format!(
+                r#"{{"entries":[{ENTRY},{ENTRY}],"leafId":"8067f379"}}"#
+            )),
+            Err(Failure::Protocol),
+        ),
+        (one.replace("00000007", "00000006"), Err(Failure::Protocol)),
+        (one.replace("19.8.4", ""), Err(Failure::Protocol)),
+        (
+            r#"{"type":"notice","source":"session-persistence","level":"error"}"#.into(),
+            Err(Failure::Storage),
+        ),
+        (String::new(), Err(Failure::Deadline)),
+    ];
+    for (answer, expected) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state: serde_json::Value = serde_json::from_str(STATE).unwrap();
+        state["data"]["dumpTools"] = serde_json::json!([]);
+        state["data"]["model"] = serde_json::json!({
+            "id":"offline","provider":"cataly-local","api":"openai-completions",
+            "baseUrl":URL,"supportsTools":false,
+            "cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0}
+        });
+        let mut cmd = Command::new("/bin/sh");
+        cmd.current_dir(dir.path())
+            .env_clear()
+            .env("READY", READY)
+            .env("STATE", state.to_string())
+            .env("ANSWER", &answer)
+            .args(["-ec", &format!("{SETUP}{RESUME}")]);
+        let mut child = supervise::piped(cmd).spawn().unwrap();
+        let mut pipes = Pipes::take(&mut child).unwrap();
+        let route = rpc::LocalRoute {
+            model: rpc::MODEL,
+            history: None,
+            base_url: URL,
+            prior_messages: 0,
+            draft: false,
+        };
+        let plan = history::Continuation::for_test();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let result = pipes.start("sid", route, Some(&plan), deadline).await;
+        // Closing stdin lets the peer record anything else it was sent.
+        drop(pipes);
+        supervise::wait_success(&mut child, tokio::time::Instant::now() + DRAIN)
+            .await
+            .unwrap();
+        assert_eq!(result, expected, "{answer}");
+        // Exactly one request since the durable tip: no retry, no prompt.
+        assert_eq!(
+            fs::read_to_string(dir.path().join("requests")).unwrap(),
+            "{\"type\":\"get_entries\",\"id\":\"activation\",\"since\":\"00000007\"}\n",
+            "{answer}"
+        );
     }
 }

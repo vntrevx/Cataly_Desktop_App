@@ -18,6 +18,8 @@ use cataly_protocol::{Entry, Fault, MAX_ENTRIES, Reply};
 #[cfg(target_os = "macos")]
 use darwin::{open_root, require_materialized};
 use listing::Row;
+#[cfg(target_os = "linux")]
+pub(crate) use page::verify_bytes;
 use rustix::fs::{self, Dir, FileType, Stat};
 #[cfg(target_os = "linux")]
 use rustix::fs::{CWD, Mode, OFlags, ResolveFlags};

@@ -2,8 +2,8 @@
 //! a replacement process: any lost turn ends this conversation.
 use super::history::MAX_TURNS;
 use super::{
-    Completion, Failure, Pipes, START, TURN, Target, Worker, answer, body, desk, policy, supervise,
-    verify_live,
+    Completion, Failure, Pipes, Resumed, START, TURN, Target, Worker, answer, body, desk, policy,
+    supervise, verify_live,
 };
 use crate::probe::receipt::storage::Pending;
 use std::{
@@ -97,6 +97,7 @@ impl Target {
                 let mut permit = Some(permit);
                 let mut pipes = Pipes::take(child)?;
                 let mut history = body::History::default();
+                let mut activation = None;
                 for index in 0..MAX_TURNS {
                     let input = current.as_ref().ok_or(Failure::Protocol)?;
                     if !pipes.line.is_empty() {
@@ -106,10 +107,11 @@ impl Target {
                     let turn = async {
                         let rpc = async {
                             if let Some(permit) = permit.take() {
-                                pipes
+                                activation = pipes
                                     .configure(
                                         resume.as_ref().map_or(id, |plan| plan.id.as_str()),
                                         worker.route,
+                                        resume.as_deref(),
                                         permit,
                                     )
                                     .await?;
@@ -169,11 +171,14 @@ impl Target {
                             input.job.policy.verify().map_err(|_| Failure::Denied)?;
                             worker.retain(
                                 dir,
-                                &input.job,
-                                &input.receipt,
+                                (&input.job, &input.receipt),
                                 id,
                                 input.digest,
                                 &answer,
+                                activation.as_ref().map(|activation| Resumed {
+                                    activation,
+                                    system: history.system(),
+                                }),
                             );
                         }
                         None

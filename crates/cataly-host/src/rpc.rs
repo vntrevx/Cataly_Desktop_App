@@ -14,6 +14,10 @@ pub(crate) const GET_STATE: &[u8] = b"{\"type\":\"get_state\",\"id\":\"probe\"}\
 pub(crate) const CANCEL_PAIR: &[u8] = b"{\"type\":\"bash\",\"id\":\"job\",\"command\":\"sleep 2\"}\n{\"type\":\"abort_bash\",\"id\":\"cancel\"}\n";
 #[cfg(any(target_os = "linux", all(target_os = "macos", feature = "macos-probe")))]
 pub(crate) const MODEL: &str = "cataly-local/offline";
+// A live resume asks once which entries OMP appended to the staged copy.
+// Distinct from every command name and from all other request ids.
+#[cfg(target_os = "linux")]
+pub(crate) const ENTRIES: &str = "activation";
 
 #[cfg(any(target_os = "linux", all(target_os = "macos", feature = "macos-probe")))]
 #[derive(Clone, Copy)]
@@ -125,27 +129,83 @@ struct BashData<'a> {
     output: &'a RawValue,
 }
 
-pub(crate) fn decode(line: &[u8], session: &str, expected: Expected<'_>) -> Result<Signal, ()> {
+/// Unsolicited events can arrive while any command is pending. They never
+/// supply data for the pending command.
+pub(crate) enum Received<T> {
+    Response(T),
+    Event(Signal),
+}
+
+fn incoming(line: &[u8]) -> Result<Received<Frame<'_>>, ()> {
     let line = std::str::from_utf8(line).map_err(|_| ())?;
     let frame: Frame<'_> = decode_object(line.trim_start_matches([' ', '\t', '\r']))?;
-    match frame.kind.as_ref() {
+    let signal = match frame.kind.as_ref() {
+        "response" => return Ok(Received::Response(frame)),
         "ready"
             if frame.protocol_version == Some(1)
                 && frame.max_frame_bytes == Some(super::MAX_FRAME_BYTES) =>
         {
-            Ok(Signal::Ready)
+            Signal::Ready
         }
-        "response" => decode_response(&frame, session, expected),
-        "notice" => match (&frame.source, &frame.level) {
-            (Some(source), Some(level))
-                if source.0 == "session-persistence" && level.0 == "error" =>
-            {
-                Ok(Signal::StorageFailed)
-            }
-            _ => Err(()),
-        },
-        "available_commands_update" | "session_settled" => Ok(Signal::Ignore),
-        _ => Err(()),
+        "notice"
+            if frame.source.is_some_and(|s| s.0 == "session-persistence")
+                && frame.level.is_some_and(|s| s.0 == "error") =>
+        {
+            Signal::StorageFailed
+        }
+        "available_commands_update" | "session_settled" => Signal::Ignore,
+        _ => return Err(()),
+    };
+    Ok(Received::Event(signal))
+}
+
+pub(crate) fn decode(line: &[u8], session: &str, expected: Expected<'_>) -> Result<Signal, ()> {
+    match incoming(line)? {
+        Received::Response(frame) => decode_response(&frame, session, expected),
+        Received::Event(signal) => Ok(signal),
+    }
+}
+
+/// Setters and the resume preflight require a successful, correlated reply.
+#[cfg(any(target_os = "linux", all(target_os = "macos", feature = "macos-probe")))]
+pub(crate) fn ack<'a>(
+    line: &'a [u8],
+    command: &str,
+    id: &str,
+) -> Result<Received<Option<&'a RawValue>>, ()> {
+    let frame = match incoming(line)? {
+        Received::Event(signal) => return Ok(Received::Event(signal)),
+        Received::Response(frame) => frame,
+    };
+    if frame.success != Some(true)
+        || !frame.command.is_some_and(|c| c.0 == command)
+        || !frame.id.is_some_and(|i| i.0 == id)
+    {
+        return Err(());
+    }
+    Ok(Received::Response(frame.data))
+}
+
+/// Borrow the single delta entry; the archive validates its contents.
+#[cfg(target_os = "linux")]
+pub(crate) fn entries(line: &[u8]) -> Result<Received<(&RawValue, &str)>, ()> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Delta<'a> {
+        #[serde(borrow)]
+        entries: [&'a RawValue; 1],
+        leaf_id: &'a str,
+    }
+    match ack(line, "get_entries", ENTRIES)? {
+        Received::Response(Some(data)) => {
+            let Delta {
+                entries: [entry],
+                leaf_id,
+            } = decode_object(data.get())?;
+            Ok(Received::Response((entry, leaf_id)))
+        }
+        Received::Response(None) => Err(()),
+        Received::Event(signal) => Ok(Received::Event(signal)),
     }
 }
 
@@ -259,7 +319,10 @@ fn decode_probe(
         if decode_object::<Tool>(raw.get())?.name != "write" {
             return Err(());
         }
-    } else if state.dump_tools.is_some_and(|tools| tools.get() != "[]") {
+    } else if state
+        .dump_tools
+        .is_some_and(|tools| serde_json::from_str::<[(); 0]>(tools.get()).is_err())
+    {
         return Err(());
     }
     if state.session_id.is_empty()
@@ -414,6 +477,63 @@ mod tests {
         ] {
             assert!(!accepted(cost), "{cost}");
         }
+    }
+
+    // Isolated OMP 19.8.4 reply to get_entries after get_state on a resumed copy.
+    const OBSERVED: &str = r#"{"id":"activation","type":"response","command":"get_entries","success":true,"data":{"entries":[{"type":"custom","customType":"session_activation","id":"8067f379","parentId":"00000007","timestamp":"2026-12-19T09:38:44.476Z","runtime":{"version":"19.8.4"}}],"leafId":"8067f379"}}"#;
+
+    #[test]
+    fn entries_reply_offers_exactly_one_entry_and_leaf() {
+        let Ok(Received::Response((entry, leaf))) = entries(OBSERVED.as_bytes()) else {
+            panic!("missing activation");
+        };
+        assert_eq!(leaf, "8067f379");
+        assert_eq!(
+            entry.get(),
+            r#"{"type":"custom","customType":"session_activation","id":"8067f379","parentId":"00000007","timestamp":"2026-12-19T09:38:44.476Z","runtime":{"version":"19.8.4"}}"#
+        );
+        // Harmless envelope or list metadata from another release is ignored.
+        for compatible in [
+            OBSERVED.replace(r#""success":true"#, r#""success":true,"elapsedMs":3"#),
+            OBSERVED.replace(r#""leafId""#, r#""hasMore":false,"leafId""#),
+        ] {
+            assert!(
+                matches!(entries(compatible.as_bytes()), Ok(Received::Response((item, id))) if item.get()==entry.get() && id == leaf),
+                "{compatible}"
+            );
+        }
+    }
+
+    #[test]
+    fn unmatched_failed_or_ambiguous_entries_replies_are_rejected_unseen() {
+        let entry = r#"{"type":"custom","id":"8067f379"}"#;
+        for frame in [
+            // OMP's own failure envelope for a cursor it does not know.
+            r#"{"id":"activation","type":"response","command":"get_entries","success":false,"error":"Unknown entries cursor: 00000007","code":"unknown_since"}"#.to_owned(),
+            OBSERVED.replace(r#""id":"activation""#, r#""id":"get_entries""#),
+            OBSERVED.replace(r#""id":"activation""#, r#""id":"probe""#),
+            OBSERVED.replace(r#""command":"get_entries""#, r#""command":"get_tree""#),
+            OBSERVED.replace(r#""type":"response""#, r#""type":"event""#),
+            // Missing, empty, multiple or positional entries; missing or duplicate leaf.
+            r#"{"id":"activation","type":"response","command":"get_entries","success":true}"#.to_owned(),
+            r#"{"id":"activation","type":"response","command":"get_entries","success":true,"data":{"entries":[],"leafId":"00000007"}}"#.to_owned(),
+            format!(r#"{{"id":"activation","type":"response","command":"get_entries","success":true,"data":{{"entries":[{entry},{entry}],"leafId":"8067f379"}}}}"#),
+            format!(r#"{{"id":"activation","type":"response","command":"get_entries","success":true,"data":[[{entry}],"8067f379"]}}"#),
+            format!(r#"{{"id":"activation","type":"response","command":"get_entries","success":true,"data":{{"entries":[{entry}]}}}}"#),
+            format!(r#"{{"id":"activation","type":"response","command":"get_entries","success":true,"data":{{"entries":[{entry}],"leafId":"8067f379","leafId":"8067f379"}}}}"#),
+            format!(r#"{{"id":"activation","type":"response","command":"get_entries","success":true,"data":{{"entries":{entry},"leafId":"8067f379"}}}}"#),
+        ] {
+            assert!(entries(frame.as_bytes()).is_err(), "{frame}");
+        }
+        // Unsolicited idle events and persistence failures keep their meaning.
+        assert!(matches!(
+            entries(br#"{"type":"session_settled"}"#),
+            Ok(Received::Event(Signal::Ignore))
+        ));
+        assert!(matches!(
+            entries(br#"{"type":"notice","source":"session-persistence","level":"error"}"#),
+            Ok(Received::Event(Signal::StorageFailed))
+        ));
     }
 
     #[test]

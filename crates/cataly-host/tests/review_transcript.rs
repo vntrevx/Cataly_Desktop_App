@@ -1,7 +1,7 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use cataly_protocol::{
-    Connection, Coverage, Fault, HostLaunch, PieceKind, Reply, Request, SavedEditState,
+    Connection, Coverage, Fault, HostLaunch, MAX_TEXT, PieceKind, Reply, Request, SavedEditState,
     SpawnedHost, TextQuery, TextSource, review_digest,
 };
 use serde_json::{Value, json};
@@ -524,6 +524,177 @@ fn continued_review_pins_original_session_and_needs_the_exact_ancestor() {
 }
 
 #[test]
+fn continued_review_accepts_only_one_linked_tool_free_head_after_the_reminder() {
+    const RUNTIME: &str = "refreshed-runtime";
+    const LEAF: &str = "0000000d";
+    let ancestor = first(ANSWER);
+    let fixture = Fixture::new(&ancestor);
+    let next = fixture.dir.path().join(format!("{NEXT}.review"));
+    let question = "다음 질문\r\n";
+    let answer = "🙂 다음 답";
+    let rows = |body: &str| {
+        body.lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let mut initial = rows(&ancestor);
+    let initial_head = initial
+        .iter()
+        .position(|row| row["customType"] == "committed-head")
+        .unwrap();
+    let mut refreshed = initial[initial_head].clone();
+    refreshed["data"]["version"] = json!(RUNTIME);
+    refreshed["data"]["systemPrompt"][1] =
+        json!("<project-context>REFRESHED_PRIVATE_METADATA</project-context>");
+
+    let mut suffix = rows(&turn(8, question, json!([{"type":"text","text":answer}])));
+    suffix.insert(2, refreshed.clone()); // After the reminder and before the user.
+    let link_suffix = |rows: &mut [Value]| {
+        for (index, row) in rows.iter_mut().enumerate() {
+            let id = index + 8;
+            row["id"] = json!(format!("{id:08x}"));
+            row["parentId"] = json!(format!("{:08x}", id - 1));
+            row["runtime"]["version"] = json!(RUNTIME);
+        }
+    };
+    link_suffix(&mut suffix);
+
+    let write_next = |ancestor: &str, suffix: &[Value]| {
+        let body = format!("{ancestor}{}", lines(suffix));
+        let parent = fs::read(&fixture.review).unwrap();
+        let mut record = receipt(NEXT, question, &body);
+        record[0]["source"] = json!({"session":FIRST,"receipt":review_digest(&parent)});
+        put(&next, &lines(&record));
+        put(&next.with_extension("jsonl"), &body);
+        body
+    };
+    let deny = |client: &mut Connection, case: &str, ancestor: &str, suffix: &[Value]| {
+        // Renew the receipt so rejection depends on the archive's replay
+        // state, not a mismatched digest.
+        write_next(ancestor, suffix);
+        for excerpts in [false, true] {
+            let reply = client.call(open(&next, excerpts)).unwrap();
+            assert!(
+                matches!(reply, Reply::Error(Fault::Protocol)),
+                "{case}: {reply:?}"
+            );
+        }
+    };
+    let body = write_next(&ancestor, &suffix);
+    let mut host = spawn(HostLaunch::Files);
+    let client = &mut host.connection;
+    let visible = format!("{QUESTION}{ANSWER}{question}{answer}");
+    let pinned = transcript(client, open(&next, false), &body, LEAF, 4);
+    text(client, page(pinned), &visible);
+
+    let reply = client.call(open(&next, true)).unwrap();
+    let Reply::Excerpts {
+        document,
+        session,
+        leaf,
+        digest,
+        coverage: Coverage::TextOnly,
+        pieces: 4,
+        gaps: 0,
+        bytes,
+    } = reply
+    else {
+        panic!("expected four text-only excerpts, got {reply:?}");
+    };
+    assert_eq!(
+        (session.as_str(), leaf.as_str(), digest, bytes),
+        (
+            FIRST,
+            LEAF,
+            review_digest(body.as_bytes()),
+            visible.len() as u64
+        )
+    );
+    let reply = client.call(Request::Pieces { document, first: 0 }).unwrap();
+    let Reply::Pieces {
+        total: 4, entries, ..
+    } = reply
+    else {
+        panic!("expected four excerpt pieces, got {reply:?}");
+    };
+    let expected = [
+        (PieceKind::User, QUESTION),
+        (PieceKind::Assistant, ANSWER),
+        (PieceKind::User, question),
+        (PieceKind::Assistant, answer),
+    ];
+    assert!(
+        entries
+            .iter()
+            .map(|piece| (piece.kind, piece.bytes))
+            .eq(expected.map(|(kind, text)| (kind, text.len() as u64)))
+    );
+    for (index, (_, expected)) in expected.into_iter().enumerate() {
+        text(
+            client,
+            Request::Text {
+                source: TextSource::Piece {
+                    document,
+                    index: index as u32,
+                },
+                query: TextQuery::Page { from: 0 },
+            },
+            expected,
+        );
+    }
+
+    for (slot, case) in [(1, "before reminder"), (3, "after user")] {
+        let mut misplaced = suffix.clone();
+        misplaced.swap(2, slot);
+        link_suffix(&mut misplaced);
+        deny(client, case, &ancestor, &misplaced);
+    }
+    let mut duplicate = suffix.clone();
+    duplicate.insert(3, refreshed);
+    link_suffix(&mut duplicate);
+    deny(client, "duplicate head", &ancestor, &duplicate);
+
+    for (index, parent, case) in [
+        (0, "00000006", "activation skips the original exit"),
+        (2, "00000008", "head skips the reminder"),
+        (3, "00000009", "user skips the refreshed head"),
+    ] {
+        let mut fork = suffix.clone();
+        fork[index]["parentId"] = json!(parent);
+        deny(client, case, &ancestor, &fork);
+    }
+
+    let mut stale_runtime = suffix.clone();
+    stale_runtime[2]["data"]["version"] = initial[initial_head]["data"]["version"].clone();
+    deny(
+        client,
+        "head state uses the original runtime",
+        &ancestor,
+        &stale_runtime,
+    );
+    for (field, value) in [
+        ("unknownState", json!(true)),
+        ("tools", json!([{"name":"unexpected-tool"}])),
+    ] {
+        let mut invalid = suffix.clone();
+        invalid[2]["data"]["wire"][field] = value;
+        deny(client, field, &ancestor, &invalid);
+    }
+
+    // Re-certify the now-headless ancestor and keep its chain linear.
+    let removed = initial.remove(initial_head);
+    initial[initial_head]["parentId"] = removed["parentId"].clone();
+    let headless = lines(&initial);
+    put(&fixture.history, &headless);
+    put(
+        &fixture.review,
+        &lines(&receipt(FIRST, QUESTION, &headless)),
+    );
+    deny(client, "missing initial head", &headless, &suffix);
+    assert!(host.shutdown().unwrap().success());
+}
+
+#[test]
 fn saved_edits_render_without_a_project_and_leave_both_windows_pinned() {
     let (body, record) = saved_edit(EDIT_QUESTION, EDIT_ANSWER);
     let record = lines(&record);
@@ -851,6 +1022,205 @@ fn saved_edits_match_only_original_captures_of_the_same_window_baseline() {
     assert!(host.shutdown().unwrap().success());
 }
 
+fn preview_edit(baseline: u64, instruction: &str) -> Request {
+    Request::PreviewEdit {
+        baseline,
+        instruction: instruction.into(),
+    }
+}
+
+fn edit_input(client: &mut Connection, baseline: u64, instruction: &str) -> (String, [u8; 32]) {
+    let reply = client.call(preview_edit(baseline, instruction)).unwrap();
+    let Reply::EditInputPreview {
+        baseline: captured,
+        bytes,
+        sha256,
+        text,
+    } = reply
+    else {
+        panic!("expected edit input preview, got {reply:?}");
+    };
+    assert_eq!(captured, baseline);
+    assert_eq!(bytes, text.len() as u64);
+    assert_eq!(sha256, review_digest(text.as_bytes()));
+    (text, sha256)
+}
+
+#[test]
+fn edit_input_preview_uses_originals_and_preserves_review_and_file_cursor() {
+    // Linux shares the exact PrepareEdit golden bytes. On Mac, leave
+    // Unicode in the content and instruction, not in filesystem spellings.
+    let paths = if cfg!(target_os = "macos") {
+        ["z.txt", "a.txt"]
+    } else {
+        ["한글.txt", "둘.txt"]
+    };
+    let expected = EDIT_QUESTION
+        .replace("한글.txt", paths[0])
+        .replace("둘.txt", paths[1]);
+    let instruction = "줄을 고쳐 주세요.";
+    let project = private_dir();
+    let file = |name: &str| project.path().join(name);
+    put(&file(paths[0]), "첫\t줄\r\n");
+    put(&file(paths[1]), "둘\r\n");
+    let paged = format!("{}tail\r\n", "한글\r\n".repeat(MAX_TEXT / "한글\r\n".len()));
+    put(&file("paged.txt"), &paged);
+
+    let mut host = spawn(HostLaunch::Files);
+    let client = &mut host.connection;
+    let reply = client
+        .call(Request::Open {
+            path: project.path().to_str().unwrap().into(),
+        })
+        .unwrap();
+    assert!(matches!(reply, Reply::Listing { .. }), "{reply:?}");
+    let captured = baseline(client, select(&paths));
+    assert_eq!(captured, EDIT_REVISION);
+    let (original, preview_hash) = edit_input(client, captured, instruction);
+    assert_eq!(original, expected);
+    let verify = |revision, sha256| Request::VerifyReview { revision, sha256 };
+    fault(client, verify(captured, preview_hash), Fault::Changed);
+
+    put(&file(paths[1]), "변경\r\n");
+    let reply = client
+        .call(Request::Compare { baseline: captured })
+        .unwrap();
+    let Reply::Review { revision, .. } = reply else {
+        panic!("expected comparison, got {reply:?}");
+    };
+    let reply = client
+        .call(Request::PrepareReview {
+            revision,
+            indices: vec![1],
+            instruction: "Review only the second file.".into(),
+        })
+        .unwrap();
+    let Reply::ReviewBundle { sha256: bundle, .. } = reply else {
+        panic!("expected prepared review, got {reply:?}");
+    };
+
+    let (cursor, next) = match client
+        .call(Request::Preview {
+            path: "paged.txt".into(),
+        })
+        .unwrap()
+    {
+        Reply::Preview { cursor, text, .. } => (cursor, text.len()),
+        other => panic!("expected first file page, got {other:?}"),
+    };
+
+    // Neither the changed second file nor the deleted first file may
+    // replace the originals. The prepared review only uses the second file.
+    fs::remove_file(file(paths[0])).unwrap();
+    assert_eq!(
+        edit_input(client, captured, instruction),
+        (original, preview_hash)
+    );
+    fault(client, preview_edit(revision, instruction), Fault::Changed);
+    fault(client, verify(revision, preview_hash), Fault::Changed);
+    fault(
+        client,
+        Request::OfferTurn {
+            revision: captured,
+            sha256: preview_hash,
+        },
+        Fault::Denied,
+    );
+    assert!(matches!(
+        client.call(verify(revision, bundle)).unwrap(),
+        Reply::Verified
+    ));
+
+    let reply = client
+        .call(Request::Page {
+            cursor,
+            forward: true,
+        })
+        .unwrap();
+    let Reply::Preview {
+        offset,
+        total,
+        text,
+        ..
+    } = reply
+    else {
+        panic!("expected next file page, got {reply:?}");
+    };
+    assert_eq!((offset, total), (next as u64, paged.len() as u64));
+    assert_eq!(text, paged[next..]);
+
+    baseline(client, select(&[paths[1]]));
+    fault(client, preview_edit(captured, instruction), Fault::Changed);
+    assert!(host.shutdown().unwrap().success());
+}
+
+#[test]
+fn edit_input_preview_rejects_sensitive_and_unreadable_captures_and_enforces_limits() {
+    let project = private_dir();
+    let file = |name: &str| project.path().join(name);
+    put(&file(".env"), "PRIVATE_FIXTURE\n");
+    put(&file("note.txt"), "한글\r\n");
+    // Capture fits in 128 KiB, but its quoted representation does not.
+    let escaped = format!("{}\n", "\"".repeat(2048)).repeat(33);
+    put(&file("escaped.txt"), &escaped);
+
+    let mut host = spawn(HostLaunch::Files);
+    let client = &mut host.connection;
+    let reply = client
+        .call(Request::Open {
+            path: project.path().to_str().unwrap().into(),
+        })
+        .unwrap();
+    assert!(matches!(reply, Reply::Listing { .. }), "{reply:?}");
+
+    let captured = baseline(client, select(&["note.txt", ".env"]));
+    fault(
+        client,
+        preview_edit(captured, "Edit the notes."),
+        Fault::Denied,
+    );
+
+    let captured = baseline(client, select(&["late.txt"]));
+    put(&file("late.txt"), "not part of the capture\n");
+    fault(
+        client,
+        preview_edit(captured, "Edit the notes."),
+        Fault::Missing,
+    );
+
+    let captured = baseline(client, select(&["note.txt"]));
+    for invalid in [" \r\n\t", "one\0two"] {
+        fault(client, preview_edit(captured, invalid), Fault::InvalidPath);
+    }
+    // 4,096 UTF-8 bytes, fewer characters, and more bytes on the JSON wire.
+    let edge = format!("{}한a", "\\\"".repeat(2046));
+    let (text, _) = edit_input(client, captured, &edge);
+    let doc: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(doc["instruction"].as_str(), Some(edge.as_str()));
+    fault(
+        client,
+        preview_edit(captured, &(edge + "a")),
+        Fault::TooLarge,
+    );
+
+    let reply = client.call(select(&["escaped.txt"])).unwrap();
+    let Reply::Review {
+        baseline: captured,
+        files,
+        ..
+    } = reply
+    else {
+        panic!("expected escaped source capture, got {reply:?}");
+    };
+    assert_eq!(files[0].before, Ok(escaped.len() as u64));
+    fault(
+        client,
+        preview_edit(captured, "Edit the notes."),
+        Fault::TooLarge,
+    );
+    assert!(host.shutdown().unwrap().success());
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn saved_edits_use_the_exact_prepare_edit_bundle_without_sending_it() {
@@ -895,6 +1265,12 @@ fn saved_edits_use_the_exact_prepare_edit_bundle_without_sending_it() {
     };
     assert_eq!(revision, EDIT_REVISION);
     assert_eq!(text, EDIT_QUESTION);
+    // Even an existing Local edit revision cannot be requested as a preview.
+    fault(
+        client,
+        preview_edit(revision, question["instruction"].as_str().unwrap()),
+        Fault::Denied,
+    );
     assert!(host.shutdown().unwrap().success());
 }
 

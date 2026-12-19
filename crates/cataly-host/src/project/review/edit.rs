@@ -4,13 +4,13 @@ mod replace;
 #[cfg(test)]
 mod tests;
 
-use super::proposal::{self, Input, Source, TASK};
+use super::proposal::{self, edit_input};
 use super::{Current, Item, Prepared, Project, Review, bundle, check_rel, private};
 use cataly_protocol::{
     ApplyFile, ApplyStatus, Fault, MAX_DRAFT_FILES, MAX_REVIEW_FILES, MAX_TEXT, Reply,
     review_digest,
 };
-use std::{borrow::Cow, sync::Arc};
+use std::sync::Arc;
 
 pub(super) struct Change {
     pub(super) path: String,
@@ -67,23 +67,7 @@ impl Project {
                 version: Some(version),
             });
         }
-        let sources = items
-            .iter()
-            .enumerate()
-            .map(|(index, item)| {
-                Ok(Source {
-                    index,
-                    path: Cow::Borrowed(&item.path),
-                    text: Cow::Borrowed(item.before.as_deref().map_err(|f| *f)?),
-                })
-            })
-            .collect::<Result<_, Fault>>()?;
-        let text = bundle::serialize(&Input {
-            revision: id,
-            instruction: Cow::Borrowed(instruction),
-            untrusted: sources,
-            task: Cow::Borrowed(TASK),
-        })?;
+        let text = edit_input(id, instruction, &items)?;
         let digest = review_digest(text.as_bytes());
         let indices = (0..items.len() as u32).collect();
         self.review = Some(Review {

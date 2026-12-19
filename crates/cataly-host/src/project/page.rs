@@ -139,7 +139,7 @@ pub(super) fn whole_if_changed(
 
 // Callers pin the file and check its length and identity before and after
 // the read. Verification needs no new string, even for a late mismatch.
-pub(super) fn verify_bytes(file: &File, expected: &[u8]) -> Result<(), Fault> {
+pub(crate) fn verify_bytes(file: &File, expected: &[u8]) -> Result<(), Fault> {
     match first_changed_chunk(file, expected, &mut [0; CHUNK])? {
         Some(_) => Err(Fault::Changed),
         None => Ok(()),

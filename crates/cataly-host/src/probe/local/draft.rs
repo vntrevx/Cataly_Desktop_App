@@ -6,7 +6,7 @@ use cataly_protocol as wire;
 use rustix::fs::{AtFlags, Stat, fstat, statat};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::value::RawValue;
-use std::{borrow::Cow, io, os::fd::OwnedFd, path::Path, sync::atomic::AtomicBool};
+use std::{borrow::Cow, os::fd::OwnedFd, path::Path, sync::atomic::AtomicBool};
 
 async fn next(pipes: &mut Pipes) -> Result<&[u8], Failure> {
     pipes.line.clear();
@@ -148,25 +148,16 @@ struct Draft {
 // Bound the actual JSON representation, including escapes, before asking
 // permission for even the first file. Retain those exact bytes for publication.
 fn encode(writes: &[Write]) -> Result<String, Failure> {
-    struct Bounded(Vec<u8>);
-    impl io::Write for Bounded {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            if bytes.len() > wire::MAX_TEXT - self.0.len() {
-                return Err(io::ErrorKind::FileTooLarge.into());
-            }
-            self.0.extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
+    struct Texts<'a>(&'a [Write]);
+    impl Serialize for Texts<'_> {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            serializer.collect_seq(self.0.iter().map(|w| &w.text))
         }
     }
-    let mut output = Bounded(Vec::new());
-    serde_json::Serializer::new(&mut output)
-        .collect_seq(writes.iter().map(|w| &w.text))
-        .map_err(|_| Failure::Oversize)?;
-    String::from_utf8(output.0).map_err(|_| Failure::Protocol)
+    crate::payload::json(&Texts(writes)).map_err(|fault| match fault {
+        wire::Fault::TooLarge => Failure::Oversize,
+        _ => Failure::Protocol,
+    })
 }
 
 impl Draft {

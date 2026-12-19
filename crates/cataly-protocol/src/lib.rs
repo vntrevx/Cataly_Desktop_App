@@ -230,6 +230,13 @@ pub enum Request {
         paths: Vec<String>,
         instruction: String,
     },
+    /// Files and Workspace only. Display the original `Baseline` captures
+    /// in selection order using the edit input format. No file rereads or
+    /// authorization. Live `PrepareEdit` captures its own files and revision.
+    PreviewEdit {
+        baseline: u64,
+        instruction: String,
+    },
     /// Preview one confirmed scratch write against a user-selected existing file.
     /// This does not grant permission to write the project.
     StageDraft {
@@ -591,6 +598,15 @@ pub enum Reply {
         paths: Vec<String>,
         sha256: [u8; 32],
         bytes: u64,
+        #[serde(skip)]
+        text: String,
+    },
+    /// Display only; not an offer, approval or bundle. The raw UTF-8 input
+    /// follows as a separately bounded frame.
+    EditInputPreview {
+        baseline: u64,
+        bytes: u64,
+        sha256: [u8; 32],
         #[serde(skip)]
         text: String,
     },
@@ -2411,6 +2427,21 @@ fn call_framed(
             *text = verified_text(stream, *bytes, sha256)?;
         }
         (
+            Request::PreviewEdit { baseline, .. },
+            Reply::EditInputPreview {
+                baseline: echoed,
+                bytes,
+                sha256,
+                text,
+            },
+        ) if echoed == baseline && (1..id).contains(baseline) => {
+            let body = verified_text(stream, *bytes, sha256)?;
+            if !edit_input_revision(&body, *baseline) {
+                return Err(ErrorKind::InvalidData.into());
+            }
+            *text = body;
+        }
+        (
             Request::OfferApply {
                 session,
                 sha256,
@@ -2602,6 +2633,17 @@ fn call_framed(
     Ok(reply)
 }
 
+/// An edit input serializes its revision first, in canonical decimal.
+fn edit_input_revision(text: &str, revision: u64) -> bool {
+    text.strip_prefix(r#"{"revision":"#)
+        .and_then(|rest| rest.split_once(','))
+        .is_some_and(|(digits, _)| {
+            !digits.starts_with('0')
+                && digits.bytes().all(|b| b.is_ascii_digit())
+                && digits.parse::<u64>().ok() == Some(revision)
+        })
+}
+
 fn verified_text(stream: &mut impl Read, bytes: u64, digest: &[u8; 32]) -> io::Result<String> {
     if !(1..=MAX_TEXT as u64).contains(&bytes) {
         return Err(ErrorKind::InvalidData.into());
@@ -2636,7 +2678,8 @@ pub fn respond(out: &mut impl Write, id: u64, reply: Reply) -> io::Result<()> {
         Reply::Preview { text, .. }
         | Reply::ReviewBundle { text, .. }
         | Reply::DraftApproval { text, .. }
-        | Reply::EditPreview { text, .. } => (text, MAX_TEXT),
+        | Reply::EditPreview { text, .. }
+        | Reply::EditInputPreview { text, .. } => (text, MAX_TEXT),
         _ => return send(out, id, &reply, MAX_REPLY),
     };
     if text.len() > limit {
@@ -2959,6 +3002,66 @@ mod tests {
             Ok(Reply::Preview { text, .. }) if text == "끝"
         ));
         rejects(exchange(Request::CheckSetup, Reply::Checked));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn edit_input_preview_binds_one_prior_baseline_to_its_exact_input() {
+        let body = |revision: &str| format!(r#"{{"revision":{revision},"task":"t"}}"#);
+        let request = |baseline| Request::PreviewEdit {
+            baseline,
+            instruction: "Fix it.".into(),
+        };
+        let preview = |requested, echoed, text: &str, hashed: &str| {
+            exchange(
+                request(requested),
+                Reply::EditInputPreview {
+                    baseline: echoed,
+                    bytes: text.len() as u64,
+                    sha256: review_digest(hashed.as_bytes()),
+                    text: text.into(),
+                },
+            )
+        };
+        let good = body("3");
+        assert!(matches!(
+            preview(3, 3, &good, &good),
+            Ok(Reply::EditInputPreview { baseline: 3, text, .. }) if text == good
+        ));
+        rejects(preview(3, 4, &good, &good));
+        rejects(preview(3, 3, &good, &body("4")));
+        // `exchange` uses request ID 7: the baseline must precede it.
+        for baseline in [0, 7, 8] {
+            let text = body(&baseline.to_string());
+            rejects(preview(baseline, baseline, &text, &text));
+        }
+        for revision in ["4", "03", "+3", "3.0", "\"3\"", ""] {
+            let text = body(revision);
+            rejects(preview(3, 3, &text, &text));
+        }
+        rejects(preview(3, 3, "[3,\"t\"]", "[3,\"t\"]"));
+        // A preparation and its read-only preview never stand in for each other.
+        rejects(exchange(
+            request(3),
+            Reply::ReviewBundle {
+                revision: 3,
+                bytes: good.len() as u64,
+                sha256: review_digest(good.as_bytes()),
+                text: good.clone(),
+            },
+        ));
+        rejects(exchange(
+            Request::PrepareEdit {
+                paths: vec!["a".into()],
+                instruction: "Fix it.".into(),
+            },
+            Reply::EditInputPreview {
+                baseline: 7,
+                bytes: good.len() as u64,
+                sha256: review_digest(good.as_bytes()),
+                text: good.clone(),
+            },
+        ));
     }
 
     #[cfg(unix)]

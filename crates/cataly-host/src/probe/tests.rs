@@ -115,6 +115,22 @@ fn setup_rehearsal_acknowledges_all_settings_then_confirms_exit() {
         evidence(rehearse("confined", &state, FILTER_ACK, "")),
         Ok(())
     );
+    let reordered = FILTER_ACK
+        .replace(
+            r#"["message_update","message_end"]"#,
+            r#"["message_end","message_update"]"#,
+        )
+        .replace(r#"{"type":"response""#, r#"  { "type" : "response""#);
+    let spaced = state.replace(r#""dumpTools":[]"#, r#""dumpTools":[ ]"#);
+    assert_eq!(
+        evidence(rehearse("confined", &spaced, &reordered, "")),
+        Ok(())
+    );
+    let incomplete = FILTER_ACK.replace("message_update", "message_end");
+    assert_eq!(
+        evidence(rehearse("confined", &state, &incomplete, "")),
+        Err((Fault::Protocol, "setup"))
+    );
     let idle = r#"printf '%s\n' '{"type":"session_settled"}'"#;
     assert_eq!(
         evidence(rehearse("confined", &state, FILTER_ACK, idle)),
@@ -168,12 +184,15 @@ fn setup_rehearsal_refuses_any_priced_tooled_or_redirected_route() {
             "{model}"
         );
     }
-    let tooled =
-        setup_state(&zeros).replace(r#""dumpTools":[]"#, r#""dumpTools":[{"name":"write"}]"#);
-    assert_eq!(
-        evidence(rehearse("confined", &tooled, FILTER_ACK, "")),
-        Err((Fault::Protocol, "state"))
-    );
+    for tools in [r#"[{"name":"write"}]"#, "null", "[null]", "{}"] {
+        let tooled =
+            setup_state(&zeros).replace(r#""dumpTools":[]"#, &format!(r#""dumpTools":{tools}"#));
+        assert_eq!(
+            evidence(rehearse("confined", &tooled, FILTER_ACK, "")),
+            Err((Fault::Protocol, "state")),
+            "{tools}"
+        );
+    }
 }
 
 #[test]

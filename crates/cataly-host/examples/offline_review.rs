@@ -106,6 +106,19 @@ fn main() -> std::io::Result<()> {
             } if prepared == revision => sha256,
             reply => return Err(unexpected("PrepareReview", reply)),
         };
+        // A display-only preview uses the original baseline, not the comparison
+        // or the current file. It does not replace the prepared review above.
+        match connection.call(Request::PreviewEdit {
+            baseline,
+            instruction: "Rewrite the first line.".into(),
+        })? {
+            Reply::EditInputPreview { bytes, text, .. }
+                if text.contains("첫 번째 줄") && !text.contains("두 번째 줄") =>
+            {
+                writeln!(out, "Previewed {bytes} bytes of edit input without sending")?;
+            }
+            reply => return Err(unexpected("PreviewEdit", reply)),
+        }
         match connection.call(Request::VerifyReview { revision, sha256 })? {
             Reply::Verified => writeln!(out, "Verified the prepared review")?,
             reply => return Err(unexpected("VerifyReview", reply)),

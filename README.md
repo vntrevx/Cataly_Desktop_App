@@ -33,7 +33,7 @@ cargo test --frozen -p cataly-core -p cataly-protocol -p cataly-host --tests
 
 패키지 간 의존성 규칙은 `python3 scripts/check-boundaries.py`로 별도 검사합니다.
 
-`offline_review`는 임시 폴더에 한글과 CRLF가 포함된 파일을 만들고 기준선 → 비교 → diff → 검토 자료 확인까지 진행합니다. 링크를 통한 접근을 거절하고, 파일을 다시 바꾸면 `Changed`로 거절하는지 확인합니다. `offline_recovery`는 임시 영수증으로 미결 상태와 파일별 반영 결과를 읽습니다. 두 예제 모두 종료할 때 임시 폴더를 제거하며 개인 프로젝트를 수정하지 않습니다.
+`offline_review`는 임시 폴더에서 한글과 CRLF가 포함된 파일의 기준선을 잡고, 변경분과 수정 요청에 들어갈 원문을 따로 확인합니다. 링크 접근을 거절하고, 파일을 다시 바꾸면 검토 자료가 `Changed`로 거절되는지 확인합니다. `offline_recovery`는 임시 영수증으로 미결 상태와 파일별 반영 결과를 읽습니다. 두 예제 모두 종료할 때 임시 폴더를 제거하며 개인 프로젝트를 수정하지 않습니다.
 
 ### Mac에서 프론트 개발 시작하기
 
@@ -49,7 +49,7 @@ Apple Silicon과 Intel 모두 **Mac에서 직접** 최신 안정 Rust와 Xcode C
 
 | 연결 | macOS에서 사용할 기능 |
 | --- | --- |
-| `HostLaunch::Files` | 창별 폴더 탐색·UTF-8 페이지, 기준선·변경 비교·검토 자료 준비와 재검증, 보관한 검토와 대화의 분기·발췌·검색·원문 복사, 저장된 허브 상태 |
+| `HostLaunch::Files` | 창별 폴더 탐색·UTF-8 페이지, 기준선·변경 비교·수정 입력 미리보기·검토 자료 준비와 재검증, 보관한 검토와 대화의 분기·발췌·검색·원문 복사, 저장된 허브 상태 |
 | `HostLaunch::Recovery` | 영수증 목록과 상세 증거 조회. 원문·권한·작업은 복구하지 않음 |
 
 - `HostRole::supported_here()`로 현재 빌드가 지원하는 역할을 구분하세요. Mac 기본 빌드는 `Files`·`Recovery`만 지원합니다. `Local`·`LocalHistory`는 지원하지 않습니다. 검토 자료를 확인해도 파일이나 대화가 전송되지 않습니다.
@@ -144,6 +144,8 @@ fn open(host: &Path, project: String) -> io::Result<Reply> {
 
 새 클라이언트는 `cataly-host capabilities --schema 2`로 협상 프레임 크기(`limits.opening`), 화면 원문 바이트 한도(`viewport`), 창 개수(`windows`), 세션 상한(`session_capacity`, 미지원 시 0)을 조회할 수 있습니다. 역할별 `diagnostic_policy`는 Linux의 `seccomp`·`landlock-seccomp`·`landlock-seccomp-bundled`, Mac의 `seatbelt`·`seatbelt-bundled` 또는 해당 없는 경우 `null`입니다. **빌드에 포함된 진단 방식이지 현재 작동 중인 보호나 모듈 로드 여부를 뜻하지 않습니다.** 기존 `capabilities` 출력과 IPC v2 프레임은 바뀌지 않습니다.
 
+호스트와 앱을 별도로 업데이트한다면 연결 전에 `cataly-host capabilities --schema 3`을 한 번 실행하세요. 스키마 2 정보에 `wire_tags`가 추가됩니다. 예를 들어 `wire_tags.Request`에 `PreviewEdit`이 있는지, 검색에는 `wire_tags.TextQuery`에 `FindPage`가 있는지 확인할 수 있습니다. 이는 **해석할 수 있는 요청 이름**입니다. 실제 지원 역할·인수 형식·승인 여부·OMP 기능과는 다릅니다. 명령이 실패하면 지원 여부를 알 수 없으므로 확인되지 않은 기능을 보내지 마세요.
+
 Swift 등에서 직접 연결한다면 아래는 **읽기 전용 v2** 계약입니다. 앱이 신뢰하는 호스트와 `socketpair(AF_UNIX, SOCK_STREAM, 0, …)` 한 쌍을 사용합니다. 자식의 표준 입력에만 한쪽을 상속하고 부모에서는 그쪽을 닫으세요. 반대쪽 하나로 송수신합니다. 표준 출력·오류 파이프에 응답이 오지 않습니다. 실행 인수는 `connect files` 또는 `connect recovery /절대/기록폴더`입니다. 환경은 비우고 작업 폴더는 `/`로 설정합니다.
 
 각 프레임은 **4바이트 부호 없는 빅엔디언 길이 + 그만큼의 바이트**입니다. 길이에 헤더는 포함하지 않습니다. 아래는 프레임 안의 JSON 예시이며 줄바꿈으로 구분하지 않습니다. UI 스레드와 분리된 작업 하나가 송수신을 맡아야 합니다. 요청과 버전·ID가 같은 응답을 원문까지 모두 읽은 뒤 다음 요청을 보내세요. 원문은 소켓 버퍼보다 클 수 있습니다. 화면 갱신을 기다리느라 읽기를 멈추면 호스트가 응답을 5초 안에 쓰지 못해 연결이 끊길 수 있습니다.
@@ -155,7 +157,7 @@ Swift 등에서 직접 연결한다면 아래는 **읽기 전용 v2** 계약입�
 ```
 
 - ID `0`은 역할 협상 전용입니다. `role`이 요청한 `Files` 또는 `Recovery`와 일치하고 두 역할 모두 `hints`와 `standby`가 `false`인지 확인하세요. 이후 ID는 `1`부터 매번 1씩 증가합니다. `Recovery` 목록 요청은 `"body":"Recovery"`입니다.
-- 협상은 512바이트, 이후 요청 JSON은 32 KiB, 응답 JSON은 192 KiB까지입니다. `body.Preview`, `body.ReviewBundle`, `body.Viewport`에는 **별도 길이 헤더가 있는 UTF-8 원문 프레임**이 바로 뒤에 옵니다. 빈 문자열도 헤더가 있습니다. 최대 128 KiB(`Viewport`는 16 KiB)이며 `ReviewBundle`은 `bytes`와 SHA-256까지 대조합니다. 원문의 `offset`은 UTF-8 바이트입니다.
+- 협상은 512바이트, 이후 요청 JSON은 32 KiB, 응답 JSON은 192 KiB까지입니다. `body.Preview`, `body.ReviewBundle`, `body.EditInputPreview`, `body.Viewport`에는 **별도 길이 헤더가 있는 UTF-8 원문 프레임**이 바로 뒤에 옵니다. 빈 문자열도 헤더가 있습니다. 최대 128 KiB(`Viewport`는 16 KiB)이며 `ReviewBundle`과 `EditInputPreview`는 `bytes`와 SHA-256까지 대조합니다. 원문의 `offset`은 UTF-8 바이트입니다.
 - 부분 읽기·쓰기를 처리하고 길이는 할당 전에 검사하세요. `body.Error`는 작업 결과입니다. 응답 형식·ID·대상 불일치, 기한 초과, 중간 단절은 연결을 폐기하고 요청을 반복하지 않습니다. 전체 타입은 `crates/cataly-protocol/src/lib.rs`의 `Request`와 `Reply`가 기준입니다.
 
 실제 호스트와 대조하는 표본: [파일·보조 창](crates/cataly-host/tests/fixtures/files-v2.jsonl), [영수증·상세 조회](crates/cataly-host/tests/fixtures/recovery-v2.jsonl), [대화 스크롤](crates/cataly-host/tests/fixtures/viewport-v2.jsonl). `send`와 `receive`는 각각 요청과 응답 JSON 객체, `utf8`은 뒤따르는 별도 원문입니다. `$ROOT`는 임시 프로젝트 또는 대화 파일의 절대 경로로 바꾸세요. 각 값의 **인코딩된 바이트 수**를 헤더에 넣습니다. JSONL의 바깥 키와 줄바꿈은 보내지 않습니다. `cargo test --frozen -p cataly-host --test native_wire`로 표본을 검사합니다.
@@ -164,7 +166,14 @@ Swift 등에서 직접 연결한다면 아래는 **읽기 전용 v2** 계약입�
 
 여러 파일의 `Compare` 도중 프로젝트 폴더가 바뀌면 비교 결과를 사용하지 마세요. 같은 연결에서 원래 폴더를 복원한 뒤 같은 `baseline`으로 다시 비교할 수 있습니다. `Open`에 성공하면 기존 기준은 사라집니다. 새 비교 결과로 검토 자료를 다시 준비하세요.
 
-폴더 이어 읽기·파일 위치 이동·단일 파일 비교·선택 범위 변환·검색 결과 묶음·`RecoverEdits`·`MatchSavedEdits`·`CheckSetup`은 이 버전의 호스트와 함께 사용하세요. 기존 `capabilities` 출력이나 IPC v2 번호만으로는 구버전과 구분할 수 없습니다. 앱과 같은 소스 버전에서 빌드한 호스트를 함께 배포하고, 실행 중인 연결에 시험 요청을 보내지 마세요. 구버전 호스트는 모르는 요청을 받으면 연결을 닫습니다.
+기존 스키마 1·2나 IPC v2 번호만으로는 새 요청의 지원 여부를 알 수 없습니다. 같은 소스에서 빌드한 호스트를 함께 배포하거나 스키마 3에서 요청 이름을 확인하세요. 실행 중인 연결에 시험 요청을 보내지 마세요. 구버전 호스트는 모르는 요청을 받으면 연결을 닫습니다.
+
+#### 수정 요청에 담길 원문 미리보기
+
+`Files` 또는 `Workspace`에서 `Open`과 `Baseline`을 마친 뒤 같은 창에서 `{"PreviewEdit":{"baseline":2,"instruction":"첫 줄 수정"}}`처럼 요청합니다. `2`는 실제로 받은 기준선 번호로 바꾸세요. [네이티브 요청과 응답 표본](crates/cataly-host/tests/fixtures/edit-input-v2.jsonl)처럼 `EditInputPreview.baseline`을 대조하고 별도 원문을 읽습니다.
+
+- 원문에는 기준선을 잡을 때 선택한 파일 **전체**가 그때의 순서와 내용으로 들어갑니다. 이후 `Compare` 결과나 현재 디스크 내용이 아닙니다. 읽지 못한 파일, 제외 경로, 4 KiB를 넘는 지시문, 인코딩 후 128 KiB를 넘는 입력은 거절합니다.
+- **표시 전용**입니다. OMP를 실행하거나 전송·적용 권한을 만들지 않고 기존 검토 자료도 바꾸지 않습니다. 실제 전송 시에는 `Local` 또는 `LocalHistory`에서 `PrepareEdit`이 새로 반환한 내용을 다시 확인해야 합니다.
 
 #### 큰 폴더 이어 읽기
 
@@ -238,13 +247,19 @@ cargo run --frozen -p cataly-host --example local_chat -- \
 
 `--resume SESSION_UUID`는 같은 기록 폴더에서 저장한 `.review` 파일의 이름(확장자 제외)을 받습니다. 같은 포트·모델로 보낼 대화와 새 질문을 확인하고 `RESUME-ONCE`로 승인하세요. OMP 세션 ID는 유지하되 **검증한 사본에만** 한 턴을 추가합니다. 새 UUID의 `.jsonl`과 `.review`가 생기며 원본과 이전 영수증도 계속 필요합니다. 도구 없는 선형 기록만 허용합니다(기록 4 MiB, 미리보기 128 KiB, 총 32턴 이내).
 
-이어쓰기에는 OMP 19.8.1·19.8.2·19.8.3을 사용하세요. 기록 안의 버전은 정상 종료 뒤 다음 턴에서만 바뀔 수 있습니다. 기존 기록은 전송 전에 검사하지만 새 턴의 기록은 응답 후에 검사합니다. 지원하지 않는 엔진으로 실행하면 전송은 됐지만 보관이 거절될 수 있으므로 자동으로 다시 보내지 마세요.
+이어쓰기는 OMP 릴리스 번호 대신 **기록 형식과 실제 RPC 응답**으로 호환성을 판단합니다. 정상 종료한 턴 사이에는 엔진 버전이 달라도 됩니다. 같은 턴 안에서 버전이 섞이거나 도구·모델·승인 내용이 다르면 거절합니다.
+
+전송 전에는 격리된 사본을 연 OMP에 [`get_entries`로 마지막 항목 이후의 변경](https://github.com/can1357/oh-my-pi/blob/v19.8.4/docs/rpc.md#L1122-L1126)을 한 번만 묻습니다. 기존 기록 끝에 새 세션 활성화 항목 하나가 연결됐는지 확인하지 못하면 질문을 보내지 않습니다. 새 대화나 파일 조회에는 이 절차가 없습니다. 전송 후에는 OMP가 종료한 뒤 원본과 추가된 기록을 다시 대조합니다. **전송이 됐어도 보관은 실패할 수 있습니다.** 영수증과 결과를 먼저 확인하고 자동으로 다시 보내지 마세요.
+
+OMP가 이어쓰기 중 [시스템 지시문을 갱신](https://github.com/can1357/oh-my-pi/blob/v19.8.4/docs/session.md#L444-L446)하면 새 사본에도 그 지시문 원문이 포함됩니다. 새 질문 바로 앞에 한 번만 허용하고, 실제로 로컬 모델에 보낸 지시문과 내용이 일치하는지 대조합니다. 확인할 수 없으면 새 사본은 보관하지 않습니다.
 
 `cataly-host branches /절대/기록.jsonl`로 분기 끝 ID를 찾습니다. 다음 실행 때 `local_chat` 인수 끝에 `--branch /절대/기록.jsonl 00000002`처럼 실제 ID를 지정하세요. 선택한 분기의 사용자·어시스턴트 텍스트와 새 질문을 확인한 뒤 **새 대화**로 이어갑니다. 원본을 열어 쓰거나 과거 권한·명령·설정을 복원하지 않습니다. 4 MiB 이내의 비공개 OMP v3 기록만 허용하고 누락·잘림·도구·미디어가 있는 분기나 사용자 메시지로 끝나는 분기는 거절합니다. UUID 이름의 Cataly 원본은 영수증도 대조합니다.
 
 로컬 서버가 HTTP 401·403(인증), 402(결제), 429(한도)를 반환하면 해당 호스트의 다른 모델 작업도 중단하고 추가 전송을 막습니다. `ProviderStatus`는 서버를 호출하지 않고 로컬 대상과 보류 사유를 반환합니다. 재시작 후에도 같은 영수증 폴더의 미결 기록이나 검사 오류가 있으면 `Unresolved`로 표시하고 새 실행을 막습니다. 계정·모델 전환, 리셋 사용, 유료 요청은 지원하지 않습니다. 서버가 외부로 중계하거나 비용을 발생시키지 않는지는 직접 확인해야 합니다.
 
-#### 임시 초안 쓰기 (OMP 19.8.1·19.8.2)
+#### 임시 초안 쓰기
+
+OMP의 `write` 도구가 보내는 설명과 입력 형식이 검증한 계약과 일치해야 합니다. 설명도 모델에 전달되는 지시문이므로 달라지면 버전 번호와 관계없이 모델 전송 전에 거절합니다.
 
 `local_chat` 끝에 다른 옵션 없이 `--draft`를 붙이고 `draft.txt`에 쓸 내용을 요청하세요. `DRAFT-ONCE`는 로컬 모델 전송 한 번만 허용합니다. OMP가 `write`를 요청하면 경로와 내용, 지문을 확인하고 `WRITE-ONCE`로 별도 승인하세요. Enter는 거절입니다. 격리된 임시 폴더의 `draft.txt`만 허용하며, 결과를 대조한 뒤 임시 폴더를 제거합니다. 프로젝트에는 쓰지 않고 도구 결과도 모델에 다시 보내지 않습니다.
 
@@ -518,7 +533,7 @@ target/debug/cataly-host review "$PWD" src/main.rs Cargo.toml
 
 ### 로컬 모델 검토 (Linux 실험 기능)
 
-`review-local`은 외부 중계와 과금이 없는 **신뢰하는 로컬 전용 서버**가 필요합니다. 서버가 요청을 다시 외부로 보내는지는 Cataly에서 통제할 수 없습니다. 서버는 `127.0.0.1`에서 인증 없이 OpenAI 호환 `/v1/chat/completions`를 제공해야 합니다. 실행 파일은 신뢰하는 Sandlock CLI 0.9.3과 OMP 19.7.1의 절대 경로를 지정합니다.
+`review-local`은 외부 중계와 과금이 없는 **신뢰하는 로컬 전용 서버**가 필요합니다. 서버가 요청을 다시 외부로 보내는지는 Cataly에서 통제할 수 없습니다. 서버는 `127.0.0.1`에서 인증 없이 OpenAI 호환 `/v1/chat/completions`를 제공해야 합니다. 신뢰하는 Sandlock CLI와 OMP의 실행 파일 절대 경로를 지정합니다. 기존 확인 환경은 Sandlock CLI 0.9.3과 OMP 19.7.1입니다.
 
 실행 파일은 본인 또는 시스템 소유여야 합니다. 다른 사용자가 쓸 수 있는 파일, 특권이 붙은 파일, 호스트보다 넓은 그룹에 쓰기를 허용한 파일은 거부합니다. 작업 중 바이너리나 보관 폴더의 권한·소유권이 변경되면 해당 실행을 중단합니다. 실행 파일을 업데이트할 때는 진행 중인 작업을 먼저 정리하고 앱을 다시 여세요.
 

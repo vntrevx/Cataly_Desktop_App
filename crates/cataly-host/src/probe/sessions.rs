@@ -336,6 +336,7 @@ pub(crate) fn serve(
                     | Request::ReleaseReview { .. }
                     | Request::PrepareReview { .. }
                     | Request::VerifyReview { .. }
+                    | Request::PreviewEdit { .. }
             )
         {
             return views.dispatch(request, id, |project, _, request| {

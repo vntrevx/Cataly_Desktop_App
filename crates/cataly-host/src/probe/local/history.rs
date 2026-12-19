@@ -112,6 +112,21 @@ impl<'a> Source<'a> {
         })
     }
 
+    /// At approval the selected branch has already been decoded. A full
+    /// digest recheck needs no second owned copy of the transcript.
+    #[cfg(target_os = "linux")]
+    pub(super) fn verify_context(
+        path: &Path,
+        leaf: &str,
+        digest: &[u8; 32],
+    ) -> std::result::Result<(), Fault> {
+        Self::validate(path, Some(leaf))?;
+        if !storage::matches(path, MAX_TOTAL, digest).map_err(Self::read_fault)? {
+            return Err(Fault::Changed);
+        }
+        Ok(())
+    }
+
     /// Adopts archive bytes whose digest a review receipt already verified.
     /// Always the latest unique tip; receipts never select an interior leaf.
     pub(super) fn receipted(bytes: Vec<u8>, digest: [u8; 32]) -> Self {
@@ -389,7 +404,7 @@ pub(super) fn save(
         if extract(bytes, session, bundle)? != answer {
             return Err(bad());
         }
-        Ok(())
+        Ok(review_digest(bytes))
     })
 }
 
@@ -399,7 +414,7 @@ fn retain(
     records: &Path,
     session: &str,
     expected_name: Option<&str>,
-    validate: impl FnOnce(&[u8]) -> Result<()>,
+    validate_and_hash: impl FnOnce(&[u8]) -> Result<[u8; 32]>,
 ) -> Result<[u8; 32]> {
     use std::{fs, io::Read, os::unix::fs::OpenOptionsExt};
     let directory = crate::project::open_local_dir(home.join("history").to_str().ok_or_else(bad)?)
@@ -425,8 +440,7 @@ fn retain(
     if bytes.len() as u64 != meta.len() {
         return Err(bad());
     }
-    validate(&bytes)?;
-    let digest = review_digest(&bytes);
+    let digest = validate_and_hash(&bytes)?;
     storage::create(&records.join(format!("{session}.jsonl")), &bytes)?;
     Ok(digest)
 }

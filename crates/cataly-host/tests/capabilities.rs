@@ -103,6 +103,51 @@ fn schema_two_adds_only_static_limits_and_diagnostic_policies() {
 }
 
 #[test]
+fn schema_three_adds_request_decoder_tags_to_schema_two() {
+    let schema_two: Value =
+        serde_json::from_str(&discovery_line(&["capabilities", "--schema", "2"])).unwrap();
+    let mut schema_three: Value =
+        serde_json::from_str(&discovery_line(&["capabilities", "--schema", "3"])).unwrap();
+    assert_eq!(schema_three["schema"], json!(3));
+    let wire_tags = schema_three
+        .as_object_mut()
+        .unwrap()
+        .remove("wire_tags")
+        .unwrap();
+    schema_three["schema"] = json!(2);
+    assert_eq!(schema_three, schema_two);
+
+    let tags = wire_tags.as_object().unwrap();
+    for (name, variants) in [
+        (
+            "Request",
+            &["PreviewEdit", "PrepareEdit", "InWindow", "Text"][..],
+        ),
+        ("ContextSource", &["Delegate"]),
+        ("Fault", &["Changed"]),
+        ("RecordKind", &["Apply"]),
+        ("ReviewSide", &["Diff"]),
+        ("SessionPhase", &["Closed"]),
+        ("TextQuery", &["Utf16Range", "FindPage", "PreviousViewport"]),
+        ("TextSource", &["TurnPin"]),
+    ] {
+        let found = tags[name].as_array().unwrap();
+        for &variant in variants {
+            assert!(
+                found.iter().any(|tag| tag.as_str() == Some(variant)),
+                "{name} missing {variant}: {found:?}"
+            );
+        }
+    }
+    assert_eq!(
+        tags["HubArea"],
+        json!(["hub", "work", "workers", "jobs", "stats"])
+    );
+    assert!(!tags.contains_key("Reply"));
+    assert!(!tags.contains_key("HostRole"));
+}
+
+#[test]
 fn the_launcher_refuses_every_role_and_receipt_discovery_omits() {
     let found: Value = serde_json::from_str(&discovery_line(&["capabilities"])).unwrap();
     let path = Path::new("/nonexistent/cataly");
@@ -155,10 +200,11 @@ fn discovery_rejects_invalid_schema_and_extra_arguments() {
         &["capabilities", "extra"][..],
         &["capabilities", "--schema"],
         &["capabilities", "--schema", "1"],
-        &["capabilities", "--schema", "3"],
+        &["capabilities", "--schema", "4"],
         &["capabilities", "--schema", "invalid"],
         &["capabilities", "--schema", "linux-bundled-omp"],
         &["capabilities", "--schema", "2", "extra"],
+        &["capabilities", "--schema", "3", "extra"],
         &[
             "capabilities",
             "--schema",

@@ -3,6 +3,8 @@
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod ipc;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+mod payload;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod probe;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod project;
@@ -68,17 +70,19 @@ fn main() -> ExitCode {
     let mut mode = args.next();
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if mode.as_deref() == Some("capabilities".as_ref()) {
-        return match args.next().as_deref() {
-            None => ipc::capabilities::cli(false),
-            Some(flag)
-                if flag == "--schema"
-                    && args.next().as_deref() == Some("2".as_ref())
-                    && args.next().is_none() =>
-            {
-                ipc::capabilities::cli(true)
+        let schema = match args.next().as_deref() {
+            None => 1,
+            Some(flag) if flag == "--schema" => {
+                let value = args.next();
+                match value.as_deref().and_then(std::ffi::OsStr::to_str) {
+                    Some("2") if args.next().is_none() => 2,
+                    Some("3") if args.next().is_none() => 3,
+                    _ => return ExitCode::from(2),
+                }
             }
-            _ => ExitCode::from(2),
+            _ => return ExitCode::from(2),
         };
+        return ipc::capabilities::cli(schema);
     }
     let connect = mode.as_deref() == Some("connect".as_ref());
     if connect {

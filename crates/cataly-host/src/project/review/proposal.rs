@@ -3,7 +3,7 @@
 //! only; nothing here resolves an archived path or reads a project file.
 use super::{Item, Project, bundle, check_rel, diff, private};
 use cataly_protocol::{
-    Fault, MAX_REVIEW_FILES, MAX_TEXT, SavedEditFile, SavedEditState, review_digest,
+    Fault, MAX_REVIEW_FILES, MAX_TEXT, Reply, SavedEditFile, SavedEditState, review_digest,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -219,7 +219,64 @@ pub(crate) fn archived_edit(input: &str, revision: u64, answer: &str) -> Result<
     archived_proposal(input, revision, answer).map(|proposal| proposal.text)
 }
 
+/// The one edit input encoder, shared by a live preparation and its
+/// read-only preview so both yield the same bytes at the same revision.
+/// `items` are distinct checked paths with their captures, in selection
+/// order; the caller has validated `instruction`. Nothing is read here.
+pub(super) fn edit_input(
+    revision: u64,
+    instruction: &str,
+    items: &[Item],
+) -> Result<String, Fault> {
+    let mut remaining = MAX_TEXT;
+    let untrusted = items
+        .iter()
+        .enumerate()
+        .map(|(index, item)| {
+            if private(&item.path) {
+                return Err(Fault::Denied);
+            }
+            let text = item.before.as_deref().map_err(|f| *f)?;
+            remaining = remaining.checked_sub(text.len()).ok_or(Fault::TooLarge)?;
+            Ok(Source {
+                index,
+                path: Cow::Borrowed(&item.path),
+                text: Cow::Borrowed(text),
+            })
+        })
+        .collect::<Result<_, Fault>>()?;
+    crate::payload::json(&Input {
+        revision,
+        task: Cow::Borrowed(TASK),
+        instruction: Cow::Borrowed(instruction),
+        untrusted,
+    })
+}
+
 impl Project {
+    /// Files and Workspace only. The exact edit input a `PrepareEdit` at
+    /// revision `baseline` would send, from the original captures of this
+    /// connection's existing baseline in selection order. Never rereads a
+    /// file or uses a later comparison; it changes no review, preparation
+    /// or cursor and grants nothing.
+    pub(crate) fn preview_edit(&self, baseline: u64, instruction: &str) -> Result<Reply, Fault> {
+        bundle::validate(instruction)?;
+        let items = &self
+            .review
+            .as_ref()
+            .filter(|r| r.baseline == baseline)
+            .ok_or(Fault::Changed)?
+            .items;
+        self.verify()?;
+        let text = edit_input(baseline, instruction, items)?;
+        Ok(Reply::EditInputPreview {
+            baseline,
+            bytes: text.len() as u64,
+            sha256: review_digest(text.as_bytes()),
+            text,
+        })
+    }
+
     /// Classifies each edit of one archived proposal, in displayed order,
     /// against only the original captures of this connection's existing
     /// baseline: never a later comparison or the live project. `saved` runs
