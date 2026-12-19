@@ -185,19 +185,7 @@ fn verify_relay(port: u16, destination: u16) -> io::Result<()> {
             "non-relay connection",
         )?;
     }
-    // Darwin's `localhost` includes ::1. A non-listening pin held by the
-    // trusted parent makes that address unusable even after controller loss.
-    match TcpStream::connect_timeout(&(Ipv6Addr::LOCALHOST, port).into(), timeout) {
-        Err(e)
-            if matches!(
-                e.kind(),
-                ErrorKind::ConnectionRefused | ErrorKind::PermissionDenied
-            ) =>
-        {
-            Ok(())
-        }
-        _ => Err(Error::other("IPv6 relay port not reserved")),
-    }
+    Ok(())
 }
 
 #[cfg(any(test, feature = "macos-local"))]
@@ -208,11 +196,16 @@ pub(super) fn pin_v6(port: u16) -> io::Result<std::os::fd::OwnedFd> {
     };
     let fd = socket(AddressFamily::INET6, SocketType::STREAM, None)?;
     fcntl_setfd(&fd, FdFlags::CLOEXEC)?;
-    bind(
-        &fd,
-        &std::net::SocketAddrV6::new(Ipv6Addr::LOCALHOST, port, 0, 0),
-    )?;
-    Ok(fd)
+    let address = std::net::SocketAddrV6::new(Ipv6Addr::LOCALHOST, port, 0, 0);
+    bind(&fd, &address)?;
+    // Seatbelt includes ::1 in localhost. Prove exclusive ownership before
+    // launch, rather than inferring it from a failed or timed-out connect.
+    // Neither parent ever calls listen on this socket.
+    match TcpListener::bind(address) {
+        Err(error) if error.kind() == ErrorKind::AddrInUse => Ok(fd),
+        Err(error) => Err(error),
+        Ok(_) => Err(Error::other("IPv6 relay port is reusable")),
+    }
 }
 
 // Seatbelt literal rules use the kernel's spelling even on case-folding
@@ -521,14 +514,14 @@ mod tests {
         let relay = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = relay.local_addr().unwrap().port();
         let _v6 = pin_v6(port).unwrap();
+        let other = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        exercise_profile(Some((port, other.local_addr().unwrap().port())));
         assert_eq!(
             TcpListener::bind((Ipv6Addr::LOCALHOST, port))
                 .unwrap_err()
                 .kind(),
             ErrorKind::AddrInUse
         );
-        let other = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        exercise_profile(Some((port, other.local_addr().unwrap().port())));
         relay.set_nonblocking(true).unwrap();
         assert!(relay.accept().unwrap().1.ip().is_loopback());
         other.set_nonblocking(true).unwrap();
@@ -610,6 +603,19 @@ mod tests {
             TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, port).into(), timeout)
                 .expect("connect to the relay");
             verify_relay(port, other).unwrap();
+            // The parent proves exclusion before and after this test. A
+            // non-listening port may silently drop a SYN instead of resetting.
+            let denied = TcpStream::connect_timeout(&(Ipv6Addr::LOCALHOST, port).into(), timeout)
+                .expect_err("unexpected listener on the pinned IPv6 port");
+            assert!(
+                matches!(
+                    denied.kind(),
+                    ErrorKind::ConnectionRefused
+                        | ErrorKind::PermissionDenied
+                        | ErrorKind::TimedOut
+                ),
+                "unexpected result for the IPv6 pin: {denied}"
+            );
             refused(
                 UdpSocket::bind((Ipv4Addr::LOCALHOST, port)),
                 "UDP on relay port",
