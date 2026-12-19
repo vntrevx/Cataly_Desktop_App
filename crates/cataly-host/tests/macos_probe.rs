@@ -981,7 +981,8 @@ fn main() {
     };
     assert_eq!(argument("--mode"), "rpc-ui");
     assert_eq!(argument("--model"), "cataly-local/offline");
-    assert_eq!(env::var("BUN_JSC_useJIT").unwrap(), "0");
+    assert_eq!(env::var("BUN_JSC_useDFGJIT").unwrap(), "0");
+    assert!(env::var_os("BUN_JSC_useJIT").is_none());
     for flag in [
         "--offline",
         "--no-tools",

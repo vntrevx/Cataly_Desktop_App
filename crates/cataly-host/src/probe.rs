@@ -483,10 +483,9 @@ fn prepare_diagnostic(engine: &Path, home: &Path, session: &str, bundled: bool) 
     if bundled {
         command.env("PI_NATIVES_DIR", engine.join("natives"));
     }
-    #[cfg(target_os = "linux")]
+    // Disabling JIT entirely on Darwin can also hide SharedArrayBuffer,
+    // which OMP needs before it can send the first RPC frame.
     command.env("BUN_JSC_useDFGJIT", "0");
-    #[cfg(target_os = "macos")]
-    command.env("BUN_JSC_useJIT", "0");
     command
 }
 
