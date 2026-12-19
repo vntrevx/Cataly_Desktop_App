@@ -952,8 +952,11 @@ impl Scratch {
         let label = home.file_name().and_then(|part| part.to_str()).unwrap();
         let suffix = label.strip_prefix("cataly-probe-").unwrap();
         assert!(!suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric()));
+        // OMP may spell the system temporary directory as /tmp. Compare
+        // text exactly, then observe only the independently constructed path.
+        let spelling = workspace.strip_prefix("/private").unwrap_or(workspace);
+        assert_eq!(spelling, format!("/tmp/{label}/workspace"));
         let home = Path::new("/private/tmp").join(label);
-        assert_eq!(home.join("workspace").as_os_str(), workspace);
         let metadata = home.symlink_metadata().unwrap();
         assert!(metadata.is_dir());
         assert_eq!(metadata.uid(), rustix::process::geteuid().as_raw());

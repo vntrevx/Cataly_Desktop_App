@@ -187,20 +187,6 @@ impl<'a> Message<'a> {
         };
         let reminder: TextPart<'_> = object(reminder)?;
         let approved: TextPart<'_> = object(approved)?;
-        #[cfg(all(target_os = "macos", debug_assertions))]
-        eprintln!(
-            "native stage: reminder parsed={} today={} cwd={} private={} short={} home={} ends={} suffix={}",
-            reminder_workspace(&reminder.text).is_some(),
-            reminder.text.starts_with("<system-reminder>\nToday: "),
-            reminder.text.contains("; current working directory: '"),
-            reminder.text.contains("'/private/tmp/cataly-probe-"),
-            reminder.text.contains("'/tmp/cataly-probe-"),
-            reminder.text.contains("'~/workspace'"),
-            reminder.text.contains("/workspace'"),
-            reminder
-                .text
-                .ends_with("'. Do not repeat this information in your reply.\n</system-reminder>")
-        );
         if reminder.kind != "text" || approved.kind != "text" || !matches(&reminder.text) {
             return Err(Failure::Denied);
         }
@@ -324,9 +310,7 @@ fn resume(
     for (index, (raw, expected)) in messages.iter().zip(expected).enumerate() {
         let message: Message<'_> = object(raw)?;
         let actual = if index == source.messages.len() {
-            message.user_text(true, |r| {
-                reminder_workspace(r).is_some_and(|s| workspace.as_os_str() == s)
-            })?
+            message.user_text(true, |r| matches_workspace(r, workspace))?
         } else if index % 2 == 0 {
             message.user_text(true, |r| r == source.reminders[index / 2])?
         } else {
@@ -340,6 +324,26 @@ fn resume(
         }
     }
     Ok(())
+}
+
+fn matches_workspace(reminder: &str, workspace: &Path) -> bool {
+    let Some(path) = reminder_workspace(reminder) else {
+        return false;
+    };
+    if workspace.as_os_str() == path {
+        return true;
+    }
+    // OMP may render Darwin's /private/tmp as /tmp. Compare only that
+    // spelling against the host's own path. Never resolve engine input.
+    #[cfg(target_os = "macos")]
+    if let Some(suffix) = path.as_bytes().strip_prefix(b"/tmp/") {
+        return workspace
+            .as_os_str()
+            .as_encoded_bytes()
+            .strip_prefix(b"/private/tmp/")
+            == Some(suffix);
+    }
+    false
 }
 
 pub(super) fn validate(
@@ -374,8 +378,6 @@ pub(super) fn validate(
         return Err(Failure::Denied);
     }
 
-    #[cfg(all(target_os = "macos", debug_assertions))]
-    eprintln!("native stage: matched route and options");
     let prior = history.as_ref().map_or(0, |h| h.stamps.len());
     #[cfg(target_os = "linux")]
     if prior != 0 && !matches!(mode, Operation::Normal) {
@@ -397,16 +399,7 @@ pub(super) fn validate(
     }
     let current = payload.messages[prior.max(1)];
     let user: Message<'_> = object(current)?;
-    if user.user_text(prior == 0, |r| {
-        let exact = reminder_workspace(r).is_some_and(|s| workspace.as_os_str() == s);
-        #[cfg(all(target_os = "macos", debug_assertions))]
-        eprintln!(
-            "native stage: exact workspace={exact} contains={}",
-            workspace.to_str().is_some_and(|p| r.contains(p))
-        );
-        exact
-    })? != text
-    {
+    if user.user_text(prior == 0, |r| matches_workspace(r, workspace))? != text {
         return Err(Failure::Denied);
     }
 
@@ -663,6 +656,37 @@ mod tests {
         source.messages.clear();
         body["messages"].as_array_mut().unwrap().remove(1);
         assert!(check_resume(&source, &body).is_err());
+    }
+
+    #[test]
+    fn workspace_spelling_never_changes_the_approved_directory() {
+        let owned = "/private/tmp/cataly-probe-sample/workspace";
+        let attempt = |shown: &str| {
+            validate(
+                BODY.replace(WORKSPACE, shown).as_bytes(),
+                MODEL,
+                APPROVED,
+                Path::new(owned),
+                None,
+                #[cfg(target_os = "linux")]
+                Operation::Normal,
+            )
+        };
+        attempt(owned).unwrap();
+        assert_eq!(attempt(WORKSPACE).is_ok(), cfg!(target_os = "macos"));
+        for other in [
+            "/tmp/cataly-probe-sibling/workspace",
+            "/tmp/../tmp/cataly-probe-sample/workspace",
+            "/tmp//cataly-probe-sample/workspace",
+            "/tmp/cataly-probe-sample/workspace/.",
+            "/private/tmp/cataly-probe-sample/Workspace",
+        ] {
+            assert_eq!(attempt(other), Err(Failure::Denied));
+        }
+        assert_eq!(
+            check(&BODY.replace(WORKSPACE, owned), MODEL),
+            Err(Failure::Denied)
+        );
     }
 
     #[test]

@@ -200,6 +200,7 @@ if [ -n "$feature" ]; then
             macos_local_rejects_other_guards_and_standby_before_resolving_the_host \
             macos_local_negotiates_only_the_hint_channel_without_starting_a_worker \
             probe::local::policy::replacing_a_trusted_engine_invalidates_existing_approval_permanently \
+            probe::local::body::tests::workspace_spelling_never_changes_the_approved_directory \
             probe::receipt::storage::pending_review_refuses_a_replaced_name_or_parent \
             probe::local::journal::writer::reservations_count_ignored_entries_and_cannot_be_refilled \
             probe::review::control_close_is_detected_without_stealing_a_request
@@ -244,7 +245,6 @@ PY
         /bin/cat "$report"
         require_passed tests::macos_engine_check_live_omp
         if [ "$feature" = macos-local ]; then
-            export CATALY_NATIVE_STAGE=1
             cargo_native test -p cataly-host --features macos-local --test macos_local -- \
                 --ignored --exact macos_local_live_omp macos_local_controller_loss_does_not_replay \
                 macos_local_cancel_is_scoped \

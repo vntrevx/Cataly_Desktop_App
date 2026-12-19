@@ -629,11 +629,7 @@ impl Worker<'_> {
     ) -> Result<T, Failure> {
         tokio::select! {
             biased;
-            _ = Self::accept(listener) => {
-                #[cfg(all(target_os = "macos", debug_assertions))]
-                eprintln!("native stage: second connection");
-                Err(Failure::Denied)
-            }
+            _ = Self::accept(listener) => Err(Failure::Denied),
             result = work => result,
         }
     }
@@ -671,15 +667,11 @@ impl Worker<'_> {
     ) -> Result<(), Failure> {
         // The static profile needs exactly one connection, after the prompt.
         let (mut client, _) = Self::accept(self.listener).await.map_err(|_| Failure::Io)?;
-        #[cfg(all(target_os = "macos", debug_assertions))]
-        eprintln!("native stage: relay accepted");
         if !started.load(Ordering::Relaxed) {
             return Err(Failure::Denied);
         }
         let sending = async {
             let bytes = transport::receive(&mut client, &self.path, self.relay_port).await?;
-            #[cfg(all(target_os = "macos", debug_assertions))]
-            eprintln!("native stage: relay headers accepted");
             body::validate(
                 &bytes,
                 &self.endpoint.model,
@@ -689,8 +681,6 @@ impl Worker<'_> {
                 #[cfg(target_os = "linux")]
                 self.operation,
             )?;
-            #[cfg(all(target_os = "macos", debug_assertions))]
-            eprintln!("native stage: approved body matched");
             transport::forward(
                 &self.endpoint.hold,
                 &mut client,
