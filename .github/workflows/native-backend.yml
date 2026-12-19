@@ -63,14 +63,15 @@ jobs:
             fi
             codesign --verify --strict "$component"
           done
+          printf 'GATE_STARTED=%s\n' "$(date '+%Y-%m-%d %H:%M:%S')" >> "$GITHUB_ENV"
           ./scripts/check-macos.sh --probe-bundled "$scratch/omp"
       - name: Classify test sandbox denials without logging paths or messages
-        if: failure()
+        if: failure() && env.GATE_STARTED != ''
         shell: bash
         run: |
           set -euo pipefail
           # Do not export the raw system log, arguments, or crash reports.
-          /usr/bin/log show --style compact --last 5m \
+          /usr/bin/log show --style compact --start "$GATE_STARTED" \
             --predicate 'eventMessage CONTAINS "Sandbox: cataly_host" OR eventMessage CONTAINS "Sandbox: cataly-host" OR eventMessage CONTAINS "Sandbox: omp(" OR eventMessage CONTAINS "Sandbox: sandbox-exec("' |
           awk '
             match($0, /deny\([0-9]+\) [a-zA-Z0-9_-]+/) {
@@ -81,10 +82,15 @@ jobs:
               else if (/ \/usr\/lib\//) category = "library"
               else if (/ \/private\/var\/db\/dyld/) category = "dyld-cache"
               else if (/ \/private\/var\/db\//) category = "system-db"
+              else if (/ \/private\/etc\//) category = "system-config"
+              else if (/ \/Library\//) category = "system-library"
+              else if (/ \/private\/var\/folders\//) category = "user-cache"
+              else if (/ \/System\/Volumes\/Data\//) category = "data-alias"
               else if (/ \/System\//) category = "system"
               else if (/ \/private\/tmp\/cataly-probe-/) category = "scratch"
               else if (/ \/dev\//) category = "device"
               else if (/ \/Users\/runner\/\.cataly-macos/) category = "test-build"
+              else if (/ \/Users\//) category = "user-data"
               else if (/ com\.apple\./) category = "system-service"
               print op, category
             }

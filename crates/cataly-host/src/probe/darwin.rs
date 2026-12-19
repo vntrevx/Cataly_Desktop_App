@@ -351,6 +351,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     const CHILD: &str = "CATALY_DARWIN_CONFINED_CHILD";
+    const SIBLING: &str = "CATALY_DARWIN_SIBLING_FIXTURE";
 
     fn private() -> tempfile::TempDir {
         tempfile::Builder::new()
@@ -363,6 +364,10 @@ mod tests {
     #[test]
     fn profile_refuses_network_fork_and_outside_files_in_a_real_child() {
         let home = private();
+        let sibling = private();
+        let sample = sibling.path().join("outside");
+        fs::write(&sample, b"synthetic").unwrap();
+        assert_eq!(fs::read(&sample).unwrap(), b"synthetic");
         let host = fs::canonicalize(std::env::current_exe().unwrap()).unwrap();
         let (_, module) = module_path!().split_once("::").unwrap();
         let output = confined(&host, Path::new("/usr/bin/true"), home.path(), None)
@@ -376,6 +381,7 @@ mod tests {
                 "--color=never",
             ])
             .env(CHILD, "1")
+            .env(SIBLING, &sample)
             .output()
             .unwrap();
         let log = || {
@@ -407,6 +413,37 @@ mod tests {
         let home = std::env::current_dir().unwrap();
         private_home(&home).unwrap();
         confinement(&home, &std::env::current_exe().unwrap()).unwrap();
+        // A readable root descriptor must not grant access to its children.
+        use rustix::fs::{Mode, OFlags, openat};
+        let root = File::open("/").unwrap();
+        assert!(
+            fs::read_dir("/")
+                .unwrap()
+                .next()
+                .transpose()
+                .unwrap()
+                .is_some()
+        );
+        refused(
+            openat(
+                &root,
+                "private/etc/passwd",
+                OFlags::RDONLY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(io::Error::from),
+            "relative read from root",
+        )
+        .unwrap();
+        for path in ["/private", TEMP] {
+            refused(fs::read_dir(path), "child directory listing").unwrap();
+        }
+        let sibling = std::env::var_os(SIBLING).unwrap();
+        refused(File::open(sibling), "other private home").unwrap();
+        let data = Path::new("/System/Volumes/Data/private/etc/passwd");
+        if data.try_exists().unwrap() {
+            refused(File::open(data), "data-volume alias").unwrap();
+        }
         File::create(home.join("passed")).unwrap();
     }
 

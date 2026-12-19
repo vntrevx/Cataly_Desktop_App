@@ -10,6 +10,10 @@
   (literal (param "HOST"))
   (literal (param "ENGINE")))
 
+; dyld reads the root directory during startup. This permits enumeration
+; of its immediate names only, not a recursive grant or a read of any file.
+(allow file-read-data (literal "/"))
+
 ; NATIVES is the engine itself unless an opt-in build verified OMP's exact
 ; bundled addon beside it. It is readable and mappable, never executable.
 ; Content reads are limited to both executables, the bound addon, the
