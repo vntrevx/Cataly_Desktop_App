@@ -385,7 +385,12 @@ mod tests {
                 String::from_utf8_lossy(&output.stderr)
             )
         };
-        assert!(output.status.success(), "{}", log());
+        assert!(
+            output.status.success(),
+            "confined child {}: {}",
+            output.status,
+            log()
+        );
         // A filter that matched nothing would also exit successfully.
         assert!(home.path().join("passed").is_file(), "{}", log());
         let mut escape = home.path().file_name().unwrap().to_owned();
@@ -509,7 +514,8 @@ mod tests {
         let mapped = run(bound.as_deref());
         assert!(
             mapped.status.success(),
-            "{}",
+            "bound fixture {}: {}",
+            mapped.status,
             String::from_utf8_lossy(&mapped.stderr)
         );
         let refused = run(None);

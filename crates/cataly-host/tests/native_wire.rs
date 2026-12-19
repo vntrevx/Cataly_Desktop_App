@@ -11,7 +11,7 @@ use serde_json::{Value, json, value::RawValue};
 use std::{
     fmt::Write as _,
     fs,
-    io::{Read, Write},
+    io::{ErrorKind, Read, Write},
     net::Shutdown,
     os::{
         fd::OwnedFd,
@@ -126,11 +126,17 @@ fn replay_steps(
             }
         }
     }
-    finish(client, child);
+    finish(role, client, child);
 }
 
-fn finish(mut client: UnixStream, mut child: Child) {
-    client.shutdown(Shutdown::Write).unwrap();
+fn finish(role: &str, mut client: UnixStream, mut child: Child) {
+    match client.shutdown(Shutdown::Write) {
+        Ok(()) => {}
+        // The one-shot engine may close after its checked reply, before
+        // the client's half-close. Still require EOF and a clean host exit.
+        Err(error) if role == "engine" && error.kind() == ErrorKind::NotConnected => {}
+        Err(error) => panic!("{role}: shutdown write: {error}"),
+    }
     assert_eq!(client.read(&mut [0]).unwrap(), 0);
     assert!(child.wait().unwrap().success());
 }
@@ -364,7 +370,7 @@ fn seek_v2_native_client() {
                 json!({"Sessions": []})
             );
         }
-        finish(client, child);
+        finish(role, client, child);
     };
     check("files", "Files");
     #[cfg(any(target_os = "linux", feature = "macos-probe"))]
@@ -485,7 +491,7 @@ fn engine_v2_native_client_denies_saved_edit_recovery() {
         br#"{"version":2,"id":1,"body":{"Error":"Denied"}}"#,
         "engine refuses saved edits over v2",
     );
-    finish(client, child);
+    finish("engine", client, child);
 }
 
 #[cfg(any(target_os = "linux", feature = "macos-probe"))]
@@ -600,7 +606,7 @@ fn workspace_v2_native_client_failed_session_with_hints() {
         call(&mut client, &mut id, json!("Sessions")),
         json!({"Sessions": []})
     );
-    finish(client, child);
+    finish("workspace", client, child);
 }
 
 #[cfg(all(target_os = "macos", feature = "macos-probe"))]

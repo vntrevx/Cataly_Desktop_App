@@ -81,6 +81,23 @@ fn early_close_retains_partial_marker_and_requires_the_rest() {
     }
 }
 
+// A launcher that exits on its own races the cleanup signal; on XNU the group
+// kill can see an exiting leader. Each run must still reap it and record a
+// clean cleanup, never `cleanup_failed`.
+#[test]
+fn self_exiting_launchers_race_cleanup_without_failing_it() {
+    for _ in 0..16 {
+        for tail in ["exit 0", "printf 'fuse\\n'"] {
+            let (lost, _) = close_during_marker(tail);
+            assert_eq!(
+                (lost.phase, lost.cause, lost.cleanup_failed),
+                (SessionPhase::Lost, Some(Fault::Isolation), false),
+                "{tail}"
+            );
+        }
+    }
+}
+
 #[test]
 fn unresponsive_launcher_uses_the_close_budget_and_is_reaped() {
     let (lost, elapsed) = close_during_marker("exec /bin/sleep 15");

@@ -449,11 +449,17 @@ pub(super) async fn cleanup(child: &mut Child) -> Result<(), Failure> {
         let killed = match i32::try_from(raw).ok().and_then(Pid::from_raw) {
             Some(group) => match kill_process_group(group, OsSignal::KILL) {
                 Ok(()) => true,
-                // XNU skips zombies when signalling a group and can return
-                // EPERM. The launch chain execs in place and Seatbelt denies
-                // fork, so reaping the leader here confirms cleanup.
+                // XNU skips an exiting or zombie leader when signalling its
+                // group and can return EPERM before `wait` can observe the
+                // exit. The launch chain execs in place and Seatbelt denies
+                // fork, so the leader is the only member: signal it by its
+                // still-unreaped PID. A living leader that refuses stays a
+                // failure; success still requires the bounded wait below.
                 #[cfg(target_os = "macos")]
-                Err(Errno::PERM) if matches!(child.try_wait(), Ok(Some(_))) => return Ok(()),
+                Err(Errno::PERM) => match child.start_kill() {
+                    Ok(()) => true,
+                    Err(error) => Errno::from_io_error(&error) == Some(Errno::SRCH),
+                },
                 Err(errno) => errno == Errno::SRCH,
             },
             None => false,

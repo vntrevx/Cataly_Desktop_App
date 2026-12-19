@@ -64,3 +64,24 @@ jobs:
             codesign --verify --strict "$component"
           done
           ./scripts/check-macos.sh --probe-bundled "$scratch/omp"
+      - name: Classify test sandbox denials without logging paths or messages
+        if: failure()
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Do not export the raw system log, arguments, or crash reports.
+          /usr/bin/log show --style compact --last 5m \
+            --predicate 'eventMessage CONTAINS "Sandbox: cataly_host" OR eventMessage CONTAINS "Sandbox: cataly-host" OR eventMessage CONTAINS "Sandbox: omp(" OR eventMessage CONTAINS "Sandbox: sandbox-exec("' |
+          awk '
+            match($0, /deny\([0-9]+\) [a-zA-Z0-9_-]+/) {
+              op = substr($0, RSTART, RLENGTH)
+              category = "other"
+              if (/ \/usr\/lib\//) category = "library"
+              else if (/ \/System\//) category = "system"
+              else if (/ \/private\/tmp\/cataly-probe-/) category = "scratch"
+              else if (/ \/dev\//) category = "device"
+              else if (/ \/Users\/runner\/\.cataly-macos/) category = "test-build"
+              else if (/ com\.apple\./) category = "system-service"
+              print op, category
+            }
+          ' | sort | uniq -c
