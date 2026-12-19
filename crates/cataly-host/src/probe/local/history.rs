@@ -287,7 +287,14 @@ fn entries(
     Ok((head.id, lines.map(|line| object(line?))))
 }
 
+#[cfg(any(target_os = "linux", test))]
 pub(super) fn extract(bytes: &[u8], session: &str, bundle: [u8; 32]) -> Result<String> {
+    exchange(bytes, session, bundle).map(|(_, answer)| answer)
+}
+
+/// The single confirmed turn: its exact input, whose digest is `bundle`,
+/// and its final answer. No continuation or other shape is accepted.
+pub(super) fn exchange(bytes: &[u8], session: &str, bundle: [u8; 32]) -> Result<(String, String)> {
     if bytes.len() > MAX_TOTAL {
         return Err(bad());
     }
@@ -298,6 +305,7 @@ pub(super) fn extract(bytes: &[u8], session: &str, bundle: [u8; 32]) -> Result<S
 
     let mut ids = Vec::new();
     let mut stage = Stage::Setup;
+    let mut input = String::new();
     let mut answer = None;
     for entry in chain {
         let entry = entry?;
@@ -312,7 +320,7 @@ pub(super) fn extract(bytes: &[u8], session: &str, bundle: [u8; 32]) -> Result<S
         stage = match (stage, entry.kind) {
             (Stage::Setup, "model_change" | "thinking_level_change" | "custom") => Stage::Setup,
             (Stage::Setup, "message") => {
-                user(entry.message, bundle)?;
+                input = user(entry.message, bundle)?;
                 Stage::Asked
             }
             (Stage::Asked, "message") => {
@@ -323,10 +331,10 @@ pub(super) fn extract(bytes: &[u8], session: &str, bundle: [u8; 32]) -> Result<S
             _ => return Err(bad()),
         };
     }
-    answer.ok_or_else(bad)
+    Ok((input, answer.ok_or_else(bad)?))
 }
 
-fn user(raw: Option<&RawValue>, bundle: [u8; 32]) -> Result<()> {
+fn user(raw: Option<&RawValue>, bundle: [u8; 32]) -> Result<String> {
     let message: Message = object(raw.ok_or_else(bad)?.get())?;
     let content = message.content.ok_or_else(bad)?;
     if message.role != "user" {
@@ -337,7 +345,7 @@ fn user(raw: Option<&RawValue>, bundle: [u8; 32]) -> Result<()> {
     if part.kind != "text" || cataly_protocol::review_digest(part.text.as_bytes()) != bundle {
         return Err(bad());
     }
-    Ok(())
+    Ok(part.text)
 }
 
 fn assistant(raw: Option<&RawValue>) -> Result<String> {

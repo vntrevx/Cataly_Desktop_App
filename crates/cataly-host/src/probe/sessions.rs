@@ -8,8 +8,6 @@ pub(super) mod changes;
 mod scratch;
 #[cfg(test)]
 mod startup_tests;
-#[cfg(target_os = "macos")]
-use super::darwin::CONFINED;
 #[cfg(target_os = "linux")]
 use super::prepare_diagnostic;
 use super::{Failure, PROBE_BUDGET, private_home, session_id, supervise};
@@ -37,6 +35,8 @@ const CLOSE_BUDGET: Duration = Duration::from_secs(2);
 #[derive(Default)]
 struct Registry {
     changes: Changes,
+    // A single load on file requests, not a scan of every session.
+    completed: AtomicBool,
     workspace: bool,
     #[cfg(target_os = "linux")]
     scratch: Mutex<cataly_core::session::ScratchGate>,
@@ -59,6 +59,8 @@ struct Completion(Arc<Control>);
 impl Drop for Completion {
     fn drop(&mut self) {
         self.0.done.store(true, Ordering::Release);
+        // Keep concurrent completions in a release sequence for the collector.
+        self.0.registry.completed.fetch_or(true, Ordering::Release);
         self.0.registry.changes.changed();
     }
 }
@@ -262,6 +264,7 @@ pub(crate) fn serve(
     let mut limit = CAPACITY;
     let registry = Arc::new(Registry {
         changes: Changes::new(hints),
+        completed: AtomicBool::new(false),
         workspace,
         #[cfg(target_os = "linux")]
         scratch: Mutex::default(),
@@ -275,6 +278,29 @@ pub(crate) fn serve(
         }
         if matches!(request, Request::OpenSession) && slots.len() >= limit {
             return Err(Fault::Capacity);
+        }
+        // Arm before collecting finished tasks. A concurrent transition is
+        // visible in this snapshot or produces a new wakeup (or both).
+        if matches!(request, Request::WatchSessions) {
+            registry.changes.arm()?;
+        }
+        // Even a file-only request must retire the last idle runtime. Keep
+        // terminal rows until acknowledged, and a reaper if cleanup failed.
+        if let Some(active) = &scheduler
+            && registry.completed.load(Ordering::Acquire)
+        {
+            // Clear before the scan. A completion racing the scan re-arms it.
+            registry.completed.swap(false, Ordering::Acquire);
+            let mut needs_reaper = false;
+            for slot in &mut slots {
+                if slot.owner.is_some() && slot.control.done.load(Ordering::Acquire) {
+                    slot.join(&active.runtime);
+                }
+                needs_reaper |= slot.owner.is_some() || slot.end.cleanup_failed;
+            }
+            if !needs_reaper {
+                scheduler = None;
+            }
         }
         // The project never crosses the worker boundary. Opening or comparing
         // files cannot spawn an engine, and worker loss cannot discard a review.
@@ -319,25 +345,6 @@ pub(crate) fn serve(
                 crate::ipc::read_only_files(project, request, id)
             });
         }
-        // Arm before even collecting finished tasks. A concurrent transition
-        // is either visible in this snapshot or produces a new wakeup (or both).
-        if matches!(request, Request::WatchSessions) {
-            registry.changes.arm()?;
-        }
-        if let Some(active) = &scheduler {
-            let mut needs_reaper = false;
-            for slot in &mut slots {
-                if slot.owner.is_some() && slot.control.done.load(Ordering::Acquire) {
-                    slot.join(&active.runtime);
-                }
-                // After a timed-out wait Tokio may still own an orphaned
-                // child. Keep its signal driver alive until host shutdown.
-                needs_reaper |= slot.owner.is_some() || slot.end.cleanup_failed;
-            }
-            if !needs_reaper {
-                scheduler = None;
-            }
-        }
         dispatch(&mut scheduler, engine, &mut slots, &registry, request)
     });
     // Signal all owners before waiting on any of them, even for malformed IPC.
@@ -357,7 +364,6 @@ pub(crate) fn serve(
     result
 }
 
-#[cfg(target_os = "linux")]
 pub(super) fn admit_one() -> Result<(), Fault> {
     admit(&[], super::memory::available)
 }
@@ -529,8 +535,8 @@ fn dispatch(
     Ok(Reply::Session(info))
 }
 
-#[cfg(target_os = "linux")]
-const CONFINED: &[u8] = b"confined\n";
+/// Only the confined trampoline emits this prefix, before OMP's first frame.
+pub(super) const CONFINED: &[u8] = b"confined\n";
 
 // The manager must still be able to start other sessions. Install the
 // irreversible process filter in a fresh child and replace it in-place with
@@ -577,6 +583,36 @@ pub(crate) fn exec(engine: &Path, session: &str, workspace: bool) {
         .exec();
 }
 
+/// The setup rehearsal uses the exact Workspace launcher. On Darwin both
+/// diagnostic roles always use the same confined chain.
+pub(super) fn worker_command(
+    engine: &Path,
+    home: &Path,
+    session: &str,
+    workspace: bool,
+) -> Result<tokio::process::Command, Failure> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut command = tokio::process::Command::new("/proc/self/exe");
+        command
+            .env_clear()
+            .current_dir(home)
+            .arg(if workspace {
+                "workspace-exec"
+            } else {
+                "session-exec"
+            })
+            .arg(engine)
+            .arg(session);
+        Ok(command)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = workspace;
+        super::darwin::command(engine, home, session)
+    }
+}
+
 async fn run(
     engine: Arc<Path>,
     owner: Completion,
@@ -603,7 +639,6 @@ async fn run(
     let mut permit = Some(permit);
     let deadline = Instant::now() + PROBE_BUDGET;
     let setup = owner.0.clone();
-    #[cfg(target_os = "linux")]
     let workspace = setup.registry.workspace;
     let started = tokio::task::spawn_blocking(move || {
         if setup.lock().phase() == Phase::Closing {
@@ -630,24 +665,7 @@ async fn run(
         } else {
             private_home()?
         };
-        #[cfg(target_os = "linux")]
-        let command = {
-            let mut command = tokio::process::Command::new("/proc/self/exe");
-            command
-                .env_clear()
-                .current_dir(home.path())
-                .arg(if workspace {
-                    "workspace-exec"
-                } else {
-                    "session-exec"
-                })
-                .arg(engine.as_ref())
-                .arg(&setup.id);
-            command
-        };
-        // The only Darwin launcher: Seatbelt, then the in-process controls.
-        #[cfg(target_os = "macos")]
-        let command = match super::darwin::command(&engine, home.path(), &setup.id) {
+        let command = match worker_command(&engine, home.path(), &setup.id, workspace) {
             Ok(command) => command,
             Err(cause) => {
                 home.close().map_err(|_| Failure::Cleanup)?;

@@ -312,7 +312,7 @@ pub(super) fn validate(
         || !payload.stream
         || !options.include_usage
         || payload.store
-        || payload.max_completion_tokens != super::endpoint::MAX_TOKENS
+        || payload.max_completion_tokens != crate::probe::setup::MAX_TOKENS
         || system.role != "system"
         || !system.content.get().starts_with('"')
         || system.content.get().len() <= 2

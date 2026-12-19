@@ -5,12 +5,14 @@ mod diff;
 #[cfg(target_os = "linux")]
 pub(crate) mod edit;
 mod isolated;
+mod proposal;
 #[cfg(target_os = "linux")]
 pub(crate) mod snapshot;
 
 use super::{Project, check_rel};
 use cataly_protocol::{Fault, MAX_REVIEW_FILES, Reply, ReviewFile, ReviewSide};
 pub(super) use isolated::FileBaseline;
+pub(crate) use proposal::archived_edit;
 use std::ffi::OsString;
 use std::io::{self, BufRead, Read, Write};
 use std::process::ExitCode;

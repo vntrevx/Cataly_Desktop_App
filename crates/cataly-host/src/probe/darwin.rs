@@ -14,7 +14,7 @@ use std::net::{Ipv4Addr, Ipv6Addr, TcpListener, TcpStream, UdpSocket};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-pub(super) const CONFINED: &[u8] = b"confined\n";
+use super::sessions::CONFINED;
 
 const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
 const PROFILE: &str = include_str!("darwin.sb");

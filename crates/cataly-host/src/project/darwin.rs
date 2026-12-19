@@ -8,6 +8,18 @@ use rustix::fs::{self, AtFlags, FileType, Mode, OFlags, Stat};
 use rustix::io::{self, Errno};
 use std::os::fd::OwnedFd;
 
+// Apple XNU bsd/sys/stat.h; the locked libc does not export SF_DATALESS.
+// Reject known placeholders at the available metadata checks. A concurrent
+// eviction can still change the state between a check and an open or read.
+const SF_DATALESS: u32 = 0x4000_0000;
+
+pub(crate) fn require_materialized(st: &Stat) -> io::Result<()> {
+    if st.st_flags & SF_DATALESS != 0 {
+        return Err(Errno::OPNOTSUPP);
+    }
+    Ok(())
+}
+
 fn read_flags() -> OFlags {
     OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC
 }
@@ -68,7 +80,10 @@ impl<'a> Leaf<'a> {
         if kind(&st) == FileType::Symlink {
             return Err(Errno::LOOP);
         }
-        if st.st_dev != fs::fstat(self.root)?.st_dev {
+        require_materialized(&st)?;
+        let root = fs::fstat(self.root)?;
+        require_materialized(&root)?;
+        if st.st_dev != root.st_dev {
             return Err(Errno::XDEV);
         }
         Ok(st)
@@ -107,14 +122,17 @@ impl Project {
             return fs::openat(&self.fd, ".", flags, Mode::empty()).map_err(fault);
         }
         check_rel(path)?;
-        let dev = fs::fstat(&self.fd).map_err(fault)?.st_dev;
+        let root = fs::fstat(&self.fd).map_err(fault)?;
+        require_materialized(&root).map_err(fault)?;
         let volume = fs::fstatfs(&self.fd).map_err(fault)?;
         let mut dir = None;
         for part in path.split('/') {
             let base = dir.as_ref().unwrap_or(&self.fd);
             let child = fs::openat(base, part, flags, Mode::empty()).map_err(lookup)?;
+            let st = fs::fstat(&child).map_err(fault)?;
+            require_materialized(&st).map_err(fault)?;
             // Also check the mount point: firmlinks may share a visible dev.
-            if fs::fstat(&child).map_err(fault)?.st_dev != dev
+            if st.st_dev != root.st_dev
                 || fs::fstatfs(&child).map_err(fault)?.f_mntonname != volume.f_mntonname
             {
                 return Err(Fault::Denied);
@@ -136,6 +154,19 @@ impl Project {
         let st = leaf.stat().map_err(lookup)?;
         Ok((leaf, st))
     }
+}
+
+#[test]
+fn dataless_stat_rejects_project_content_without_rejecting_other_flags() {
+    let file = tempfile::tempfile_in("/private/tmp").unwrap();
+    let mut st = fs::fstat(&file).unwrap();
+    st.st_flags = libc::UF_NODUMP;
+    assert!(require_materialized(&st).is_ok());
+    st.st_flags |= 0x4000_0000;
+    assert!(matches!(
+        require_materialized(&st).map_err(fault),
+        Err(Fault::Unsupported)
+    ));
 }
 
 #[test]

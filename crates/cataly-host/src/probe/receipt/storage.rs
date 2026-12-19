@@ -13,7 +13,7 @@ use rustix::fs::{ResolveFlags, open, openat2};
 use rustix::process::geteuid;
 
 #[cfg(target_os = "macos")]
-use crate::project::darwin::Leaf;
+use crate::project::darwin::{Leaf, require_materialized};
 #[cfg(target_os = "linux")]
 use crate::project::proc_path;
 use crate::project::{open_local_dir, unchanged, valid_abs};
@@ -39,6 +39,10 @@ fn receipt_ok(st: &Stat) -> bool {
 // The initial stamp has already passed receipt_ok. Compare the same private
 // file attributes without looking up the effective user again on each fstat.
 fn same_receipt(st: &Stat, now: &Stat) -> bool {
+    #[cfg(target_os = "macos")]
+    if require_materialized(now).is_err() {
+        return false;
+    }
     unchanged(st, now)
         && st.st_mode == now.st_mode
         && st.st_uid == now.st_uid
@@ -48,6 +52,8 @@ fn same_receipt(st: &Stat, now: &Stat) -> bool {
 pub(in crate::probe) fn pin_dir(path: &str) -> io::Result<(OwnedFd, Stat)> {
     let dir = open_local_dir(path).map_err(|_| io::Error::from(ErrorKind::PermissionDenied))?;
     let st = fstat(&dir)?;
+    #[cfg(target_os = "macos")]
+    require_materialized(&st)?;
     if !owned(&st, FileType::Directory, 0o700) {
         return Err(ErrorKind::PermissionDenied.into());
     }
@@ -60,7 +66,10 @@ pub(in crate::probe) fn directory_file(dir: &OwnedFd, before: &Stat) -> io::Resu
     let file = File::from(openat2(dir, ".", dot, Mode::empty(), resolve())?);
     #[cfg(target_os = "macos")]
     let file = File::from(rustix::fs::openat(dir, ".", dot, Mode::empty())?);
-    if !unchanged(before, &fstat(&file)?) {
+    let current = fstat(&file)?;
+    #[cfg(target_os = "macos")]
+    require_materialized(&current)?;
+    if !unchanged(before, &current) {
         return Err(ErrorKind::PermissionDenied.into());
     }
     Ok(file)

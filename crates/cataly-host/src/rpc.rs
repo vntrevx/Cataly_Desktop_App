@@ -29,7 +29,7 @@ pub(crate) enum Expected<'a> {
     Replay(&'a str),
     #[cfg(any(target_os = "linux", all(target_os = "macos", feature = "macos-probe")))]
     Probe(&'a str),
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(target_os = "macos", feature = "macos-probe")))]
     LocalModel(LocalRoute<'a>),
     #[cfg(target_os = "linux")]
     Cancellation,
@@ -168,7 +168,7 @@ fn decode_response(frame: &Frame<'_>, session: &str, expected: Expected<'_>) -> 
             }
             return decode_probe(frame.data, session, None);
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", all(target_os = "macos", feature = "macos-probe")))]
         Expected::LocalModel(route) => {
             if command != "get_state" || !success || id != "probe" {
                 return Err(());
@@ -222,13 +222,19 @@ fn decode_probe(
             #[serde(borrow)]
             cost: &'a RawValue,
         }
+        // Exact JSON zeros only: an f64 would read -0 or an underflowing
+        // positive price such as 1e-4096 as zero.
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase", deny_unknown_fields)]
-        struct Cost {
-            input: f64,
-            output: f64,
-            cache_read: f64,
-            cache_write: f64,
+        struct Cost<'a> {
+            #[serde(borrow)]
+            input: &'a RawValue,
+            #[serde(borrow)]
+            output: &'a RawValue,
+            #[serde(borrow)]
+            cache_read: &'a RawValue,
+            #[serde(borrow)]
+            cache_write: &'a RawValue,
         }
         let active: Effective = decode_object(state.model.get())?;
         let cost: Cost = decode_object(active.cost.get())?;
@@ -238,7 +244,7 @@ fn decode_probe(
             || state.dump_tools.is_none()
             || [cost.input, cost.output, cost.cache_read, cost.cache_write]
                 .into_iter()
-                .any(|v| v != 0.0)
+                .any(|v| exact_zero(v).is_err())
         {
             return Err(());
         }
@@ -271,6 +277,24 @@ fn decode_probe(
         return Err(());
     }
     Ok(Signal::Session)
+}
+
+/// One JSON number that is exactly zero. RawValue has already validated the
+/// syntax; check the significand textually so that even a positive amount
+/// too small for f64 cannot round to zero. A sign, string or null is not a
+/// zero-price assertion.
+#[cfg(any(target_os = "linux", all(target_os = "macos", feature = "macos-probe")))]
+pub(crate) fn exact_zero(raw: &RawValue) -> Result<(), cataly_protocol::ProviderHold> {
+    use cataly_protocol::ProviderHold::{Payment, Unresolved};
+    let value = raw.get();
+    if !value.as_bytes()[0].is_ascii_digit() {
+        return Err(Unresolved);
+    }
+    let significand = value.split(['e', 'E']).next().unwrap_or_default();
+    if significand.bytes().any(|b| matches!(b, b'1'..=b'9')) {
+        return Err(Payment);
+    }
+    Ok(())
 }
 
 #[cfg(any(target_os = "linux", all(target_os = "macos", feature = "macos-probe")))]
@@ -331,4 +355,78 @@ where
     T: Deserialize<'de>,
 {
     T::deserialize(deserializer).map(Some)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use cataly_protocol::ProviderHold::{Payment, Unresolved};
+
+    const URL: &str = "http://127.0.0.1:1/0123abcd-4567-489a-8def-0123456789ab/v1";
+
+    fn accepted(cost: &str) -> bool {
+        let frame = format!(
+            concat!(
+                r#"{{"type":"response","command":"get_state","success":true,"id":"probe","data":{{"#,
+                r#""sessionId":"sid","isSettled":true,"isCompacting":false,"isStreaming":false,"#,
+                r#""hasPendingAsyncWork":false,"queuedMessageCount":0,"messageCount":0,"dumpTools":[],"#,
+                r#""model":{{"provider":"cataly-local","id":"offline","api":"openai-completions","#,
+                r#""baseUrl":"{}","supportsTools":false,"cost":{}}}}}}}"#,
+            ),
+            URL, cost
+        );
+        let route = LocalRoute {
+            model: MODEL,
+            base_url: URL,
+            history: None,
+            prior_messages: 0,
+            draft: false,
+        };
+        matches!(
+            decode(frame.as_bytes(), "sid", Expected::LocalModel(route)),
+            Ok(Signal::Session)
+        )
+    }
+
+    fn fields(input: &str, cache_write: &str) -> String {
+        format!(r#"{{"input":{input},"output":0,"cacheRead":0,"cacheWrite":{cache_write}}}"#)
+    }
+
+    #[test]
+    fn effective_route_requires_four_exact_zero_prices() {
+        for zero in ["0", "0.0", "0e-100", "0E+5"] {
+            assert!(accepted(&fields(zero, zero)), "{zero}");
+        }
+        // f64 reads -0 and an underflowing positive price as zero.
+        for price in [
+            "-0", "1e-4096", "5e-324", "-1", "0.001", r#""0""#, "null", "[]", "{}",
+        ] {
+            assert!(!accepted(&fields(price, "0")), "{price}");
+            assert!(!accepted(&fields("0", price)), "{price}");
+        }
+        for cost in [
+            r#"{"input":0,"input":0,"output":0,"cacheRead":0,"cacheWrite":0}"#,
+            r#"{"input":0,"output":0,"cacheRead":0}"#,
+            r#"{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}"#,
+            r#"[0,0,0,0]"#,
+            "0",
+            "null",
+        ] {
+            assert!(!accepted(cost), "{cost}");
+        }
+    }
+
+    #[test]
+    fn exact_zero_keeps_usage_classifications() {
+        let check = |json: &str| exact_zero(serde_json::from_str::<&RawValue>(json).unwrap());
+        for zero in ["0", "0.0", "0e-100", "0E+5", "0.000e-4096"] {
+            assert_eq!(check(zero), Ok(()), "{zero}");
+        }
+        for paid in ["1e-4096", "5e-324", "0.001", "1"] {
+            assert_eq!(check(paid), Err(Payment), "{paid}");
+        }
+        for unknown in ["-0", "-1", r#""0""#, "null", "true", "[]", "{}"] {
+            assert_eq!(check(unknown), Err(Unresolved), "{unknown}");
+        }
+    }
 }

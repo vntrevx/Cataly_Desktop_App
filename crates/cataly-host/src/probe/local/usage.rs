@@ -34,21 +34,8 @@ fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<&'de RawValu
 }
 
 pub(super) fn check_cost(raw: &RawValue) -> Result<(), ProviderHold> {
-    use ProviderHold::{Payment, Unresolved};
-
-    // RawValue has already validated JSON syntax. Check the significand
-    // exactly, so even very small positive amounts cannot round to zero.
-    fn zero(raw: &RawValue) -> Result<(), ProviderHold> {
-        let value = raw.get();
-        if !value.as_bytes()[0].is_ascii_digit() {
-            return Err(Unresolved);
-        }
-        let significand = value.split(['e', 'E']).next().unwrap_or_default();
-        if significand.bytes().any(|b| matches!(b, b'1'..=b'9')) {
-            return Err(Payment);
-        }
-        Ok(())
-    }
+    use crate::rpc::exact_zero as zero;
+    use ProviderHold::Unresolved;
 
     if !raw.get().starts_with('{') {
         return zero(raw);

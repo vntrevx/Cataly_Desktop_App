@@ -281,6 +281,10 @@ pub enum Request {
     RecoverReview {
         path: String,
     },
+    /// Files only. Display the saved proposal, never a live edit handle.
+    RecoverEdits {
+        path: String,
+    },
     /// Explicitly open the whole verified conversation, including approved
     /// inputs. Files only. The receipt determines the tip; no leaf override.
     OpenReviewTranscript {
@@ -350,6 +354,9 @@ pub enum Request {
         session: String,
     },
     Check,
+    /// One-shot Engine without a receipt. Rehearse the tool-free OMP
+    /// setup under Workspace isolation; never send a prompt.
+    CheckSetup,
     PrepareCancel,
     Decide {
         input: String,
@@ -2250,6 +2257,7 @@ fn call_framed(
                 (a.directory && !b.directory) || (a.directory == b.directory && a.name < b.name)
             }) => {}
         (Request::CloseDirectory { cursor }, Reply::Released) if (1..id).contains(cursor) => {}
+        (Request::CheckSetup, Reply::Checked) if id == 1 && !in_window => {}
         (_, Reply::Error(_))
         | (Request::ReleaseReview { .. }, Reply::Released)
         | (Request::VerifyReview { .. }, Reply::Verified)
@@ -2443,7 +2451,8 @@ fn call_framed(
             | Request::SeekPage { .. }
             | Request::CompareFile { .. }
             | Request::ReadReview { .. }
-            | Request::RecoverReview { .. },
+            | Request::RecoverReview { .. }
+            | Request::RecoverEdits { .. },
             Reply::Preview {
                 path,
                 text,
@@ -2454,6 +2463,9 @@ fn call_framed(
         ) => {
             let matches_source = match &request {
                 Request::RecoverReview { path: expected } => path == expected && *offset == 0,
+                Request::RecoverEdits { path: expected } => {
+                    path == expected && *offset == 0 && (1..=MAX_TEXT as u64).contains(total)
+                }
                 Request::Preview { path: expected } => {
                     path == expected && *offset == 0 && valid_edit_path(path)
                 }
@@ -2491,6 +2503,7 @@ fn call_framed(
                     request,
                     Request::ReadReview { .. }
                         | Request::RecoverReview { .. }
+                        | Request::RecoverEdits { .. }
                         | Request::CompareFile { .. }
                 ) && bytes.len() as u64 != *total)
             {
@@ -2828,6 +2841,38 @@ mod tests {
             },
             preview("/records/b.review", 0),
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saved_edits_require_one_complete_scoped_preview() {
+        let request = || Request::RecoverEdits {
+            path: "/records/a.review".into(),
+        };
+        let preview = |path: &str, cursor, offset, total, text: &str| Reply::Preview {
+            path: path.into(),
+            text: text.into(),
+            cursor,
+            offset,
+            total,
+        };
+        let path = "/records/a.review";
+        for reply in [
+            preview("/records/b.review", 7, 0, 3, "abc"),
+            preview(path, 7, 1, 4, "abc"),
+            preview(path, 6, 0, 3, "abc"),
+            preview(path, 7, 0, 0, ""),
+            preview(path, 7, 0, 4, "abc"),
+            preview(path, 7, 0, 3, "a\0b"),
+            Reply::Verified,
+        ] {
+            rejects(exchange(request(), reply));
+        }
+        assert!(matches!(
+            exchange(request(), preview(path, 7, 0, 3, "끝")),
+            Ok(Reply::Preview { text, .. }) if text == "끝"
+        ));
+        rejects(exchange(Request::CheckSetup, Reply::Checked));
     }
 
     #[cfg(unix)]

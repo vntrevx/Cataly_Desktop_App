@@ -591,6 +591,24 @@ fn watch_sessions_requires_a_hint_socket() {
 
 #[test]
 #[ignore = "requires CATALY_OMP pointing to a trusted absolute OMP executable"]
+fn live_workspace_setup_without_a_prompt() {
+    use cataly_protocol::HostLaunch;
+
+    let engine = std::env::var_os("CATALY_OMP").expect("set CATALY_OMP");
+    let mut host = HostLaunch::Engine {
+        engine: Path::new(&engine),
+        receipt: None,
+    }
+    .spawn(Path::new(env!("CARGO_BIN_EXE_cataly-host")))
+    .unwrap();
+    let result = host.connection.call(Request::CheckSetup);
+    let status = host.shutdown().unwrap();
+    assert!(matches!(result, Ok(Reply::Checked)), "{result:?}");
+    assert!(status.success(), "setup host exited with {status}");
+}
+
+#[test]
+#[ignore = "requires CATALY_OMP pointing to a trusted absolute OMP executable"]
 fn live_workspace_sessions() {
     use SessionPhase::*;
     use cataly_protocol::{Connection, Deadline, HostLaunch, MAX_JOBS, read_session_change};

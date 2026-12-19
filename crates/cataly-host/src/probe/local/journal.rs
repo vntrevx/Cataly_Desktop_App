@@ -203,6 +203,7 @@ fn parse(bytes: &[u8]) -> io::Result<(LocalReviewV1<'_>, Option<End<'_>>)> {
 
 #[derive(Clone)]
 struct Archive {
+    revision: u64,
     target: [u8; 32],
     source: Option<Source>,
     receipt: [u8; 32],
@@ -227,6 +228,7 @@ pub(super) struct Proof {
 impl Archive {
     fn new(header: LocalReviewV1<'_>, digest: [u8; 32], data: &[u8]) -> Self {
         Self {
+            revision: header.revision,
             target: header.target,
             source: header.source,
             receipt: review_digest(data),
@@ -337,6 +339,19 @@ pub(crate) fn recover(path: &Path) -> Result<String, Fault> {
     verified(path).map(|(_, _, answer)| answer)
 }
 
+/// Display-only proposal of a confirmed single-turn edit receipt: the exact
+/// text its live preparation and answer rendered. No path is resolved, no
+/// project is opened and nothing confers apply authority.
+pub(crate) fn recover_edits(path: &Path) -> Result<String, Fault> {
+    let (archive, session) = selected(path)?;
+    if archive.source.is_some() {
+        return Err(Fault::Unsupported);
+    }
+    // The archive bytes are released before rendering.
+    let (input, answer) = single_turn(&history_bytes(path)?, session, &archive.turn)?;
+    crate::project::review::archived_edit(&input, archive.revision, &answer)
+}
+
 /// Read-only review of the full conversation a selected receipt certifies.
 /// The transcript parser receives the exact bytes hashed here, never a reread.
 pub(crate) fn review_source(path: &Path) -> Result<history::Source<'static>, Fault> {
@@ -347,18 +362,35 @@ pub(crate) fn review_source(path: &Path) -> Result<history::Source<'static>, Fau
 // Read the private archive once. Its digest is the receipt's, checked once
 // against these bytes together with every ancestor receipt and prefix.
 fn verified(path: &Path) -> Result<(Vec<u8>, [u8; 32], String), Fault> {
+    let (archive, session) = selected(path)?;
+    let digest = archive.turn.digest;
+    let history = history_bytes(path)?;
+    let answer = verified_history(&history, session, archive, |id| {
+        archived(&path.with_file_name(format!("{id}.review")))
+    })?;
+    Ok((history, digest, answer))
+}
+
+/// The selected receipt and its session, named by the receipt's own file.
+fn selected(path: &Path) -> Result<(Archive, &str), Fault> {
     let archive = archived(path)?;
     let session = path
         .file_stem()
         .and_then(|s| s.to_str())
         .ok_or(Fault::Denied)?;
-    let digest = archive.turn.digest;
-    let history = storage::read(&path.with_extension("jsonl"), history::MAX_TOTAL)
-        .map_err(|_| Fault::Storage)?;
-    let answer = verified_history(&history, session, archive, |id| {
-        archived(&path.with_file_name(format!("{id}.review")))
-    })?;
-    Ok((history, digest, answer))
+    Ok((archive, session))
+}
+
+fn history_bytes(path: &Path) -> Result<Vec<u8>, Fault> {
+    storage::read(&path.with_extension("jsonl"), history::MAX_TOTAL).map_err(|_| Fault::Storage)
+}
+
+/// The one exchange a standalone receipt certifies: input and final answer.
+fn single_turn(bytes: &[u8], session: &str, turn: &Turn) -> Result<(String, String), Fault> {
+    if review_digest(bytes) != turn.digest {
+        return Err(Fault::Changed);
+    }
+    history::exchange(bytes, session, turn.bundle).map_err(|_| Fault::Protocol)
 }
 
 fn verified_history(
@@ -370,10 +402,7 @@ fn verified_history(
     if archive.source.is_some() {
         return history::continued_answer(bytes, &archive.proof(session, lookup)?);
     }
-    if review_digest(bytes) != archive.turn.digest {
-        return Err(Fault::Changed);
-    }
-    history::extract(bytes, session, archive.turn.bundle).map_err(|_| Fault::Protocol)
+    single_turn(bytes, session, &archive.turn).map(|(_, answer)| answer)
 }
 
 pub(crate) fn inspect(path: &Path) -> io::Result<bool> {
@@ -490,6 +519,7 @@ mod tests {
         let first = turn(0, "q", "a");
         let history = format!("{first}{}", turn(1, "next", "마지막"));
         let parent = Archive {
+            revision: 1,
             target: [1; 32],
             source: None,
             receipt: [2; 32],
@@ -500,6 +530,7 @@ mod tests {
         };
         let recover_last = |bytes: &[u8]| {
             let archive = Archive {
+                revision: 2,
                 target: parent.target,
                 source: Some(Source {
                     session: FIRST.into(),
@@ -523,12 +554,17 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     fn seed(bytes: &str) -> (tempfile::TempDir, Target) {
+        seed_turn(bytes, 1, b"q")
+    }
+
+    #[cfg(target_os = "linux")]
+    fn seed_turn(bytes: &str, revision: u64, input: &[u8]) -> (tempfile::TempDir, Target) {
         let dir = tempfile::tempdir().unwrap();
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let exe = std::env::current_exe().unwrap();
         let mut target = Target::new(&exe, &exe, "11434", MODEL).unwrap();
         target.archive = Some(dir.path().to_owned());
-        let first = start(dir.path(), FIRST, 1, review_digest(b"q"), &target).unwrap();
+        let first = start(dir.path(), FIRST, revision, review_digest(input), &target).unwrap();
         let path = dir.path().join(format!("{FIRST}.jsonl"));
         drop(storage::create(&path, bytes.as_bytes()).unwrap());
         let digest = review_digest(bytes.as_bytes());
@@ -593,6 +629,7 @@ mod tests {
             original.push_str(&appended);
             let receipt = records.join(format!("{next}.review"));
             assert_eq!(recover(&receipt).unwrap(), a);
+            assert_eq!(recover_edits(&receipt), Err(Fault::Unsupported));
             // Reopening shows the whole certified conversation under the
             // original engine id, not only the latest receipt's answer.
             let full = review_source(&receipt).unwrap().parse().unwrap();
@@ -639,6 +676,53 @@ mod tests {
         assert_eq!(review_source(&receipt).err(), Some(Fault::Changed));
         assert!(Continuation::load(records, THIRD, 11434, MODEL).is_err());
         assert!(inventory::snapshot(records, true, |_, _| Ok(())).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn archived_edits_show_the_live_proposal_only_for_their_own_receipt() {
+        use crate::project::Project;
+        use cataly_protocol::Reply;
+        let root = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(root.path().join("a.txt"), "old\r\n").unwrap();
+        fs::write(root.path().join("b.txt"), "keep\n").unwrap();
+        let mut project = Project::open(root.path().to_str().unwrap()).unwrap();
+        let Ok(Reply::ReviewBundle { text: input, .. }) =
+            project.prepare_edit(vec!["b.txt".into(), "a.txt".into()], "Fix a.", 4)
+        else {
+            panic!("prepared edit");
+        };
+        let answer = r#"{"edits":[{"index":1,"text":"new\r\n"}]}"#;
+        let Reply::EditPreview { text: live, .. } =
+            project.stage(answer).unwrap().preview(String::new())
+        else {
+            panic!("edit preview");
+        };
+        // The project may be gone; recovery never consults it.
+        drop(root);
+
+        let bytes = turn(0, &input, answer);
+        let (dir, _) = seed_turn(&bytes, 4, input.as_bytes());
+        let receipt = dir.path().join(format!("{FIRST}.review"));
+        assert_eq!(recover_edits(&receipt).unwrap(), live);
+        assert_eq!(recover(&receipt).unwrap(), answer);
+        let archive = receipt.with_extension("jsonl");
+        fs::write(&archive, bytes.replace("Fix a.", "Fix b.")).unwrap();
+        assert_eq!(recover_edits(&receipt), Err(Fault::Changed));
+
+        let (dir, _) = seed_turn(&bytes, 5, input.as_bytes());
+        let receipt = dir.path().join(format!("{FIRST}.review"));
+        assert_eq!(recover_edits(&receipt), Err(Fault::Changed));
+
+        let (dir, _) = seed(&turn(0, "q", answer));
+        let receipt = dir.path().join(format!("{FIRST}.review"));
+        assert_eq!(recover_edits(&receipt), Err(Fault::Unsupported));
+
+        let noop = r#"{"edits":[{"index":0,"text":"keep\n"}]}"#;
+        let (dir, _) = seed_turn(&turn(0, &input, noop), 4, input.as_bytes());
+        let receipt = dir.path().join(format!("{FIRST}.review"));
+        assert_eq!(recover_edits(&receipt), Err(Fault::Protocol));
     }
 
     #[cfg(target_os = "linux")]

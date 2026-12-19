@@ -873,6 +873,110 @@ impl Live {
 
 #[test]
 #[ignore = "requires trusted local OMP and Sandlock executables"]
+fn live_saved_edit_reopens_as_the_exact_displayed_diff_without_a_project() {
+    let mut live = launch(
+        &executable("CATALY_SANDLOCK"),
+        &executable("CATALY_OMP"),
+        HostRole::LocalHistory,
+    );
+    let project = private_dir();
+    let originals = [("a.txt", "one\r\n"), ("b.txt", "둘\n")];
+    for (file, text) in originals {
+        fs::write(project.path().join(file), text).unwrap();
+    }
+    let open = Request::Open {
+        path: project.path().to_str().unwrap().into(),
+    };
+    assert!(matches!(
+        call(&mut live.client, open),
+        Reply::Listing { .. }
+    ));
+    let request = Request::PrepareEdit {
+        paths: originals.iter().map(|(name, _)| (*name).into()).collect(),
+        instruction: "Change both files.".into(),
+    };
+    let Reply::ReviewBundle {
+        revision,
+        sha256,
+        text,
+        ..
+    } = call(&mut live.client, request)
+    else {
+        panic!("missing edit input");
+    };
+    let Reply::TurnOffer {
+        session, phrase, ..
+    } = call(&mut live.client, Request::OfferTurn { revision, sha256 })
+    else {
+        panic!("missing edit offer");
+    };
+    assert!(phrase.starts_with("EDIT-ONCE "));
+    no_post(&live.listener);
+    let decision = Request::DecideTurn {
+        session: session.clone(),
+        input: phrase,
+    };
+    assert!(matches!(call(&mut live.client, decision), Reply::Turn(t) if t.session == session));
+    let response = Response::new(
+        0,
+        r#"{"edits":[{"index":1,"text":"셋\n"},{"index":0,"text":"two\r\n"}]}"#,
+    );
+    let version = answer(
+        &mut live.client,
+        &mut live.hints,
+        &live.listener,
+        &session,
+        &text,
+        &response,
+        1,
+    );
+    let Reply::EditPreview {
+        text: displayed,
+        sha256,
+        paths,
+        ..
+    } = call(
+        &mut live.client,
+        Request::ReadEdits {
+            session: session.clone(),
+        },
+    )
+    else {
+        panic!("missing live edit preview");
+    };
+    assert_eq!(paths, ["b.txt", "a.txt"]);
+    assert_eq!(review_digest(displayed.as_bytes()), sha256);
+    forget(&mut live.client, &session, version);
+    shutdown(
+        live.client,
+        live.host,
+        &live.listener,
+        live.records.path(),
+        2,
+    );
+    for (name, original) in originals {
+        assert_eq!(
+            fs::read_to_string(project.path().join(name)).unwrap(),
+            original
+        );
+    }
+    project.close().unwrap();
+
+    let receipt = live.records.path().join(format!("{session}.review"));
+    let mut reader = cataly_protocol::HostLaunch::Files
+        .spawn(Path::new(env!("CARGO_BIN_EXE_cataly-host")))
+        .unwrap();
+    let request = Request::RecoverEdits {
+        path: receipt.to_str().unwrap().into(),
+    };
+    let recovered = reader.connection.call(request);
+    assert!(reader.shutdown().unwrap().success());
+    assert!(matches!(recovered.unwrap(), Reply::Preview { text, .. } if text == displayed));
+    no_post(&live.listener);
+}
+
+#[test]
+#[ignore = "requires trusted local OMP and Sandlock executables"]
 fn live_context_saved_turn_requires_intact_receipt_after_restart() {
     let mut saved = launch(
         &executable("CATALY_SANDLOCK"),

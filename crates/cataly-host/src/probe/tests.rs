@@ -32,6 +32,178 @@ fn exchange(after: &str) -> Result<(), Failure> {
     )
 }
 
+const SETUP_URL: &str = "http://127.0.0.1:1/0123abcd-4567-489a-8def-0123456789ab/v1";
+const SETUP_COST: &str = r#"{"input":0,"output":0,"cacheRead":0,"cacheWrite":0}"#;
+const FILTER_ACK: &str = r#"printf '%s\n' '{"type":"response","command":"set_event_filter","id":"set_event_filter","success":true,"data":{"events":["message_update","message_end"],"messageUpdates":"delta"}}'"#;
+const PERSISTENCE: &str = r#"{"type":"notice","level":"error","source":"session-persistence"}"#;
+
+// The effective free, tool-free offline route a confined worker reports.
+fn setup_state(model: &str) -> String {
+    STATE.replace(
+        r#""model":{"provider":"cataly-local","id":"offline"}"#,
+        &format!(r#""dumpTools":[],"model":{{"provider":"cataly-local","id":"offline",{model}}}"#),
+    )
+}
+
+fn setup_model(cost: &str) -> String {
+    format!(
+        r#""api":"openai-completions","baseUrl":"{SETUP_URL}","supportsTools":false,"cost":{cost}"#
+    )
+}
+
+// A pipe peer standing in for the Workspace trampoline and OMP. Each request
+// must arrive in order, then stdin must reach EOF before `after` runs.
+fn rehearse(marker: &str, state: &str, last: &str, after: &str) -> (Result<(), Failure>, Stage) {
+    let script = r#"
+        printf '%s\n' '@MARKER@'
+        printf '%s\n' '@READY@'
+        IFS= read -r request
+        test "$request" = '{"type":"get_state","id":"probe"}'
+        printf '%s\n' '@STATE@'
+        ack() {
+            IFS= read -r request
+            test "$request" = "$1"
+            printf '%s\n' "$2"
+        }
+        ack '{"type":"set_auto_retry","id":"set_auto_retry","enabled":false}' '{"type":"response","command":"set_auto_retry","id":"set_auto_retry","success":true}'
+        ack '{"type":"set_cache_warming","id":"set_cache_warming","mode":"off"}' '{"type":"response","command":"set_cache_warming","id":"set_cache_warming","success":true,"data":{"mode":"off"}}'
+        ack '{"type":"set_auto_compaction","id":"set_auto_compaction","enabled":false}' '{"type":"response","command":"set_auto_compaction","id":"set_auto_compaction","success":true}'
+        IFS= read -r request
+        test "$request" = '{"type":"set_event_filter","id":"set_event_filter","events":["message_update","message_end"],"messageUpdates":"delta"}'
+        @LAST@
+        if IFS= read -r extra || [ -n "$extra" ]; then exit 5; fi
+        @AFTER@
+    "#
+    .replace("@MARKER@", marker)
+    .replace("@READY@", READY)
+    .replace("@STATE@", state)
+    .replace("@LAST@", last)
+    .replace("@AFTER@", after);
+    let mut command = Command::new("/bin/sh");
+    command.env_clear().args(["-ec", &script]);
+    let route = crate::rpc::LocalRoute {
+        model: crate::rpc::MODEL,
+        base_url: SETUP_URL,
+        history: None,
+        prior_messages: 0,
+        draft: false,
+    };
+    let mut stage = Stage::Prepare;
+    let result = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .enable_time()
+        .build()
+        .unwrap()
+        .block_on(setup::rehearsal(
+            command,
+            "sid",
+            route,
+            Duration::from_secs(2),
+            &mut stage,
+        ));
+    (result, stage)
+}
+
+fn evidence((result, stage): (Result<(), Failure>, Stage)) -> Result<(), (Fault, &'static str)> {
+    result.map_err(|failure| stage.evidence(failure.fault()))
+}
+
+#[test]
+fn setup_rehearsal_acknowledges_all_settings_then_confirms_exit() {
+    let state = setup_state(&setup_model(SETUP_COST));
+    assert_eq!(
+        evidence(rehearse("confined", &state, FILTER_ACK, "")),
+        Ok(())
+    );
+    let idle = r#"printf '%s\n' '{"type":"session_settled"}'"#;
+    assert_eq!(
+        evidence(rehearse("confined", &state, FILTER_ACK, idle)),
+        Ok(())
+    );
+}
+
+#[test]
+fn setup_rehearsal_reports_the_failing_stage() {
+    let state = setup_state(&setup_model(SETUP_COST));
+    let late = |after: &str| evidence(rehearse("confined", &state, FILTER_ACK, after));
+    assert_eq!(
+        evidence(rehearse("unconfined", &state, FILTER_ACK, "")),
+        Err((Fault::Isolation, "confinement"))
+    );
+    assert_eq!(
+        evidence(rehearse("confined", &state, "exit 0", "")),
+        Err((Fault::Protocol, "setup"))
+    );
+    assert_eq!(
+        late(&format!("printf '%s\\n' '{PERSISTENCE}'")),
+        Err((Fault::Storage, "shutdown"))
+    );
+    assert_eq!(
+        late(&format!("printf '%s\\n' '{state}'")),
+        Err((Fault::Protocol, "shutdown"))
+    );
+    assert_eq!(late("printf '{'"), Err((Fault::Protocol, "shutdown")));
+    assert_eq!(late("exit 13"), Err((Fault::Exited, "shutdown")));
+    assert_eq!(
+        late("exec /bin/sleep 5"),
+        Err((Fault::Deadline, "shutdown"))
+    );
+}
+
+#[test]
+fn setup_rehearsal_refuses_any_priced_tooled_or_redirected_route() {
+    let zeros = setup_model(SETUP_COST);
+    for model in [
+        setup_model(r#"{"input":0,"output":0,"cacheRead":0,"cacheWrite":1e-4096}"#),
+        setup_model(r#"{"input":-0,"output":0,"cacheRead":0,"cacheWrite":0}"#),
+        setup_model(r#"{"input":0,"output":0,"cacheRead":0}"#),
+        zeros.replace(r#""supportsTools":false"#, r#""supportsTools":true"#),
+        zeros.replace(SETUP_URL, "http://127.0.0.1:1/v1"),
+        zeros.replace("openai-completions", "openai-responses"),
+    ] {
+        let state = setup_state(&model);
+        assert_eq!(
+            evidence(rehearse("confined", &state, FILTER_ACK, "")),
+            Err((Fault::Protocol, "state")),
+            "{model}"
+        );
+    }
+    let tooled =
+        setup_state(&zeros).replace(r#""dumpTools":[]"#, r#""dumpTools":[{"name":"write"}]"#);
+    assert_eq!(
+        evidence(rehearse("confined", &tooled, FILTER_ACK, "")),
+        Err((Fault::Protocol, "state"))
+    );
+}
+
+#[test]
+fn local_profile_has_exact_fields_and_fixed_loopback() {
+    let (bytes, base_url) = setup::profile(32451, "nonce", "Local-1.2_Q4:latest", false);
+    assert_eq!(base_url, "http://127.0.0.1:32451/nonce/v1");
+    let profile: serde_json::Value = serde_json::from_slice(&bytes).expect("valid JSON profile");
+    assert_eq!(
+        profile,
+        serde_json::json!({
+            "providers": {
+                "cataly-local": {
+                    "auth": "none",
+                    "baseUrl": "http://127.0.0.1:32451/nonce/v1",
+                    "models": [{
+                        "api": "openai-completions",
+                        "id": "Local-1.2_Q4:latest",
+                        "name": "Local",
+                        "reasoning": false,
+                        "supportsTools": false,
+                        "input": ["text"],
+                        "contextWindow": 32768,
+                        "maxTokens": 4096
+                    }]
+                }
+            }
+        })
+    );
+}
+
 #[test]
 fn one_shot_stage_prefers_unconfirmed_cleanup() {
     for (stage, name) in [
@@ -39,6 +211,7 @@ fn one_shot_stage_prefers_unconfirmed_cleanup() {
         (Stage::Confinement, "confinement"),
         (Stage::Ready, "ready"),
         (Stage::State, "state"),
+        (Stage::Setup, "setup"),
         (Stage::Shutdown, "shutdown"),
     ] {
         assert_eq!(stage.evidence(Fault::Deadline), (Fault::Deadline, name));

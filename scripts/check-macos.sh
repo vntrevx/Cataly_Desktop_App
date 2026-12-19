@@ -83,7 +83,7 @@ cargo_native() {
 }
 report=$scratch/native-tests.log
 run_tests() {
-    if ! cargo_native test "$@" -- --format pretty --color never > "$report"; then
+    if ! cargo_native test --no-fail-fast "$@" -- --format pretty --color never > "$report"; then
         /bin/cat "$report" >&2
         fail 'The native backend tests failed.'
     fi

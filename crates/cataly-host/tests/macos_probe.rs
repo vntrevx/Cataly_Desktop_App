@@ -85,8 +85,12 @@ mod tests {
     }
 
     fn probe_cli(engine: &Path) -> std::process::Output {
+        diagnostic_cli("probe", engine)
+    }
+
+    fn diagnostic_cli(command: &str, engine: &Path) -> std::process::Output {
         Command::new(host())
-            .arg("probe")
+            .arg(command)
             .arg(engine)
             .env_clear()
             .current_dir("/")
@@ -104,9 +108,11 @@ mod tests {
     #[test]
     fn macos_probe_cli_reports_prepare_and_confinement() {
         let dir = tempfile::tempdir_in("/private/tmp").unwrap();
+        let missing = dir.path().join(CANARY);
+        assert_probe_failure(probe_cli(&missing), "probe: Missing stage=prepare\n");
         assert_probe_failure(
-            probe_cli(&dir.path().join(CANARY)),
-            "probe: Missing stage=prepare\n",
+            diagnostic_cli("probe-setup", &missing),
+            "probe-setup: Missing stage=prepare\n",
         );
 
         // A non-stdio descriptor survives exec; the trampoline must refuse
@@ -126,8 +132,17 @@ mod tests {
     #[test]
     fn macos_engine_check_reports_missing() {
         let dir = tempfile::tempdir_in("/private/tmp").unwrap();
-        let reply = exchange(&dir.path().join("not-installed"), Request::Check);
-        assert!(matches!(reply, Reply::Error(Fault::Missing)), "{reply:?}");
+        let missing = dir.path().join("not-installed");
+        for (label, request) in [
+            ("Check", Request::Check),
+            ("CheckSetup", Request::CheckSetup),
+        ] {
+            let reply = exchange(&missing, request);
+            assert!(
+                matches!(reply, Reply::Error(Fault::Missing)),
+                "{label}: {reply:?}"
+            );
+        }
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
@@ -160,12 +175,17 @@ mod tests {
         symlink(&engine, &leaf_link).unwrap();
         symlink(&parent, &parent_link).unwrap();
         let assert_denied = |path: &Path| {
-            let reply = exchange(path, Request::Check);
-            assert!(
-                matches!(reply, Reply::Error(Fault::Isolation | Fault::Denied)),
-                "{}: {reply:?}",
-                path.display()
-            );
+            for (label, request) in [
+                ("Check", Request::Check),
+                ("CheckSetup", Request::CheckSetup),
+            ] {
+                let reply = exchange(path, request);
+                assert!(
+                    matches!(reply, Reply::Error(Fault::Isolation | Fault::Denied)),
+                    "{label} {}: {reply:?}",
+                    path.display()
+                );
+            }
         };
         assert_denied(&leaf_link);
         assert_denied(&parent_link.join("bin/engine"));
@@ -309,6 +329,62 @@ mod tests {
                 let reply = exchange(&engine, Request::Check);
                 assert!(matches!(reply, Reply::Error(Fault::Protocol)), "{reply:?}");
             }
+            assert_project_unchanged(&project);
+        }
+    }
+
+    #[test]
+    fn macos_engine_check_setup_and_cli_use_confined_peer() {
+        let dir = tempfile::tempdir_in("/private/tmp").unwrap();
+        let engine = compile_peer(dir.path(), "setup-peer");
+        let project = create_project(dir.path());
+
+        let reply = exchange(&engine, Request::CheckSetup);
+        assert!(matches!(reply, Reply::Checked), "{reply:?}");
+        let run = diagnostic_cli("probe-setup", &engine);
+        assert!(run.status.success(), "setup CLI failed: {}", run.status);
+        assert!(run.stderr.is_empty(), "unexpected setup stderr");
+        assert!(
+            run.stdout
+                == b"rpc-ui=verified setup=acknowledged prompt=not-sent shutdown=confirmed\n",
+            "unexpected setup stdout"
+        );
+        assert_project_unchanged(&project);
+    }
+
+    #[test]
+    fn macos_engine_check_setup_requires_ack_and_clean_shutdown_without_leaking_profile() {
+        let dir = tempfile::tempdir_in("/private/tmp").unwrap();
+        let project = create_project(dir.path());
+        let mut engine = compile_peer(dir.path(), "setup-peer");
+        for (name, fault, diagnostic) in [
+            (
+                "fail-setup-ack",
+                Fault::Protocol,
+                "probe-setup: Protocol stage=setup\n",
+            ),
+            (
+                "fail-setup-persistence",
+                Fault::Storage,
+                "probe-setup: Storage stage=shutdown\n",
+            ),
+        ] {
+            let path = engine.with_file_name(name);
+            fs::rename(&engine, &path).unwrap();
+            engine = path;
+
+            let reply = exchange(&engine, Request::CheckSetup);
+            assert!(
+                matches!(reply, Reply::Error(error) if error == fault),
+                "{reply:?}"
+            );
+            let run = diagnostic_cli("probe-setup", &engine);
+            assert_eq!(run.status.code(), Some(2), "{name}");
+            assert!(run.stdout.is_empty(), "{name}: unexpected setup stdout");
+            assert!(
+                run.stderr == diagnostic.as_bytes(),
+                "{name}: missing or unsanitized setup diagnostic"
+            );
             assert_project_unchanged(&project);
         }
     }
@@ -700,6 +776,8 @@ mod tests {
         );
         let reply = exchange(&engine, Request::Check);
         assert!(matches!(reply, Reply::Checked), "{reply:?}");
+        let reply = exchange(&engine, Request::CheckSetup);
+        assert!(matches!(reply, Reply::Checked), "{reply:?}");
         // The real engine receives only diagnostic lifecycle operations.
         exercise_sessions(
             HostLaunch::Workspace { engine: &engine },
@@ -711,8 +789,9 @@ mod tests {
 
 #[cfg(not(test))]
 fn main() {
-    use std::io::{self, BufRead, Write};
+    use std::io::{self, BufRead, Read, Write};
     use std::net::{Ipv4Addr, UdpSocket};
+    use std::os::unix::net::UnixStream;
     use std::path::PathBuf;
     use std::process::{Command, Stdio};
     use std::{env, fs};
@@ -794,6 +873,17 @@ fn main() {
     }
 
     // This process, not just the trampoline, must inherit the restrictions.
+    // OMP's signal driver needs a working anonymous Unix pair, not IP sockets.
+    {
+        let (mut left, mut right) = UnixStream::pair().unwrap();
+        let mut byte = [0];
+        left.write_all(b"L").unwrap();
+        right.read_exact(&mut byte).unwrap();
+        assert_eq!(&byte, b"L");
+        right.write_all(b"R").unwrap();
+        left.read_exact(&mut byte).unwrap();
+        assert_eq!(&byte, b"R");
+    }
     assert_denied(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)));
     assert_denied(std::net::TcpStream::connect_timeout(
         &(Ipv4Addr::LOCALHOST, 1).into(),
@@ -825,7 +915,19 @@ fn main() {
         .unwrap();
 
     let fixture = exe.file_name().and_then(|name| name.to_str()).unwrap();
+    let setup = matches!(
+        fixture,
+        "setup-peer" | "fail-setup-ack" | "fail-setup-persistence"
+    );
+    let profile = setup.then(|| fs::read_to_string(home.join(".omp/agent/models.yml")).unwrap());
+    let base_url = profile.as_deref().map(setup_base_url);
     if fixture.starts_with("fail-") {
+        if let Some(base_url) = base_url {
+            eprintln!(
+                "profile={} session={session} baseUrl={base_url}",
+                home.display()
+            );
+        }
         eprintln!(
             "{CANARY} engine={} pid={}",
             exe.display(),
@@ -851,7 +953,13 @@ fn main() {
     let mut stdin = io::stdin().lock();
     let mut request = String::new();
     let ids: &[&str] = match fixture {
-        "check-peer" | "fail-state" | "fail-drain" | "fail-exit" => &["probe"],
+        "check-peer"
+        | "fail-state"
+        | "fail-drain"
+        | "fail-exit"
+        | "setup-peer"
+        | "fail-setup-ack"
+        | "fail-setup-persistence" => &["probe"],
         "session-peer" => &["probe", "state-1"],
         name => panic!("unknown peer fixture: {name}"),
     };
@@ -866,20 +974,36 @@ fn main() {
             "project data was staged into the private workspace"
         );
         let response_id = if fixture == "fail-state" { CANARY } else { id };
-        writeln!(
+        write!(
             stdout,
             concat!(
                 r#"{{"type":"response","command":"get_state","success":true,"id":"{}","data":{{"#,
                 r#""sessionId":"{}","isSettled":true,"isCompacting":false,"isStreaming":false,"#,
                 r#""hasPendingAsyncWork":false,"queuedMessageCount":0,"messageCount":0,"dumpTools":[],"#,
-                r#""model":{{"provider":"cataly-local","id":"offline"}}}}}}"#,
+                r#""model":{{"provider":"cataly-local","id":"offline""#,
             ),
             response_id,
             session
         )
         .unwrap();
+        if let Some(base_url) = base_url {
+            write!(
+                stdout,
+                concat!(
+                    r#","api":"openai-completions","baseUrl":"{}","supportsTools":false,"#,
+                    r#""cost":{{"input":0,"output":0,"cacheRead":0,"cacheWrite":0}}"#,
+                ),
+                base_url
+            )
+            .unwrap();
+        }
+        writeln!(stdout, "}}}}}}").unwrap();
         stdout.flush().unwrap();
         request.clear();
+    }
+    if setup && !acknowledge_setup(&mut stdin, &mut stdout, &mut request, fixture) {
+        fs::remove_file(scratch).unwrap();
+        return;
     }
     assert_eq!(
         stdin.read_line(&mut request).unwrap(),
@@ -890,8 +1014,77 @@ fn main() {
     match fixture {
         "fail-drain" => writeln!(stdout, "{CANARY}").unwrap(),
         "fail-exit" => std::process::exit(13),
+        "fail-setup-persistence" => writeln!(
+            stdout,
+            r#"{{"type":"notice","source":"session-persistence","level":"error","message":"{CANARY} {} {session}"}}"#,
+            base_url.unwrap()
+        )
+        .unwrap(),
         _ => {}
     }
+}
+
+#[cfg(not(test))]
+fn setup_base_url(profile: &str) -> &str {
+    // The host emits compact JSON in models.yml. The URL is an unescaped
+    // ASCII string; the standalone peer needs no general config parser.
+    let (_, url) = profile
+        .split_once(r#""baseUrl":""#)
+        .expect("missing offline baseUrl");
+    let (url, _) = url.split_once('"').expect("unterminated offline baseUrl");
+    let nonce = url
+        .strip_prefix("http://127.0.0.1:1/")
+        .and_then(|suffix| suffix.strip_suffix("/v1"))
+        .expect("expected an offline URL with a nonce");
+    assert!(
+        nonce.len() == 36
+            && nonce.bytes().enumerate().all(|(index, byte)| match index {
+                8 | 13 | 18 | 23 => byte == b'-',
+                _ => byte.is_ascii_hexdigit(),
+            }),
+        "expected a UUID nonce"
+    );
+    url
+}
+
+#[cfg(not(test))]
+fn acknowledge_setup(
+    stdin: &mut impl std::io::BufRead,
+    stdout: &mut impl std::io::Write,
+    request: &mut String,
+    fixture: &str,
+) -> bool {
+    for (id, fields, ack) in [
+        ("set_auto_retry", r#","enabled":false"#, ""),
+        (
+            "set_cache_warming",
+            r#","mode":"off""#,
+            r#","data":{"mode":"off"}"#,
+        ),
+        ("set_auto_compaction", r#","enabled":false"#, ""),
+        (
+            "set_event_filter",
+            r#","events":["message_update","message_end"],"messageUpdates":"delta""#,
+            r#","data":{"events":["message_update","message_end"],"messageUpdates":"delta"}"#,
+        ),
+    ] {
+        stdin.read_line(request).unwrap();
+        assert_eq!(
+            *request,
+            format!("{{\"type\":\"{id}\",\"id\":\"{id}\"{fields}}}\n")
+        );
+        request.clear();
+        if fixture == "fail-setup-ack" && id == "set_event_filter" {
+            return false;
+        }
+        writeln!(
+            stdout,
+            r#"{{"type":"response","command":"{id}","id":"{id}","success":true{ack}}}"#
+        )
+        .unwrap();
+        stdout.flush().unwrap();
+    }
+    true
 }
 
 #[cfg(not(test))]

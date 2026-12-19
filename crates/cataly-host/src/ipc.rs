@@ -162,6 +162,9 @@ pub(super) fn serve(role: Role<'_>, connect: bool) -> io::Result<()> {
                     Request::HubSnapshot { area, path } => {
                         probe::hub::snapshot(area, Path::new(&path)).map(Reply::HubSnapshot)
                     }
+                    Request::RecoverEdits { path } => {
+                        recovered(path, id, probe::local::recover_edits)
+                    }
                     request => read_only_files(current, request, id),
                 })
             })
@@ -203,6 +206,21 @@ pub(crate) fn serve_from(
         wire::respond(&mut frame, id, reply)?;
     }
     Ok(())
+}
+
+fn recovered(
+    path: String,
+    id: u64,
+    load: impl FnOnce(&Path) -> Result<String, Fault>,
+) -> Result<Reply, Fault> {
+    let text = load(Path::new(&path))?;
+    Ok(Reply::Preview {
+        path,
+        offset: 0,
+        total: text.len() as u64,
+        cursor: id,
+        text,
+    })
 }
 
 /// Only Files and Workspace own standalone comparisons. In particular the
@@ -250,16 +268,7 @@ pub(crate) fn files(
             .as_mut()
             .ok_or(Fault::Denied)?
             .close_directory(cursor),
-        Request::RecoverReview { path } => {
-            let text = probe::local::recover(Path::new(&path))?;
-            Ok(Reply::Preview {
-                path,
-                offset: 0,
-                total: text.len() as u64,
-                cursor: id,
-                text,
-            })
-        }
+        Request::RecoverReview { path } => recovered(path, id, probe::local::recover),
         Request::Baseline { paths } => current.as_mut().ok_or(Fault::Denied)?.baseline(paths, id),
         Request::Compare { baseline } => {
             current.as_mut().ok_or(Fault::Denied)?.compare(baseline, id)

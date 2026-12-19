@@ -16,6 +16,8 @@ mod sandbox;
 #[cfg(any(target_os = "linux", feature = "macos-probe"))]
 pub(super) mod sessions;
 #[cfg(any(target_os = "linux", feature = "macos-probe"))]
+pub(super) mod setup;
+#[cfg(any(target_os = "linux", feature = "macos-probe"))]
 mod supervise;
 
 #[cfg(target_os = "macos")]
@@ -33,7 +35,8 @@ pub(super) mod local {
     pub(crate) use apply_record::inspect_apply;
     pub(crate) use check::journal::inspect as inspect_check;
     pub(crate) use journal::{
-        inspect, inspect_records, record_detail, recover, recovery, review_source, snapshot,
+        inspect, inspect_records, record_detail, recover, recover_edits, recovery, review_source,
+        snapshot,
     };
 }
 
@@ -146,23 +149,18 @@ pub(super) fn run(engine: &Path, mode: Mode<'_>) -> Result<(), &'static str> {
     })
 }
 
-#[cfg(any(
-    all(target_os = "macos", feature = "macos-probe"),
-    all(test, target_os = "linux")
-))]
-#[derive(Clone, Copy)]
+#[cfg(any(target_os = "linux", feature = "macos-probe"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Stage {
     Prepare,
     Confinement,
     Ready,
     State,
+    Setup,
     Shutdown,
 }
 
-#[cfg(any(
-    all(target_os = "macos", feature = "macos-probe"),
-    all(test, target_os = "linux")
-))]
+#[cfg(any(target_os = "linux", feature = "macos-probe"))]
 impl Stage {
     fn evidence(self, fault: Fault) -> (Fault, &'static str) {
         let stage = match (fault, self) {
@@ -171,6 +169,7 @@ impl Stage {
             (_, Self::Confinement) => "confinement",
             (_, Self::Ready) => "ready",
             (_, Self::State) => "state",
+            (_, Self::Setup) => "setup",
             (_, Self::Shutdown) => "shutdown",
         };
         (fault, stage)
@@ -195,6 +194,9 @@ pub(super) fn desktop(
         Request::Check if path.is_none() => {
             status(engine).map_or_else(|(fault, _)| Reply::Error(fault), |()| Reply::Checked)
         }
+        Request::CheckSetup if path.is_none() => {
+            setup::check(engine).map_or_else(|(fault, _)| Reply::Error(fault), |()| Reply::Checked)
+        }
         _ => Reply::Error(Fault::Denied),
     };
     wire::respond(&mut frame(), 1, reply)
@@ -206,9 +208,16 @@ pub(super) fn desktop(
     channel: &mut UnixStream,
     path: Option<&Path>,
 ) -> std::io::Result<()> {
-    let session = session_id()?;
     let ipc = || std::time::Instant::now() + Duration::from_secs(5);
-    let (id, mut review) = match wire::receive(&mut wire::Deadline::new(channel, ipc()), 1)? {
+    let request = wire::receive(&mut wire::Deadline::new(channel, ipc()), 1)?;
+    // Engine {receipt: None} only; never a receipt or a review.
+    if matches!(request, Request::CheckSetup) && path.is_none() {
+        let reply =
+            setup::check(engine).map_or_else(|(fault, _)| Reply::Error(fault), |()| Reply::Checked);
+        return wire::respond(&mut wire::Deadline::new(channel, ipc()), 1, reply);
+    }
+    let session = session_id()?;
+    let (id, mut review) = match request {
         Request::Check => (1, None),
         Request::PrepareCancel => match Review::desktop(channel, &session)? {
             Some(review) => (2, Some(review)),
@@ -302,26 +311,68 @@ fn check(engine: &Path, mode: Mode<'_>) -> Result<(), Failure> {
 const PROBE_BUDGET: Duration = Duration::from_secs(8);
 
 #[cfg(any(target_os = "linux", feature = "macos-probe"))]
+const TEMP_ROOT: &str = if cfg!(target_os = "macos") {
+    "/private/tmp"
+} else {
+    "/tmp"
+};
+
+#[cfg(any(target_os = "linux", feature = "macos-probe"))]
 fn private_home() -> Result<tempfile::TempDir, Failure> {
-    private_home_in(if cfg!(target_os = "macos") {
-        "/private/tmp"
-    } else {
-        "/tmp"
-    })
+    private_home_in(TEMP_ROOT)
 }
 
 #[cfg(any(target_os = "linux", feature = "macos-probe"))]
 fn private_home_in(root: &str) -> Result<tempfile::TempDir, Failure> {
+    workspace_home(
+        root,
+        Some((DIAGNOSTIC_CONFIG, DIAGNOSTIC_MODELS.as_bytes())),
+    )
+}
+
+// A lease starts with just the workspace. Copy checks need no OMP files;
+// a local turn writes its final profile only after binding its relay.
+#[cfg(any(target_os = "linux", feature = "macos-probe"))]
+fn workspace_home(
+    root: &str,
+    profile: Option<(&str, &[u8])>,
+) -> Result<tempfile::TempDir, Failure> {
     let home = tempfile::Builder::new()
         .prefix("cataly-probe-")
         .permissions(Permissions::from_mode(0o700))
         .tempdir_in(root)
         .map_err(|_| Failure::Profile)?;
-    if prepare_profile(home.path()).is_err() {
+    let init = fs::create_dir(home.path().join("workspace")).and_then(|()| match profile {
+        Some((config, models)) => write_profile(home.path(), config, models),
+        None => Ok(()),
+    });
+    if init.is_err() {
         home.close().map_err(|_| Failure::Cleanup)?;
         return Err(Failure::Profile);
     }
     Ok(home)
+}
+
+// Owns one runtime for exactly one supervised process tree, then confirms
+// that no adopted descendant outlives it.
+#[cfg(any(target_os = "linux", feature = "macos-probe"))]
+fn one_shot(work: impl Future<Output = Result<(), Failure>>) -> Result<(), Failure> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .enable_time()
+        .build()
+        .map_err(|_| Failure::Io)?;
+    // This one-shot CLI owns exactly one process tree. OMP may detach a
+    // worker daemon that can recreate its home after the leader has exited.
+    #[cfg(target_os = "linux")]
+    rustix::process::set_child_subreaper(Some(rustix::process::Pid::INIT))
+        .map_err(|_| Failure::Isolation)?;
+    runtime.block_on(async {
+        let result = work.await;
+        #[cfg(target_os = "linux")]
+        reap_descendants().await?;
+        result
+    })
 }
 
 #[cfg(any(target_os = "linux", feature = "macos-probe"))]
@@ -356,24 +407,15 @@ fn execute_in(
     let command = darwin::command(engine, home, session)?;
     #[cfg(target_os = "linux")]
     let command = prepare_diagnostic(engine, home, session, false);
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_io()
-        .enable_time()
-        .build()
-        .map_err(|_| Failure::Io)?;
-    // This one-shot CLI owns exactly one process tree. OMP may detach a
-    // worker daemon that can recreate its home after the leader has exited.
-    #[cfg(target_os = "linux")]
-    rustix::process::set_child_subreaper(Some(rustix::process::Pid::INIT))
-        .map_err(|_| Failure::Isolation)?;
-    #[cfg(target_os = "linux")]
-    return runtime.block_on(async {
-        let result = supervise::run(command, session, PROBE_BUDGET, review).await;
-        reap_descendants().await?;
-        result
-    });
-    #[cfg(target_os = "macos")]
-    runtime.block_on(supervise::run(command, session, PROBE_BUDGET, stage))
+    one_shot(supervise::run(
+        command,
+        session,
+        PROBE_BUDGET,
+        #[cfg(target_os = "linux")]
+        review,
+        #[cfg(target_os = "macos")]
+        stage,
+    ))
 }
 
 #[cfg(target_os = "linux")]
@@ -399,31 +441,29 @@ async fn reap_descendants() -> Result<(), Failure> {
     }
 }
 
+// A Bash login snapshot and direnv discovery are unnecessary for the
+// fixed embedded sleep command. Do not touch the user's configuration.
 #[cfg(any(target_os = "linux", feature = "macos-probe"))]
-fn prepare_profile(home: &Path) -> std::io::Result<()> {
-    let cwd = home.join("workspace");
-    let agent = home.join(".omp/agent");
-    fs::create_dir(&cwd)?;
-    fs::create_dir_all(&agent)?;
-    // A Bash login snapshot and direnv discovery are unnecessary for the
-    // fixed embedded sleep command. Do not touch the user's configuration.
-    fs::write(
-        agent.join("config.yml"),
-        "shellPath: /bin/sh\nbash:\n  direnv: 'off'\n",
-    )?;
-    // OMP needs a selected model even for get_state. Never use the operator's
-    // credentials, default provider, project configuration or daemon socket.
-    fs::write(
-        agent.join("models.yml"),
-        "providers:
+const DIAGNOSTIC_CONFIG: &str = "shellPath: /bin/sh\nbash:\n  direnv: 'off'\n";
+
+// OMP needs a selected model even for get_state. Never use the operator's
+// credentials, default provider, project configuration or daemon socket.
+#[cfg(any(target_os = "linux", feature = "macos-probe"))]
+const DIAGNOSTIC_MODELS: &str = "providers:
   cataly-local:
     auth: none
     baseUrl: http://127.0.0.1:1/v1
     api: openai-completions
     models: [{id: offline, name: Offline}]
-",
-    )?;
-    Ok(())
+";
+
+// The only writer of a private home's OMP profile files.
+#[cfg(any(target_os = "linux", feature = "macos-probe"))]
+fn write_profile(home: &Path, config: &str, models: &[u8]) -> std::io::Result<()> {
+    let agent = home.join(".omp/agent");
+    fs::create_dir_all(&agent)?;
+    fs::write(agent.join("config.yml"), config)?;
+    fs::write(agent.join("models.yml"), models)
 }
 
 #[cfg(any(target_os = "linux", feature = "macos-probe"))]

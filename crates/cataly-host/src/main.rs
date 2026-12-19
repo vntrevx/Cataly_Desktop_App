@@ -420,6 +420,34 @@ fn main() -> ExitCode {
             }
         };
     }
+    #[cfg(any(target_os = "linux", all(target_os = "macos", feature = "macos-probe")))]
+    if mode.as_deref() == Some("probe-setup".as_ref()) {
+        let Some(engine) = first
+            .as_deref()
+            .map(std::path::Path::new)
+            .filter(|p| p.is_absolute() && second.is_none() && args.next().is_none())
+        else {
+            return ExitCode::from(2);
+        };
+        return match probe::setup::check(engine) {
+            Ok(()) => {
+                if writeln!(
+                    io::stdout().lock(),
+                    "rpc-ui=verified setup=acknowledged prompt=not-sent shutdown=confirmed"
+                )
+                .is_ok()
+                {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                }
+            }
+            Err((fault, stage)) => {
+                eprintln!("probe-setup: {fault:?} stage={stage}");
+                ExitCode::from(2)
+            }
+        };
+    }
     #[cfg(target_os = "linux")]
     if let Some(live) = match mode.as_deref().and_then(|s| s.to_str()) {
         Some("probe") if receipt.is_none() => Some(probe::Mode::Status),
@@ -481,7 +509,9 @@ fn main() -> ExitCode {
             "       cataly-host review-local /absolute/sandlock /absolute/omp port model /absolute/project file [file ...]"
         );
         #[cfg(any(target_os = "linux", all(target_os = "macos", feature = "macos-probe")))]
-        eprintln!("       cataly-host probe /absolute/path/to/omp");
+        eprintln!(
+            "       cataly-host probe /absolute/path/to/omp\n       cataly-host probe-setup /absolute/path/to/omp"
+        );
         #[cfg(target_os = "linux")]
         eprintln!(
             "       cataly-host probe-cancel /absolute/path/to/omp [/private/new-receipt]\n       cataly-host inspect-cancel /private/receipt"

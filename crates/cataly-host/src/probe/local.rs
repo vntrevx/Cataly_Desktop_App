@@ -15,7 +15,8 @@ mod journal;
 mod lease;
 pub(crate) use desk::serve;
 pub(crate) use journal::{
-    inspect, inspect_records, record_detail, recover, recovery, review_source, snapshot,
+    inspect, inspect_records, record_detail, recover, recover_edits, recovery, review_source,
+    snapshot,
 };
 pub(crate) use lease::own_home;
 mod endpoint;
@@ -24,9 +25,9 @@ mod tests;
 mod transport;
 mod usage;
 
-use super::{Failure, review, sandbox, supervise};
+use super::{Failure, Stage, review, sandbox, setup, supervise};
 use crate::project::Project;
-use crate::rpc::{self, Expected, Signal};
+use crate::rpc;
 use cataly_protocol::Fault;
 use endpoint::Endpoint;
 use std::fs::{self, File};
@@ -55,37 +56,6 @@ const MARKER: &[u8] = b"local-confined\n";
 const START: Duration = Duration::from_secs(12);
 const TURN: Duration = Duration::from_secs(120);
 const DRAIN: Duration = Duration::from_secs(3);
-
-// OMP can treat repeated visible text as a thinking loop and request another
-// generation. Preserve the reply verbatim without disabling reasoning checks.
-const LOCAL_CONFIG: &str = "shellPath: /bin/sh
-bash:
-  direnv: 'off'
-retry:
-  enabled: false
-  maxRetries: 0
-  modelFallback: false
-codexResets:
-  autoRedeem5h: 'no'
-  autoRedeemWeekly: 'no'
-  expirySalvage: false
-claudeResets:
-  autoRedeem5h: 'no'
-  autoRedeemWeekly: 'no'
-  autoRedeemFable: 'no'
-tools:
-  approval:
-    write: prompt
-model:
-  loopGuard:
-    checkAssistantContent: false
-composer:
-  predictions: false
-recap:
-  enabled: false
-providers:
-  cacheWarming: 'off'
-";
 
 // wait(-1) must never race another thread's Child::wait. Only the final
 // supervisor reaps adopted descendants, excluding concurrent spawns.
@@ -400,7 +370,6 @@ impl Target {
                 }
                 Operation::Normal => session,
             };
-            let agent = home.join(".omp/agent");
             relay
                 .set_nonblocking(true)
                 .map_err(|_| Failure::Isolation)?;
@@ -410,9 +379,10 @@ impl Target {
             }
             let nonce = super::session_id().map_err(|_| Failure::Profile)?;
             let draft = matches!(operation, Operation::Draft);
-            let (profile, base_url) = self.endpoint.profile(relay_port, &nonce, draft);
-            fs::write(agent.join("models.yml"), profile).map_err(|_| Failure::Profile)?;
-            fs::write(agent.join("config.yml"), LOCAL_CONFIG).map_err(|_| Failure::Profile)?;
+            let (profile, base_url) =
+                setup::profile(relay_port, &nonce, &self.endpoint.model, draft);
+            super::write_profile(home, setup::LOCAL_CONFIG, &profile)
+                .map_err(|_| Failure::Profile)?;
             // Check two live negative controls, never probe a public address.
             let wrong_ip = TcpListener::bind((Ipv4Addr::new(127, 0, 0, 2), relay_port))
                 .map_err(|_| Failure::Isolation)?;
@@ -754,14 +724,17 @@ impl Pipes {
         route: rpc::LocalRoute<'_>,
         _permit: OwnedSemaphorePermit,
     ) -> Result<(), Failure> {
-        timeout(START, async {
+        let deadline = tokio::time::Instant::now() + START;
+        tokio::time::timeout_at(deadline, async {
             supervise::expect_marker(&mut self.reader, MARKER).await?;
-            setup(
+            setup::negotiate(
                 &mut self.reader,
                 &mut self.line,
                 self.stdin.as_mut().ok_or(Failure::Spawn)?,
                 session,
                 route,
+                deadline,
+                &mut Stage::Ready,
             )
             .await
         })
@@ -869,105 +842,5 @@ impl Pipes {
         })
         .await
         .map_err(|_| Failure::Deadline)?
-    }
-}
-
-async fn setup(
-    reader: &mut BufReader<tokio::process::ChildStdout>,
-    line: &mut Vec<u8>,
-    stdin: &mut tokio::process::ChildStdin,
-    session: &str,
-    route: rpc::LocalRoute<'_>,
-) -> Result<(), Failure> {
-    let draft = route.draft;
-    let expected = || Expected::LocalModel(route);
-    let deadline = tokio::time::Instant::now() + START;
-    if !supervise::read_frame(reader, line).await?
-        || !matches!(rpc::decode(line, session, expected()), Ok(Signal::Ready))
-    {
-        return Err(Failure::Protocol);
-    }
-    for (id, command) in [
-        ("probe",rpc::GET_STATE),
-        ("set_auto_retry",b"{\"type\":\"set_auto_retry\",\"id\":\"set_auto_retry\",\"enabled\":false}\n"),
-        ("set_cache_warming",b"{\"type\":\"set_cache_warming\",\"id\":\"set_cache_warming\",\"mode\":\"off\"}\n"),
-        ("set_auto_compaction",b"{\"type\":\"set_auto_compaction\",\"id\":\"set_auto_compaction\",\"enabled\":false}\n"),
-        ("set_event_filter",if draft {b"{\"type\":\"set_event_filter\",\"id\":\"set_event_filter\",\"events\":[\"message_end\",\"tool_execution_start\",\"tool_execution_end\"],\"messageUpdates\":\"delta\"}\n"} else {b"{\"type\":\"set_event_filter\",\"id\":\"set_event_filter\",\"events\":[\"message_update\",\"message_end\"],\"messageUpdates\":\"delta\"}\n"}),
-    ] {
-        stdin.write_all(command).await.map_err(|_| Failure::Io)?;
-        loop {
-            if tokio::time::Instant::now() >= deadline { return Err(Failure::Deadline); }
-            line.clear();
-            if !supervise::read_frame(reader,line).await? { return Err(Failure::Protocol); }
-            // Saved sessions announce an empty advisor reset before get_state.
-            // Never discard an event carrying an amount or any extra fields.
-            if route.history.is_some() && id=="probe" && line.as_slice()==b"{\"type\":\"advisor_cost_changed\"}\n" {
-                continue;
-            }
-            match rpc::decode(line,session,expected()) {
-                Ok(Signal::Ignore) => continue,
-                Ok(Signal::StorageFailed) => return Err(Failure::Storage),
-                Ok(Signal::Session) if id == "probe" => break,
-                Err(()) if id != "probe" && configured(line,id,draft) => break,
-                _ => return Err(Failure::Protocol),
-            }
-        }
-    }
-    Ok(())
-}
-
-fn configured(line: &[u8], id: &str, draft: bool) -> bool {
-    #[derive(serde::Deserialize)]
-    struct Ack<'a> {
-        #[serde(rename = "type")]
-        kind: &'a str,
-        command: &'a str,
-        id: &'a str,
-        success: bool,
-        #[serde(borrow)]
-        data: Option<&'a serde_json::value::RawValue>,
-    }
-    let Ok(ack) = serde_json::from_slice::<Ack>(line) else {
-        return false;
-    };
-    if !line.starts_with(b"{")
-        || ack.kind != "response"
-        || !ack.success
-        || ack.id != id
-        || ack.command != id
-    {
-        return false;
-    }
-    #[derive(serde::Deserialize)]
-    struct Warming<'a> {
-        mode: &'a str,
-    }
-    #[derive(serde::Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Filter<'a> {
-        #[serde(borrow)]
-        events: &'a serde_json::value::RawValue,
-        message_updates: &'a str,
-    }
-    if matches!(id, "set_auto_retry" | "set_auto_compaction") {
-        return ack.data.is_none();
-    }
-    let Some(data) = ack.data.map(|d| d.get()).filter(|s| s.starts_with('{')) else {
-        return false;
-    };
-    match id {
-        "set_cache_warming" => serde_json::from_str::<Warming>(data).is_ok_and(|d| d.mode == "off"),
-        "set_event_filter" => serde_json::from_str::<Filter>(data).is_ok_and(|d| {
-            d.message_updates == "delta"
-                && if draft {
-                    serde_json::from_str::<[&str; 3]>(d.events.get()).is_ok_and(|v| {
-                        v == ["message_end", "tool_execution_start", "tool_execution_end"]
-                    })
-                } else {
-                    serde_json::from_str::<[&str; 2]>(d.events.get())
-                        .is_ok_and(|v| v == ["message_update", "message_end"])
-                }
-        }),
-        _ => false,
     }
 }

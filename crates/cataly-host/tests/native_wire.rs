@@ -452,6 +452,30 @@ fn recovery_v2_native_client() {
 
 #[cfg(any(target_os = "linux", feature = "macos-probe"))]
 #[test]
+fn engine_v2_native_client_denies_saved_edit_recovery() {
+    let engine = if cfg!(target_os = "macos") {
+        "/usr/bin/false"
+    } else {
+        "/bin/false"
+    };
+    let (mut client, child) = start_host("engine", Path::new(engine));
+    let mut id = 0;
+    let accepted = call(&mut client, &mut id, json!({"Connect": "Engine"}));
+    assert_eq!(accepted["role"], json!("Engine"));
+    write_frame(
+        &mut client,
+        br#"{"version":2,"id":1,"body":{"RecoverEdits":{"path":"/unused/11111111-1111-4111-8111-111111111111.review"}}}"#,
+    );
+    expect_frame(
+        &mut client,
+        br#"{"version":2,"id":1,"body":{"Error":"Denied"}}"#,
+        "engine refuses saved edits over v2",
+    );
+    finish(client, child);
+}
+
+#[cfg(any(target_os = "linux", feature = "macos-probe"))]
+#[test]
 fn workspace_v2_native_client_without_hints() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();

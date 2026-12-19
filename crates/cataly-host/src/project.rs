@@ -16,7 +16,7 @@ use std::os::fd::OwnedFd;
 
 use cataly_protocol::{Entry, Fault, MAX_ENTRIES, Reply};
 #[cfg(target_os = "macos")]
-use darwin::open_root;
+use darwin::{open_root, require_materialized};
 use listing::Row;
 use rustix::fs::{self, Dir, FileType, Stat};
 #[cfg(target_os = "linux")]
@@ -65,6 +65,8 @@ struct Selection {
 
 fn fault(e: Errno) -> Fault {
     match e {
+        #[cfg(target_os = "macos")]
+        Errno::OPNOTSUPP => Fault::Unsupported,
         Errno::NOSYS | Errno::INVAL | Errno::TOOBIG => Fault::Unsupported,
         Errno::LOOP | Errno::XDEV | Errno::ACCESS | Errno::PERM => Fault::Denied,
         Errno::AGAIN => Fault::Changed,
@@ -152,7 +154,10 @@ impl Project {
         #[cfg(target_os = "linux")]
         let root = Self::link(&fd)?;
         #[cfg(target_os = "macos")]
-        let root = trimmed.to_owned();
+        let root = {
+            require_materialized(&fs::fstat(&fd).map_err(fault)?).map_err(fault)?;
+            trimmed.to_owned()
+        };
         Ok(Self {
             fd,
             root,
@@ -179,7 +184,11 @@ impl Project {
         #[cfg(target_os = "macos")]
         let dfd = self.directory(target)?;
         #[cfg(target_os = "macos")]
-        let before = fs::fstat(&dfd).map_err(fault)?;
+        let before = {
+            let st = fs::fstat(&dfd).map_err(fault)?;
+            require_materialized(&st).map_err(fault)?;
+            st
+        };
         let mut reader = Dir::new(dfd).map_err(fault)?;
         let (mut entries, mut partial, mut scanned) = (Vec::new(), false, 0usize);
         let mut remaining = MAX_NAME_BYTES;
@@ -207,8 +216,10 @@ impl Project {
         }
         #[cfg(target_os = "macos")]
         {
-            let current = self.directory(target).map_err(|_| Fault::Changed)?;
-            if !unchanged(&before, &fs::fstat(&current).map_err(fault)?) {
+            let current = self.directory(target).map_err(changed_unless_unsupported)?;
+            let st = fs::fstat(&current).map_err(fault)?;
+            require_materialized(&st).map_err(fault)?;
+            if !unchanged(&before, &st) {
                 return Err(Fault::Changed);
             }
             self.verify()?;
@@ -333,6 +344,10 @@ impl Project {
     ) -> Result<(Stat, T), Fault> {
         self.verify()?;
         let (pinned, st) = self.pin_file(path).map_err(|e| {
+            #[cfg(target_os = "macos")]
+            if e == Fault::Unsupported {
+                return e;
+            }
             if expected.is_some() {
                 Fault::Changed
             } else {
@@ -357,6 +372,8 @@ impl Project {
         #[cfg(target_os = "macos")]
         let fd = pinned.open().map_err(fault)?;
         let before = fs::fstat(&fd).map_err(fault)?;
+        #[cfg(target_os = "macos")]
+        require_materialized(&before).map_err(fault)?;
         if !unchanged(&st, &before) || kind(&before) != FileType::RegularFile {
             return Err(Fault::Changed);
         }
@@ -365,6 +382,11 @@ impl Project {
         let file = File::from(fd);
         let page = read(&file, total);
         let after = fs::fstat(&file).map_err(fault)?;
+        #[cfg(target_os = "macos")]
+        require_materialized(&after).map_err(fault)?;
+        #[cfg(target_os = "macos")]
+        let (_, current) = self.pin_file(path).map_err(changed_unless_unsupported)?;
+        #[cfg(target_os = "linux")]
         let (_, current) = self.pin_file(path).map_err(|_| Fault::Changed)?;
         if !unchanged(&before, &after) || !unchanged(&after, &current) {
             return Err(Fault::Changed);
@@ -419,6 +441,11 @@ impl Project {
         let fresh = open_root(root).map_err(|_| Fault::Changed)?;
         let pinned = fs::fstat(fd).map_err(fault)?;
         let current = fs::fstat(&fresh).map_err(fault)?;
+        #[cfg(target_os = "macos")]
+        {
+            require_materialized(&pinned).map_err(fault)?;
+            require_materialized(&current).map_err(fault)?;
+        }
         if !same(&pinned, &current) {
             return Err(Fault::Changed);
         }
@@ -427,6 +454,15 @@ impl Project {
             return Err(Fault::Changed);
         }
         Ok(())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn changed_unless_unsupported(fault: Fault) -> Fault {
+    if fault == Fault::Unsupported {
+        fault
+    } else {
+        Fault::Changed
     }
 }
 

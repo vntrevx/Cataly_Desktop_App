@@ -109,8 +109,8 @@ fn worker_handle(home: &Path) -> io::Result<Option<OwnedFd>> {
 
 pub(crate) fn own_home() -> io::Result<()> {
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
-    let home =
-        crate::probe::private_home().map_err(|_| io::Error::other("cannot create private home"))?;
+    let home = crate::probe::workspace_home(crate::probe::TEMP_ROOT, None)
+        .map_err(|_| io::Error::other("cannot create private home"))?;
     let mut life = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
     net::sockopt::set_socket_passcred(io::stdout(), true)?;
     writeln!(life, "{}", home.path().display())?;

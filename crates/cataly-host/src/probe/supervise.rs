@@ -306,7 +306,7 @@ async fn exchange(
     let mut reader = BufReader::new(stdout);
     #[cfg(target_os = "macos")]
     {
-        expect_marker(&mut reader, super::darwin::CONFINED).await?;
+        expect_marker(&mut reader, super::sessions::CONFINED).await?;
         // The caller retains this progress even when the deadline drops the exchange.
         *stage = Stage::Ready;
     }

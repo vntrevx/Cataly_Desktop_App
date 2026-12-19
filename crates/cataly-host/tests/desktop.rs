@@ -69,6 +69,12 @@ fn discovery_reports_only_the_launched_role_and_never_grants_an_operation() {
                 .unwrap(),
             Reply::Error(Fault::Denied)
         ));
+        if role != HostRole::Engine {
+            assert!(matches!(
+                client.call(Request::CheckSetup).unwrap(),
+                Reply::Error(Fault::Denied)
+            ));
+        }
         if matches!(role, HostRole::Sessions | HostRole::Workspace) {
             assert!(
                 matches!(client.call(Request::Sessions).unwrap(), Reply::Sessions(v) if v.is_empty())
@@ -77,6 +83,26 @@ fn discovery_reports_only_the_launched_role_and_never_grants_an_operation() {
         drop(client);
         assert!(child.wait().unwrap().success());
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn setup_refuses_receipts_without_creating_a_record() {
+    use cataly_protocol::HostLaunch;
+    use std::path::Path;
+
+    let dir = tempfile::tempdir().unwrap();
+    let record = dir.path().join("control");
+    let mut host = HostLaunch::Engine {
+        engine: Path::new("/bin/false"),
+        receipt: Some(&record),
+    }
+    .spawn(Path::new(env!("CARGO_BIN_EXE_cataly-host")))
+    .unwrap();
+    let result = host.connection.call(Request::CheckSetup);
+    assert!(host.shutdown().unwrap().success());
+    assert!(matches!(result.unwrap(), Reply::Error(Fault::Denied)));
+    assert!(fs::read_dir(dir.path()).unwrap().next().is_none());
 }
 
 #[test]
