@@ -1,0 +1,66 @@
+name: Native backend
+
+on:
+  push:
+    branches: [verify/native-backend]
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    if: github.repository == 'vntrevx/Cataly_Desktop_App' && !github.event.repository.private
+    name: macOS (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Fetch locked dependencies for the native toolchain
+        run: |
+          rustc -vV
+          cargo fetch --locked --target "$(rustc -vV | awk '/^host:/ { print $2 }')"
+      - name: Test the offline host, confinement and real OMP setup without a prompt
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          scratch=$(mktemp -d "$HOME/.cataly-ci.XXXXXXXX")
+          trap 'rm -rf -- "$scratch"' EXIT
+          # These pins identify test artifacts, not a runtime version policy.
+          release=19.8.4
+          case $(uname -m) in
+            arm64)
+              arch=arm64
+              engine_sha=cf46730001de879bbceafdfbd7f1d915bf09ba3be5df55bb8c8eee8b42687bc8
+              module_sri='M9UM6j4NpOpqHlKhpjay0D1Gg+TqJwbFsVXF6tPmbqzhKSHmNdcET1s4F4sTzBZxnEY9mRCIQGhxN5g0RC0Glw==' ;;
+            x86_64)
+              arch=x64
+              engine_sha=021753ec6ba30583866f1c2026594f0779ca9ddc99cf3a88a705e545fd299014
+              module_sri='5FGh/gZNiVqM/AqL/1+Qx2A9QO1NhJMzHJD/4rwu5HvCsPor0qORAT3jvbKtFqxiL0O/YdrBUuttqZhozn7Ccw==' ;;
+            *) exit 1 ;;
+          esac
+          fetch() {
+            curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 240 -o "$2" "$1"
+          }
+          fetch "https://github.com/can1357/oh-my-pi/releases/download/v$release/omp-darwin-$arch" "$scratch/omp"
+          printf '%s  %s\n' "$engine_sha" "$scratch/omp" | shasum -a 256 -c -
+          package="pi-natives-darwin-$arch"
+          fetch "https://registry.npmjs.org/@oh-my-pi/$package/-/$package-$release.tgz" "$scratch/module.tgz"
+          test "$(openssl dgst -sha512 -binary "$scratch/module.tgz" | openssl base64 -A)" = "$module_sri"
+          addon="pi_natives.darwin-$arch.node"
+          tar -xOf "$scratch/module.tgz" "package/$addon" > "$scratch/$addon"
+          chmod 700 "$scratch/omp"
+          for component in "$scratch/omp" "$scratch/$addon"; do
+            # Only sign an unsigned CI copy. Never replace an existing signature.
+            if ! codesign -d "$component" 2>/dev/null; then
+              codesign --sign - "$component"
+            fi
+            codesign --verify --strict "$component"
+          done
+          ./scripts/check-macos.sh --probe-bundled "$scratch/omp"
