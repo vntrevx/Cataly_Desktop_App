@@ -21,6 +21,9 @@ local paths = {
     folder = 'M2 6Q2 4 4 4H9L12 7H20Q22 7 22 9V18Q22 20 20 20H4Q2 20 2 18ZM2 10H22',
     file = 'M5 3H14L19 8V21H5ZM14 3V9H19M9 13H15M9 17H14',
     stop = 'M6 6H18V18H6Z',
+    team = 'M9 12A4 4 0 1 0 9 4A4 4 0 1 0 9 12ZM2 21V19A5 5 0 0 1 7 14H11A5 5 0 0 1 16 19V21M16 4A4 4 0 0 1 16 12M18 15Q22 16 22 20V21',
+    adjust = 'M4 7H9M15 7H20M4 17H13M19 17H20M15 7A3 3 0 1 1 9 7A3 3 0 1 1 15 7M19 17A3 3 0 1 1 13 17A3 3 0 1 1 19 17',
+    down = 'M6 9L12 15L18 9',
 }
 local glyphs = {}
 local function icon(parent, name, class)

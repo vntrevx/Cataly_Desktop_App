@@ -66,7 +66,7 @@ def exercise(scratch):
             raise RuntimeError(f'{line}: {result}')
         return result
 
-    def expect(selector, text='', timeout=6):
+    def expect(selector, text='', timeout=6, *, absent=False):
         deadline = time.monotonic() + timeout
         nodes = []
         while time.monotonic() < deadline:
@@ -74,21 +74,29 @@ def exercise(scratch):
                 raise RuntimeError('Cataly closed unexpectedly')
             if control.is_socket():
                 nodes = ctl('tree .halo ' + selector)['nodes']
-                for node in nodes:
-                    if text in node.get('text', ''):
-                        return node
+                if absent:
+                    if not nodes:
+                        return
+                else:
+                    for node in nodes:
+                        if text in node.get('text', ''):
+                            return node
             time.sleep(.05)
+        if absent:
+            raise AssertionError(f'Still visible {selector}: {nodes}')
         raise AssertionError(f'Missing {selector} {text}: {nodes}')
 
     def panes():
         state = ctl('state')
         return [t['panes'] for t in state['tabs']], state['focused']['id']
 
-    def deliveries(*turns):
+    def deliveries(*turns, config=()):
         counts = [p.read_text().splitlines() for p in project.glob('.cataly-offline-omp-*.count')]
         expected = [['invocation'] + ['read'] * n for n in turns]
+        if config:
+            expected[-1].extend(config)
         if sorted(counts) != sorted(expected):
-            raise AssertionError(f'Expected deliveries per conversation {turns}: {counts}')
+            raise AssertionError(f'Expected deliveries {expected}: {counts}')
 
     process = subprocess.Popen([app, '--control', control, project], cwd=scratch, env=env)
     try:
@@ -168,8 +176,53 @@ def exercise(scratch):
         ctl('click .chat-form .stop')
         expect('.answer .prose', 'turn 3: cancelled.')
         deliveries(2, 3)
+
+        # Highlighting and dismissing a confirmation must not commit a model
+        # or send the draft to the fixture's provider path.
+        expect('.model-name:not([disabled])', 'Cataly-Offline')
+        draft = '설정을 열어도 남는 초안'
+        ctl('click .chat-form .message')
+        ctl('commit ' + json.dumps(draft, ensure_ascii=False))
+        ctl('click .model-name')
+        expect('.picker-row:nth-child(1) .picker-row-name', 'Cataly-Offline')
+        expect('.picker-row:nth-child(2) .picker-row-name', 'Cataly-Oak')
+        ctl('click .picker-row:nth-child(2)')
+        expect('.picker-row.picker-selected .picker-row-name', 'Cataly-Oak')
+        ctl('click .picker-action.picker-primary')
+        expect('.picker-confirm', 'Cataly-Oak')
+        ctl('click .picker-confirm .picker-action:not(.picker-apply)')
+        expect('.picker-confirm', absent=True)
+        expect('.model-name', 'Cataly-Offline')
+        ctl('click .picker-row.picker-selected')
+        expect('.picker-confirm', 'Cataly-Oak')
+        ctl('click .picker-confirm .picker-apply')
+        expect('.picker-sheet', absent=True)
+        expect('.model-name', 'Cataly-Oak')
+        if expect('.chat-form .message')['value'] != draft:
+            raise AssertionError('Changing the model lost the draft')
+
+        expect('.agent-settings:not([disabled])')
+        ctl('click .agent-settings')
+        expect('.picker-row-name', 'maple')
+        expect('.picker-action', '비활성화')
+        ctl('click .picker-action')
+        expect('.picker-confirm', 'maple')
+        ctl('key Escape')
+        expect('.picker-confirm', absent=True)
+        expect('.picker-action', '비활성화')
+        ctl('click .picker-action')
+        expect('.picker-confirm', 'maple')
+        ctl('click .picker-confirm .picker-apply')
+        expect('.picker-row', '비활성')
+        ctl('key Escape')
+        expect('.picker-sheet', absent=True)
+        expect('.model-name', 'Cataly-Oak')
+        if expect('.chat-form .message')['value'] != draft:
+            raise AssertionError('Agent settings changed the draft')
+        deliveries(2, 3, config=('models-open', 'models-select', 'models-activate',
+                                 'agents-open', 'agents-toggle', 'agents-close'))
         print('PASS: draft only, Escape, multiline, single start, streaming, follow-up, interrupt, '
-              'reselect, 4 KiB, compact layout, late receipt, idle without echo')
+              'reselect, 4 KiB, compact layout, late receipt, idle without echo, model and agent pickers')
     finally:
         try:
             if process.poll() is None and control.is_socket():

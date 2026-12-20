@@ -8,5 +8,5 @@ window = "window.luau"
 
 [ui.main]
 entry = "ui.luau"
-styles = ["halo.css"]
-modules = ["canvas.luau", "symbols.luau"]
+styles = ["halo.css", "picker.css"]
+modules = ["canvas.luau", "symbols.luau", "picker_ui.luau"]

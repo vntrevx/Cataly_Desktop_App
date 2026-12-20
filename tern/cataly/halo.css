@@ -223,7 +223,12 @@
 .halo .chat-form:focus-within { box-shadow: inset 0 0 0 1px var(--wire), var(--card-shadow); }
 .halo .chat-form .message { width: 100%; flex: none; height: clamp(48px, 9vh, 96px); resize: none; overflow: auto; outline: none; padding: 0 4px; font-size: 16px; line-height: 24px; }
 .halo .chat-actions { gap: 9px; padding: 14px 0 0 4px; color: var(--quiet); }
-.halo .chat-actions .model-name { max-width: 36%; }
+.halo .chat-actions .flat { font-size: 13px; border-radius: 14px; background: var(--fill-1); color: var(--ink); }
+.halo .chat-actions .model-name { max-width: 33%; flex-direction: row-reverse; padding: 6px 10px 6px 14px; background: var(--fill-2); }
+.halo .model-name .glyph { color: var(--signal); }
+.halo .chat-actions .flat:hover, .halo .role-settings:hover { color: var(--signal); background-color: var(--signal-haze); }
+.halo .chat-actions .flat:active { transform: scale(.96); }
+.halo .role-settings { border-radius: 50%; }
 .halo .send-hint { margin: 0 10px; gap: 12px; }
 .halo .send-keys { margin-left: auto; flex: none; }
 .halo .stop { background-color: var(--signal); }
@@ -283,6 +288,9 @@
     .halo .send-keys { display: none; }
     .halo .chat-page { padding-bottom: 12px; }
     .halo .chat-form { padding: 16px 12px 12px; }
+    .halo .chat-actions { gap: 4px; }
+    .halo .chat-actions .flat { font-size: 12px; padding: 4px 7px; gap: 4px; }
+    .halo .agent-settings .glyph { display: none; }
     .halo .threads { gap: 6px; }
     .halo .board-cap { top: 14px; left: 12px; }
     .halo .board-tools { right: 12px; bottom: 72px; }

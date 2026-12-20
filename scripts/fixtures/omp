@@ -14,8 +14,13 @@ import tty
 
 APC = b"\x1b_tsp;"
 ST = b"\x1b\\"
-MODEL = "Cataly-Offline"
+MODELS = {
+    "offline/cataly-offline": "Cataly-Offline",
+    "offline/cataly-oak": "Cataly-Oak",
+}
 EDITOR = "composer.input"
+PICKER = "layer/0"
+AGENT = "agent:project:maple"
 MAX_EVENT = 65536
 
 
@@ -91,6 +96,9 @@ class Fixture:
         self.running = False
         self.deadline = None
         self.stage = None
+        self.model = next(iter(MODELS))
+        self.picker = self.selected_model = None
+        self.agent_enabled = True
 
     def frame(self, *ops):
         self.pending.extend(ops)
@@ -110,12 +118,15 @@ class Fixture:
         if type(credits) is int and credits > 0:
             self.credits = min(credits, 2)
         self.opened = True
-        wire(b"o", {"id": self.surface, "mode": "inline", "role": "omp.session", "title": MODEL})
+        model_label = MODELS[self.model]
+        wire(b"o", {"id": self.surface, "mode": "inline", "role": "omp.session", "title": model_label})
         welcome = node("welcome", "card", {"role": "omp.welcome", "chatPart": "welcome"}, [
-            node("ready", "text", {"text": f"{MODEL} READY"}),
+            node("ready", "text", {"text": f"{model_label} READY"}),
         ])
-        model = node("model", "row", {"role": "omp.composer.model", "composerPart": "model"}, [
-            node("model.name", "text", {"spans": [{"t": MODEL, "s": "statusLineModel"}]}),
+        model = node("model", "row", {
+            "role": "omp.composer.model", "composerPart": "model", "actions": {"click": "status.model"},
+        }, [
+            node("model.name", "text", self.model_props()),
         ])
         composer = node("composer", "col", {"role": "omp.editor", "composerPart": "composer"}, [
             node("composer.line", "row", {"role": "omp.composer.line"}, [
@@ -126,12 +137,67 @@ class Fixture:
         self.frame(
             add(self.surface, node("main", "col", children=[welcome])),
             add(self.surface, node("dock", "col", children=[composer])),
+            add(self.surface, node("layer", "col")),
             ["focus", EDITOR],
         )
         status(False)
 
+    def model_props(self):
+        return {"spans": [{"t": MODELS[self.model], "s": "statusLineModel"}]}
+
+    def agent_props(self):
+        row = {"id": AGENT, "label": "maple", "facts": {"source": "Project"}}
+        if not self.agent_enabled:
+            row["disabled"] = "Disabled · space to enable"
+        return {
+            "items": [row],
+            "actions": [
+                {"id": "toggle", "label": "Toggle", "on": self.agent_enabled},
+                {"id": "close", "label": "Close", "keys": ["esc"], "end": True},
+            ],
+        }
+
+    def open_picker(self, kind):
+        if self.running or self.picker:
+            return
+        self.picker = kind
+        self.counts.write(f"{kind}-open\n")
+        if kind == "models":
+            self.selected_model = self.model
+            props = {
+                "noun": "models", "anchor": "composer", "layout": "rows",
+                "items": [{"id": item, "label": label} for item, label in MODELS.items()],
+                "current": [self.model], "selected": self.selected_model,
+            }
+        else:
+            props = {"title": "Agents", "noun": "agents", "layout": "rows", "selected": AGENT, **self.agent_props()}
+        self.frame(add("layer", node(PICKER, "picker", props)))
+
+    def close_picker(self, *ops):
+        self.picker = None
+        self.frame(*ops, ["focus", EDITOR], ["del", PICKER])
+
+    def picker_event(self, value):
+        ev, act, item = value.get("ev"), value.get("act"), value.get("item")
+        if ev == "action" and act == "close":
+            self.counts.write(f"{self.picker}-close\n")
+            self.close_picker()
+        elif self.picker == "models" and isinstance(item, str) and item in MODELS:
+            if ev == "select":
+                self.counts.write("models-select\n")
+                self.selected_model = item
+                self.frame(["set", PICKER, {"selected": item}])
+            elif ev == "activate" and item == self.selected_model:
+                self.counts.write("models-activate\n")
+                self.model = item
+                self.close_picker(["set", "model.name", self.model_props()])
+        elif self.picker == "agents" and ev == "action" and act == "toggle":
+            self.counts.write("agents-toggle\n")
+            self.agent_enabled = not self.agent_enabled
+            self.frame(["set", PICKER, self.agent_props()])
+
     def reply_text(self, suffix):
-        return f"{MODEL} turn {self.turn}: {suffix}."
+        return f"{MODELS[self.model]} turn {self.turn}: {suffix}."
 
     def send(self, text):
         if not isinstance(text, str) or not text.strip():
@@ -143,7 +209,7 @@ class Fixture:
             return
         # Record delivery even while busy so acceptance tests can detect duplicates.
         self.counts.write("read\n")
-        if self.running or self.pending:
+        if self.running or self.pending or self.picker:
             return
         self.turn += 1
         self.running = True
@@ -202,9 +268,18 @@ class Fixture:
         elif verb == b"interrupt" and self.running:
             self.finish(True)
         elif verb == b"e" and self.opened and value.get("sf") == self.surface:
-            if value.get("ev") == "send" and value.get("id") == EDITOR:
-                self.send(value.get("text"))
-            elif value.get("ev") == "ack":
+            ev, target = value.get("ev"), value.get("id")
+            if ev == "send" and target == EDITOR:
+                text = value.get("text")
+                if text == "/agents":
+                    self.open_picker("agents")
+                else:
+                    self.send(text)
+            elif ev == "action" and target == "model" and value.get("act") == "status.model":
+                self.open_picker("models")
+            elif target == PICKER and self.picker:
+                self.picker_event(value)
+            elif ev == "ack":
                 seq = value.get("s")
                 if type(seq) is int and self.ack < seq <= self.sequence:
                     self.ack = seq

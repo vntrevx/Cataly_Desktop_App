@@ -5,6 +5,7 @@ local el = kit.el
 local view = kit.view()
 local symbols = require('symbols')
 local map = require('canvas')
+local panel = require('picker_ui')
 local graph = map.new()
 local icon = symbols.icon
 local pages = { { 'home', '홈' }, { 'chat', '대화' }, { 'graph', '작업' }, { 'machine', '컴퓨터' } }
@@ -14,6 +15,8 @@ local follow, hovered, drafts = true, nil, {}
 local lostDraft = false
 local opening, sending, memoKey, focusEditor, editor
 local newRoot
+local pickerRequest, preparedDraft
+local editorRevision = 0
 local raw, reveal, embedKey = false, nil, nil
 local byKey = {}
 local render
@@ -37,6 +40,7 @@ end
 local function ring(parent)
     el(parent, 'ring', 'span', { class = 'halo-ring', ['aria-hidden'] = 'true' })
 end
+local panelControls = {label=label, button=button, ring=ring, icon=icon, render=function(ui) render(ui) end}
 local function active()
     return byKey[selected]
 end
@@ -426,50 +430,93 @@ local function draftState(text)
     if not text:find('%S') then return '' end
 end
 
+local commands = {['/agents']='agents', ['/model']='roles', ['/switch']='switch'}
+local effortNames = {
+    off='끄기', auto='자동', minimal='최소', low='낮음', medium='보통',
+    high='높음', xhigh='매우 높음', max='최대', inherit='상속',
+}
+local function menuCommand(text)
+    return commands[text:match('^%s*(/%a+)%s*$')]
+end
+local function openPicker(ui, c, kind, key)
+    if pickerRequest or data.picker or opening or sending or data.paused or not c.canSend then return end
+    if key and menuCommand(drafts[key] or '') == kind then drafts[key] = nil end
+    -- The native textarea also processes Enter and Alt+P as edits. Replace
+    -- its field on a menu gesture so the command never leaks into a draft.
+    editorRevision += 1
+    preparedDraft = if not c.pane then c.root else nil
+    pickerRequest = kind
+    ui.focus('app')
+    ui.send(c.token, 'picker-open', kind)
+    render(ui)
+end
+
 local function chatComposer(parent, c, key)
     local draft = drafts[key] or ''
     local problem = draftState(draft)
     local function submit(ui)
         local text = drafts[key] or ''
-        if sending or opening or data.paused or not c.canSend or draftState(text) ~= nil then return end
+        if sending or opening or pickerRequest or data.picker or data.paused or not c.canSend or draftState(text) ~= nil then return end
+        local kind = menuCommand(text)
+        if kind then openPicker(ui, c, kind, key); return end
         sending = {token = c.token, key = key, text = text}
         ui.focus('app')
         ui.send(c.token, 'send', text)
         render(ui)
     end
     local dock = el(parent, 'dock', 'div', {class = 'column chat-dock'})
-    local form = el(dock, 'form-' .. c.token, 'div', {class = 'column chat-form'})
+    local form = el(dock, 'form-' .. c.token .. '-' .. editorRevision, 'div', {class = 'column chat-form'})
     editor = el(form, 'input', 'textarea', {
         class = 'message', rows = '3', value = draft, ['aria-label'] = '메시지',
         placeholder = if c.pane then '이어 할 일을 적어 주세요…' else '무엇을 도와드릴까요?',
-        keys = {['ctrl+enter'] = 'send', ['cmd+enter'] = 'send'},
+        keys = {['ctrl+enter'] = 'send', ['cmd+enter'] = 'send', ['alt+p'] = 'models'},
         on = {
-            shortcut = function(ui, ev) if ev.value == 'send' then submit(ui) end end,
+            shortcut = function(ui, ev)
+                if ev.value == 'send' then submit(ui)
+                elseif ev.value == 'models' then openPicker(ui, c, 'switch', key) end
+            end,
+            keydown = function(ui, ev)
+                if ev.alt and not ev.primary and not ev.secondary and ev.value:lower() == 'p' then
+                    openPicker(ui, c, 'switch', key)
+                elseif ev.value == 'Enter' and not ev.shift and menuCommand(drafts[key] or '') then
+                    submit(ui)
+                end
+            end,
             input = function(ui, ev)
+                if pickerRequest or data.picker then return end
                 drafts[key] = if ev.value == '' then nil else ev.value
                 if key == 'new' then newRoot = c.root end
-                if draftState(ev.value) ~= problem then render(ui) end
+                if draftState(ev.value) ~= problem or menuCommand(draft) ~= menuCommand(ev.value) then render(ui) end
             end,
         },
     }).key
     local actions = el(form, 'actions', 'div', {class = 'row chat-actions'})
     icon(actions, 'folder')
     el(actions, 'root', 'span', {class = 'small grow ellipsis', text = c.root or '작업 폴더 확인 필요', title = c.root})
-    label(actions, 'model', 'small model-name ellipsis', c.model or 'OMP 기본 설정')
+    local locked = not c.canSend or data.paused or sending or pickerRequest or data.picker
+    button(actions, 'agents', 'flat agent-settings', '에이전트', 'team',
+        function(ui) openPicker(ui, c, 'agents', key) end, locked)
+    button(actions, 'roles', 'icon role-settings', '모델과 역할 설정  ·  /model', 'adjust',
+        function(ui) openPicker(ui, c, 'roles', key) end, locked)
+    local model = c.model or 'OMP 기본 설정'
+    if c.effort then model ..= '  ·  ' .. (effortNames[c.effort] or c.effort) end
+    button(actions, 'model', 'flat model-name', model, 'down',
+        function(ui) openPicker(ui, c, 'switch', key) end, locked)
     if c.canInterrupt then
         button(actions, 'stop', 'icon submit stop', '응답 중지', 'stop', function(ui)
             ui.focus(editor)
             ui.send(c.token, 'interrupt', '')
         end, data.paused)
     else
-        button(actions, 'send', 'icon submit send', '전송', 'up', submit,
-            not c.canSend or data.paused or sending or problem ~= nil)
+        button(actions, 'send', 'icon submit send', if menuCommand(draft) then '설정 열기' else '전송', 'up', submit,
+            locked or problem ~= nil)
     end
     local hint = el(dock, 'hint', 'div', {class = 'row send-hint'})
-    if problem and problem ~= '' then label(hint, 'limit', 'small waiting', problem)
-    elseif not c.pane then label(hint, 'policy', 'small', '전송할 때 설치된 OMP의 모델과 도구 권한을 사용합니다.')
+    if menuCommand(draft) then label(hint, 'cmd', 'small working', 'Enter로 설정 열기  ·  메시지로 전송하지 않아요.')
+    elseif problem and problem ~= '' then label(hint, 'limit', 'small waiting', problem)
+    elseif not c.pane then label(hint, 'policy', 'small', '설정이나 전송을 누르면 이 폴더에서 설치된 OMP를 시작합니다.')
     elseif key ~= selected and byKey[key] then label(hint, 'task', 'small ellipsis', byKey[key].name .. '  ·  담당 대화로 전송') end
-    if data.sendShortcut then label(hint, 'keys', 'small send-keys', data.sendShortcut .. '로 전송') end
+    if data.sendShortcut and not menuCommand(draft) then label(hint, 'keys', 'small send-keys', data.sendShortcut .. '로 전송') end
 end
 
 local function chat(parent)
@@ -479,16 +526,17 @@ local function chat(parent)
         return
     end
     local current = byKey[c.origin]
-    local blank = not c.pane and c.phase == 'draft'
+    local blank = (not c.pane and c.phase == 'draft') or (c.prepared and c.phase == 'ready')
     local top = el(parent, 'threads', 'div', {class = 'row threads'})
     local choices = el(top, 'choices', 'nav', {class = 'choices grow', ['aria-label'] = '열린 대화'})
     for _, n in data.nodes do
         if n.chat then
-            button(choices, n.key, if current == n then 'flat chosen' else 'flat', n.title, 'chat',
+            local title = if not n.prompt and not n.reply then '새 대화  ·  ' .. (n.model or n.name) else n.title
+            button(choices, n.key, if current == n then 'flat chosen' else 'flat', title, 'chat',
                 function(ui) openChat(ui, 'select', n) end)
         end
     end
-    if not blank or c.error then button(top, 'new', 'flat', '새 대화', 'plus', newChat) end
+    if c.pane or not blank or c.error then button(top, 'new', 'flat', '새 대화', 'plus', newChat) end
     local body = el(parent, 'chat', 'section', {class = if blank then 'column chat-page compose' else 'column chat-page'})
     if blank then
         local intro = el(body, 'intro', 'div', {class = 'column chat-intro'})
@@ -527,7 +575,7 @@ local function chat(parent)
         end
     end
     notice(body, 'error', c.error)
-    local key = if blank then 'new' elseif current then memoKey or current.key else nil
+    local key = if current then memoKey or current.key elseif blank then 'new' else nil
     if key and c.phase ~= 'exited' then chatComposer(body, c, key) end
 end
 
@@ -606,6 +654,11 @@ local function step(ui, delta)
     ui.scroll_into_view('app/main/board/sheets/' .. selected, 'nearest')
 end
 local function shortcut(ui, ev)
+    if data.picker then
+        if ev.value == 'back' then panel.back(ui, data.picker, panelControls) end
+        return
+    end
+    if pickerRequest then return end
     if ev.value == 'back' then
         if search then ui.focus('app'); search, filter = false, ''; render(ui)
         elseif page == 2 then navigate(ui, 1)
@@ -621,7 +674,7 @@ local function shortcut(ui, ev)
 end
 
 render = function(ui)
-    local priorEmbed = embedKey
+    local priorEmbed, pickerFocus = embedKey, nil
     embedKey, editor = nil, nil
     view.render(ui, '', nil, function(root)
         local keys = { escape = 'back', ['ctrl+b'] = 'side', ['cmd+b'] = 'side', ['ctrl+3'] = 'board', ['cmd+3'] = 'board' }
@@ -641,16 +694,34 @@ render = function(ui)
         elseif page == 3 then whiteboard(main)
         elseif page == 4 then computer(main)
         else detail(main, active()) end
+        if data.picker then pickerFocus = panel.render(app, ui, data.picker, panelControls) end
     end)
     if embedKey and embedKey ~= priorEmbed then ui.embed(embedKey, 'native', 'preview') end
-    if page == 2 and focusEditor and editor then ui.focus(editor); focusEditor = false end
+    if pickerFocus then ui.focus(pickerFocus)
+    elseif not data.picker and not pickerRequest and page == 2 and focusEditor and editor then
+        ui.focus(editor)
+        focusEditor = false
+    end
 end
 
 local function update(ui, model)
-    local oldSession = data and data.session
+    local oldSession, oldPicker = data and data.session, data and data.picker
     data, byKey = model, {}
     for _, n in model.nodes do byKey[n.key] = n end
     local c = model.chat
+    if model.picker then pickerRequest = nil
+    elseif oldPicker or (pickerRequest and (not c or c.error or model.notice)) then
+        panel.reset()
+        pickerRequest, focusEditor = nil, true
+    end
+    if preparedDraft and c and c.prepared and c.origin and byKey[c.origin] and byKey[c.origin].source then
+        -- A deliberate settings click prepares the first pane, not a turn.
+        -- Transfer only the blank draft that requested this exact root.
+        if oldSession == model.session and c.root == preparedDraft and not drafts[c.origin] then
+            drafts[c.origin], drafts.new = drafts.new, nil
+        end
+        preparedDraft = nil
+    elseif not model.picker and not pickerRequest then preparedDraft = nil end
     if c and sending then
         -- A previous error can still be in flight. Only the receipt for
         -- this attempt can clear its draft; acceptance isn't delivery.

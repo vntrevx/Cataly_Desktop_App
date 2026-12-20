@@ -3,6 +3,7 @@
 local activity = require("./activity")
 local chat = require("./chat")
 local files = require("./files")
+local picker = require("./picker_session")
 local mount = "workspace"
 local board, pending, urgent, reader, readingRoot, readingSession
 local paused = {}
@@ -27,12 +28,14 @@ local function releaseUnpinned()
     if not state.pin or state.disconnected then disconnect() end
 end
 
--- The chat target and any unsettled prompt outlive the modal.
+-- The chat target, any unsettled prompt and an open settings sheet outlive
+-- the modal; the sheet stops reading until it shows again.
 local function hide()
     stopTimer()
     releaseUnpinned()
     activity.clear()
     chat.hide()
+    picker.hide()
     board = nil
 end
 
@@ -46,6 +49,7 @@ local function publish()
     board.paused = next(paused) ~= nil
     board.nativeLeaves = nil
     board.chat = chat.model(board)
+    board.picker = if board.localHost then picker.model() else nil
     board.files = if reader then reader:state() else nil
     local file = board.files and board.files.view
     if board.files and not board.reviewing then
@@ -57,6 +61,37 @@ local function publish()
         end
     end
     tern.ui.update(mount, board)
+end
+
+-- While OMP shows its own settings screens for the open sheet, the chat's
+-- pane keeps its last projection and base surface: the same keys, model and
+-- tasks, never a new conversation.
+local function keepHeld(data, old)
+    local pane, surface = picker.held()
+    if not pane then return end
+    local agent
+    for _, node in data.nodes do
+        if node.kind == 'agent' and node.pane == pane then agent = node; break end
+    end
+    if not agent or agent.surface == surface then return end
+    agent.surface = surface
+    local prev = old[agent.id]
+    if not prev then return end
+    agent.name, agent.title, agent.prompt, agent.reply = prev.name, prev.title, prev.prompt, prev.reply
+    agent.events, agent.tools, agent.model = prev.events, prev.tools, agent.model or prev.model
+    local nodes, placed = {}, false
+    local function place()
+        placed = true
+        for _, node in board.nodes do
+            if node.kind == 'task' and node.pane == pane then nodes[#nodes + 1] = table.clone(node) end
+        end
+    end
+    for _, node in data.nodes do
+        if not placed and node.kind == 'terminal' then place() end
+        if not (node.kind == 'task' and node.pane == pane) then nodes[#nodes + 1] = node end
+    end
+    if not placed then place() end
+    data.nodes = nodes
 end
 
 -- Stable UI keys, even when the host reorders its tabs. Never expose a
@@ -73,6 +108,7 @@ local function collect(cx, priority)
     data.serial = if board then board.serial or 0 else 0
     if board and board.session == data.session then
         for _, node in board.nodes do old[node.id] = node end
+        keepHeld(data, old)
     end
     for _, node in data.nodes do
         local prev = old[node.id]
@@ -137,6 +173,7 @@ end
 refresh = function(cx)
     local fresh = snapshot(cx)
     board = fresh
+    picker.update(cx)
     publish()
     if fresh.working or fresh.unread or chat.busy() then schedule(900) end
 end
@@ -229,8 +266,14 @@ end
 local function handle(ev, cx)
     if not board then return end
     board.notice = nil
+    if picker.handle(cx, board, ev.key, ev.ev, ev.value) then
+        if picker.active() then publish() else refresh(cx) end
+        return
+    end
     if ev.ev == 'close' then close()
     elseif ev.ev == 'refresh' then refresh(cx)
+    -- Under an open sheet nothing reaches the original panes or files.
+    elseif picker.active() and (ev.ev == 'join' or ev.key == 'review') then publish()
     elseif ev.ev == 'join' then enter(cx, ev.key)
     elseif ev.key == 'review' then review(cx, ev.ev, ev.value)
     elseif chat.handle(cx, board, ev.key, ev.ev, ev.value) then
@@ -242,7 +285,9 @@ end
 local function show(cx)
     if board then close(); return end
     board = snapshot(cx)
+    picker.resume(cx)
     board.paused = next(paused) ~= nil
+    board.picker = if board.localHost then picker.model() else nil
     tern.ui.mount(mount, {
         slot = 'overlay.modal', model = board, event = handle,
         closed = function(reason, _, current)
@@ -255,6 +300,11 @@ local function show(cx)
     })
     if board.working or board.unread then schedule(900) end
 end
+
+picker.bind(function(cx)
+    if not board then return end
+    if picker.active() then publish() else refresh(cx) end
+end)
 
 tern.command({ id = 'show', title = 'Cataly 작업 공간', icon = 'layers', run = show,
     keys = { if mac then 'cmd+alt+y' else 'alt+shift+y' } })

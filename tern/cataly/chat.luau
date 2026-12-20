@@ -30,12 +30,39 @@ local UNDELIVERED = "요청이 아직 전달되지 않았어요. Tern이 보관 
 local UNKNOWN = "전달 여부를 확인할 수 없어요. 다시 보내지 않았어요. 원본 대화에서 확인해 주세요."
 local NO_STOP = "이 대화에서 보낸 요청이 진행 중일 때만 중지할 수 있어요."
 local STOP_FAILED = "중지 요청을 보내지 못했어요."
+local LOCKED = "모델 설정 창을 닫은 뒤 이용할 수 있어요."
+local NOT_IDLE = "에이전트가 입력을 기다릴 때만 설정을 열 수 있어요."
+local NOT_OMP = "Tern의 기본 에이전트가 OMP가 아니라서 설정을 열 수 없어요."
+local REPLACES = "Tern 설정에서 새 에이전트가 혼자 있는 셸을 대체하도록 되어 있어 설정을 열지 않았어요. 분할이나 새 탭으로 바꿔 주세요."
+local WORKPLANE = "Workplane에서는 설정을 열 수 없어요. 일반 탭을 선택해 주세요."
+local LAUNCH_FAILED = "OMP를 시작하지 못했어요. 다시 시작하지 않았어요."
+local LAUNCH_UNKNOWN = "OMP가 시작됐는지 확인할 수 없어요. 새로 시작하지 않았어요. 잠시 후 다시 시도해 주세요."
+local LAUNCH_MISMATCH = "새로 열린 블록을 확인할 수 없어 연결하지 않았어요. 탭을 확인해 주세요."
+local OVERLAY = "원본 대화에 다른 창이 열려 있어요. 원본 대화에서 먼저 닫아 주세요."
+local NOT_SENDABLE = "OMP 입력창이 아직 준비되지 않았어요."
+local PANE_DRAFT = "원본 대화 입력창에 작성 중인 내용이 있어요. 원본 대화에서 먼저 정리해 주세요."
+local MODEL_CHANGED = "모델이 예상과 다르게 바뀌어 연결을 끊었어요. 대화를 다시 선택해 주세요."
+local PREPARED_FULL = "아직 보내지 않은 빈 OMP 대화가 이미 3개 있어요. 이전 대화를 선택해 이어 쓰거나 쓰지 않는 탭을 닫은 뒤 다시 시도해 주세요."
+-- Live empty blocks this window started for settings and nothing was sent to.
+local MAX_PREPARED = 3
+-- A launch whose block is not found yet is adopted, never repeated, within this.
+local LAUNCH_HOLD_MS, ADOPT_MS = 60000, 3000
+-- After a settings screen, OMP may report no model for a moment.
+local MODEL_GRACE_MS = 3000
+local DOCK = { root = "dock", nodes = 240, depth = 16, max_chars = 64 }
+local LAYER = { root = "layer", depth = 1, nodes = 4, max_chars = 16 }
+local EMPTY = {}
 
 -- One chat per window VM. `target` is nil for a new conversation; `held`
 -- keeps conversations switched away from, by pane, until rebound or reset.
+-- `locked` while the model sheet is open: no send, stop or switch. `hold` is
+-- the pane whose OMP may show its own settings screens meanwhile. `launch`
+-- is an agent block started for the sheet but not bound yet, for `draft`:
+-- the conversation shown, renumbered by every new draft or selection.
 local S = {
     serial = 0, token = nil, accepted = nil, rejected = nil, consumed = {}, session = nil, root = nil,
     target = nil, held = {}, visible = false, messages = {}, partial = false, error = nil,
+    locked = false, hold = nil, launch = nil, draft = 0, prepared = {}, orphan = nil,
 }
 
 -- AgentBlock leaves unknown optional fields as tern.json.null, which is truthy.
@@ -54,13 +81,21 @@ end
 
 local function reset(session, root)
     S.session, S.root, S.target, S.held = session, root, nil, {}
+    S.locked, S.hold, S.launch, S.prepared, S.orphan = false, nil, nil, {}, nil
     clearView()
+end
+
+-- A model change the sheet allowed (`expect`: the exact label; `allowOne`:
+-- one change after a confirmed, persistent roles apply), open until `grace`.
+local function settleModel(t)
+    t.expect, t.allowOne, t.grace = nil, nil, nil
 end
 
 -- Keep the current conversation for an explicit return to the same pane.
 local function stash()
     local t = S.target
     S.target = nil
+    if t then settleModel(t) end
     if not t or t.lost or not t.pane then return end
     S.serial += 1
     t.stashed = S.serial
@@ -102,12 +137,88 @@ local function same(a, b)
     return a.role == b.role and a.text == b.text
 end
 
+-- A model change is tolerated only as the label a controlled switch expects,
+-- or while the model sheet holds the pane (OMP's settings screens report none).
+local function modelOk(t, model)
+    if t.grace and tern.now() >= t.grace then settleModel(t) end
+    if not t.model or model == t.model then return true end
+    local held = S.hold ~= nil and S.hold == t.pane
+    if model ~= nil and (held or t.grace) and ((t.expect and model == t.expect) or t.allowOne) then
+        t.model = model
+        settleModel(t)
+        return true
+    end
+    if model == nil and t.grace then return true end
+    return held
+end
+
+-- The pane's omp.session surface id and mode.
 local function surfaceId(cx, pane)
     local ok, tree = pcall(cx.session.surface, cx.session, pane, PROBE)
     local surface = ok and type(tree) == "table" and tree.surface
     if type(surface) == "table" and surface.role == "omp.session" and str(surface.id) and surface.id ~= "" then
-        return surface.id
+        return surface.id, surface.mode
     end
+end
+
+local function inline(surface, id)
+    return type(surface) == "table" and surface.id == id and surface.mode == "inline" and surface.role == "omp.session"
+end
+
+-- Nothing, neither a settings sheet nor another dialog, over surface `id`.
+local function layerFree(cx, pane, id)
+    local ok, tree = pcall(cx.session.surface, cx.session, pane, LAYER)
+    if not ok or type(tree) ~= "table" or not inline(tree.surface, id) then return false end
+    local root = tree.main
+    if root == nil then return true end
+    return type(root) == "table" and not (type(root.c) == "table" and #root.c > 0)
+        and not ((tonumber(root.more) or 0) > 0)
+end
+
+local function walk(node, visit, effort)
+    if type(node) ~= "table" then return end
+    local p = if type(node.p) == "table" then node.p else EMPTY
+    if p.hidden == true then return end
+    visit(node, p, effort)
+    if type(node.c) == "table" then
+        effort = effort or p.role == "omp.composer.effort"
+        for _, child in ipairs(node.c) do walk(child, visit, effort) end
+    end
+end
+
+-- One read of the base composer: its sendable editors (`editors`, the last
+-- `editor` id, `typed` when it holds text), the model chip's status.model
+-- node (`switch`, `switches`) and the thinking effort the chip shows.
+local function composer(cx, pane, id)
+    local ok, tree = pcall(cx.session.surface, cx.session, pane, DOCK)
+    if not ok or type(tree) ~= "table" or not inline(tree.surface, id) or type(tree.main) ~= "table" then return nil end
+    local c = { editors = 0, switches = 0 }
+    walk(tree.main, function(n, p, inEffort)
+        if (n.k == "editor" or n.k == "input") and p.sendable == true and p.readonly ~= true and p.disabled ~= true
+            and str(n.id) then
+            c.editors += 1
+            c.editor, c.typed = n.id, type(p.text) == "string" and p.text ~= ""
+        end
+        local actions = p.actions
+        if p.role == "omp.composer.model" and type(actions) == "table" and actions.click == "status.model" and str(n.id) then
+            c.switches += 1
+            c.switch = n.id
+        end
+        if n.k == "effort" and (inEffort or p.role == "omp.composer.model.effort") and str(p.level) and not c.effort then
+            c.effort = (clip(p.level, 32))
+        end
+    end)
+    return c
+end
+
+-- The inline base surface `id` ready to take one TSP send: nothing over it
+-- and one sendable, empty editor. Returns the composer, else nil and why.
+local function sendable(cx, pane, id)
+    if not layerFree(cx, pane, id) then return nil, OVERLAY end
+    local c = composer(cx, pane, id)
+    if not c or c.editors ~= 1 then return nil, NOT_SENDABLE end
+    if c.typed then return nil, PANE_DRAFT end
+    return c
 end
 
 -- Last messages, oldest first, as raw role/text pairs; nil when unreadable.
@@ -142,8 +253,10 @@ end
 
 -- A fresh, exact binding: the same local session, a tabbed (not sleeping)
 -- agent pane, an agent block running exactly COMMAND with the same cwd and
--- model, and the same omp.session surface. Returns the block and surface id.
-local function fresh(cx, t)
+-- model, and the same omp.session surface (`surface` instead while a
+-- settings screen of the held pane shows). Returns the block, surface id
+-- and mode.
+local function fresh(cx, t, surface)
     local current, host = cx.sessions:current(), cx.hosts:current()
     if current.id ~= t.session or host.kind ~= "local" or current.host ~= host.id then return nil end
     local here = false
@@ -170,18 +283,27 @@ local function fresh(cx, t)
     end
     if not block or block.command ~= COMMAND or not str(block.cwd)
         or (t.cwd and block.cwd ~= t.cwd)
-        or (t.model and str(block.model) ~= t.model)
+        or not modelOk(t, str(block.model))
         or (type(block.session) == "number" and block.session ~= current.id) then
         return nil
     end
-    local id = surfaceId(cx, t.pane)
-    if not id or (t.surface and id ~= t.surface) then return nil end
-    return block, id
+    local id, mode = surfaceId(cx, t.pane)
+    local want = surface or t.surface
+    if not id or (want and id ~= want) then return nil end
+    return block, id, mode
 end
 
 local function lose(t)
     t.lost = true
     if t.pending then t.unknown = true end
+end
+
+-- Binds a prepared block's surface once it idles inline, free and sendable.
+local function confirm(cx, t)
+    local block, id, mode = fresh(cx, t)
+    if not block or block.state ~= "idle" or str(block.delivery_error) or mode ~= "inline" then return end
+    local c = sendable(cx, t.pane, id)
+    if c then t.surface, t.effort = id, c.effort or t.effort end
 end
 
 -- How many messages at the end of `window` follow the send-time `before`
@@ -292,16 +414,25 @@ local function update(cx, board, blocks)
         return
     end
     local model = str(b.model)
+    -- The sheet's own checks own the pane's surface while it holds it.
+    local held = S.hold == t.pane
     if b.command ~= COMMAND or b.cwd ~= t.cwd or board.session ~= t.session
-        or (t.model and model ~= t.model)
-        or (t.surface and node.surface and not node.cached and node.surface ~= t.surface) then
+        or not modelOk(t, model)
+        or (not held and t.surface and node.surface and not node.cached and node.surface ~= t.surface) then
         lose(t)
         return
     end
     -- A started agent may report its model only once it is up.
     t.model = t.model or model
     t.observed = true
-    if not t.surface and S.visible then t.surface = surfaceId(cx, t.pane) end
+    -- A prepared block's surface is bound only once it is confirmed ready (`base`).
+    if not t.surface and S.visible and not held then
+        if not t.prepared then
+            t.surface = surfaceId(cx, t.pane)
+        elseif b.state == "idle" then
+            confirm(cx, t)
+        end
+    end
     observe(t, b, node)
     local state = b.state
     if state ~= "working" then t.stopping = nil end
@@ -387,12 +518,15 @@ local function model(board)
     else
         phase = "unavailable"
     end
+    if S.locked then canSend, canInterrupt = false, false end
     return {
         token = S.token, visible = S.visible, pane = t and t.pane, root = if t then t.cwd else S.root,
         model = t and t.model and (clip(t.model, 100)), phase = phase, messages = S.messages,
         partial = S.partial or nil, error = S.error or err, canSend = canSend,
         canInterrupt = canInterrupt, pending = t and t.pending, accepted = S.accepted,
         rejected = S.rejected, origin = originKey(board, t),
+        prepared = t and not t.lost and t.prepared or nil,
+        effort = t and not t.lost and t.effort or nil,
     }
 end
 
@@ -412,7 +546,9 @@ end
 local function restore(cx, t, node)
     local block, id = fresh(cx, t)
     if not block then return false end
-    t.surface, t.stale = id, nil
+    -- A prepared block's first surface is no evidence: `confirm` binds it.
+    if not t.prepared then t.surface = id end
+    t.stale = nil
     observe(t, block, node)
     if block.state == "working" then t.sawWorking = true else endTurn(t) end
     S.target = t
@@ -436,6 +572,7 @@ local function select(cx, board, key)
     end
     stash()
     clearView()
+    S.draft += 1
     local held = node and S.held[node.pane]
     if held then
         S.held[node.pane] = nil
@@ -451,6 +588,8 @@ local function select(cx, board, key)
         return
     end
     t.cwd, t.model, t.surface, t.observed = block.cwd, str(block.model), id, true
+    local c = composer(cx, t.pane, id)
+    t.effort = c and c.effort
     observe(t, block, node)
     t.sawWorking = block.state == "working" or nil
     reload(cx, t, block)
@@ -467,6 +606,170 @@ local function focusedRoot(cx, host)
     for _, p in ipairs(cx.session:panes()) do
         if p.pane == focused then return str(p.cwd) end
     end
+end
+
+-- The settings sheet needs this target as it is: fresh, idle, holding
+-- nothing, its inline surface free and its composer sendable and empty.
+-- Returns its pane, surface, editor and model chip ids; else nil and why,
+-- or nil, nil and true while a block started for the sheet is still coming
+-- up: its surface is bound only once all of this holds, never the first
+-- one seen. No target at all is nil, nil, false: the caller may prepare one.
+local function base(cx)
+    local t = S.target
+    if not t then return nil, nil, false end
+    if t.lost then return nil, (if t.unknown then UNKNOWN else LOST), false end
+    if t.pending then return nil, HELD, false end
+    local starting = t.prepared and not t.surface
+    local block, id, mode = fresh(cx, t)
+    if not block then
+        if starting then return nil, nil, true end
+        lose(t)
+        return nil, LOST, false
+    end
+    if str(block.delivery_error) then return nil, NOT_IDLE, false end
+    local c, why
+    if block.state ~= "idle" then
+        why = NOT_IDLE
+    elseif mode ~= "inline" then
+        why = OVERLAY
+    else
+        c, why = sendable(cx, t.pane, id)
+    end
+    if not c then
+        if starting then return nil, nil, true end
+        return nil, why, false
+    end
+    t.surface, t.model, t.effort = id, t.model or str(block.model), c.effort or t.effort
+    observe(t, block, nil)
+    return { pane = t.pane, surface = id, prepared = t.prepared == true, editor = c.editor,
+        switch = if c.switches == 1 then c.switch else nil }
+end
+
+-- Before each settings event: the held target's exact binding (session,
+-- local tabbed pane, command, folder) on the surface the sheet just read,
+-- idle with no delivery error. Returns true, else nil and why.
+local function guard(cx, surface)
+    local t = S.target
+    if not t or t.lost or t.pane ~= S.hold then return nil, LOST end
+    local block = fresh(cx, t, surface)
+    if not block then return nil, LOST end
+    if block.state ~= "idle" or str(block.delivery_error) then return nil, NOT_IDLE end
+    return true
+end
+
+-- Binds the one block `prepare` started: a new, focused, tabbed local agent
+-- pane of this session running exactly COMMAND in the draft's folder.
+-- Returns "bound", "wait" while it may still appear, or nil and why. A
+-- launch whose outcome is unknown blocks another until LAUNCH_HOLD_MS.
+local function adopt(cx)
+    local l = S.launch
+    if not l then return nil, LAUNCH_UNKNOWN end
+    local current, host = cx.sessions:current(), cx.hosts:current()
+    if l.draft ~= S.draft or current.id ~= l.session or host.kind ~= "local" or current.host ~= host.id then
+        S.launch = nil
+        return nil, STALE
+    end
+    local found, count = nil, 0
+    for _, p in ipairs(cx.session:panes()) do
+        if not l.before[p.pane] then count += 1; found = p end
+    end
+    local early = tern.now() - l.at <= ADOPT_MS
+    if count == 0 then
+        if early then return "wait" end
+        return nil, LAUNCH_UNKNOWN
+    end
+    if count > 1 then
+        S.launch, S.orphan = nil, l.at
+        return nil, LAUNCH_MISMATCH
+    end
+    local block
+    for _, b in ipairs(cx.agents:list()) do
+        if b.pane == found.pane then block = b; break end
+    end
+    if not block then
+        if early then return "wait" end
+        return nil, LAUNCH_UNKNOWN
+    end
+    S.launch = nil
+    -- Started here either way: it holds a slot while it lives, bound or not.
+    S.prepared[found.pane] = true
+    local here, tabbed = false, false
+    for _, id in ipairs(host.panes) do
+        if id == found.pane then here = true; break end
+    end
+    for _, tab in ipairs(cx.session:tabs()) do
+        if tab.id == found.tab then tabbed = tab.session == current.id; break end
+    end
+    if not here or not tabbed or found.parked or found.kind ~= "agent" or cx.session:focused() ~= found.pane
+        or block.command ~= COMMAND or block.cwd ~= l.root or str(found.cwd) ~= l.root
+        or (type(block.session) == "number" and block.session ~= current.id) then
+        return nil, LAUNCH_MISMATCH
+    end
+    -- A split beside the user's pane gets a tab of its own; staying put is harmless.
+    local layout = cx.session:layout(found.tab)
+    if layout and layout.root and layout.root.pane ~= found.pane and not found.floating then
+        pcall(cx.layout.move_to_new_tab, cx.layout, found.pane, current.id)
+    end
+    -- Unobserved: the board may list a new block only a few refreshes later.
+    local t = { pane = found.pane, session = current.id, cwd = l.root, prepared = true }
+    t.model = str(block.model)
+    observe(t, block, nil)
+    S.target = t
+    return "bound"
+end
+
+-- Empty blocks started here still alive in this window and never sent to,
+-- plus a launch not resolved yet; a closed or exited pane frees its slot.
+local function preparedCount(cx)
+    local live, here, count = {}, {}, 0
+    for _, b in ipairs(cx.agents:list()) do
+        if b.state ~= "exited" then live[b.pane] = true end
+    end
+    for _, p in ipairs(cx.session:panes()) do here[p.pane] = true end
+    for pane in S.prepared do
+        if live[pane] and here[pane] then count += 1 else S.prepared[pane] = nil end
+    end
+    if S.orphan and tern.now() - S.orphan >= LAUNCH_HOLD_MS then S.orphan = nil end
+    if S.launch then count += 1 end
+    if S.orphan then count += 1 end
+    return count
+end
+
+-- An explicit settings open on a draft starts exactly one block with no
+-- prompt through Tern's own New agent block, for this draft only: another
+-- draft's block, held or still launching, is never taken over. Repeated
+-- opens of the same draft keep its bound target. Same results as `adopt`.
+local function prepare(cx, session)
+    if S.target then return "bound" end
+    if not S.root then return nil, NO_ROOT end
+    local current, host = cx.sessions:current(), cx.hosts:current()
+    if current.id ~= S.session or current.id ~= session or host.kind ~= "local" or current.host ~= host.id then
+        return nil, STALE
+    end
+    if focusedRoot(cx, host) ~= S.root then return nil, ROOT_CHANGED end
+    if S.launch then
+        if S.launch.draft == S.draft and S.launch.root == S.root and tern.now() - S.launch.at < LAUNCH_HOLD_MS then
+            return adopt(cx)
+        end
+        -- Another draft's unresolved launch keeps its slot until it expires.
+        S.launch, S.orphan = nil, S.launch.at
+    end
+    if preparedCount(cx) >= MAX_PREPARED then return nil, PREPARED_FULL end
+    local okCommand, command = pcall(cx.settings.get, cx.settings, "agent_command")
+    if not okCommand or command ~= COMMAND then return nil, NOT_OMP end
+    local okPlacement, placement = pcall(cx.settings.get, cx.settings, "agent_placement")
+    if not okPlacement or placement == "replace_if_alone" then return nil, REPLACES end
+    -- Tern deals a new agent onto a Workplane holding the focus instead.
+    local focused = cx.session:focused()
+    local tab = focused and cx.session:tab_of(focused)
+    local before = {}
+    for _, p in ipairs(cx.session:panes()) do
+        before[p.pane] = true
+        if p.kind == "workplane" and (p.pane == focused or (tab and p.tab == tab)) then return nil, WORKPLANE end
+    end
+    if not pcall(cx.command, cx, "new_agent_block") then return nil, LAUNCH_FAILED end
+    S.launch = { before = before, at = tern.now(), root = S.root, session = current.id, draft = S.draft }
+    return adopt(cx)
 end
 
 -- Sets S.error and returns false when nothing was sent.
@@ -495,13 +798,22 @@ local function send(cx, board, value)
     end
     if t.lost then S.error = LOST; return false end
     if t.pending then S.error = HELD; return false end
-    local block, id = fresh(cx, t)
+    local block, id, mode = fresh(cx, t)
+    -- A send ends any change window the sheet left open, adopted or not.
+    settleModel(t)
     if not block then lose(t); S.error = LOST; return false end
     if block.state ~= "idle" or str(block.delivery_error) then S.error = NOT_READY; return false end
+    -- Tern would hold the prompt behind any sheet or dialog, or under text
+    -- typed in the original pane: never queue it there.
+    if mode ~= "inline" then S.error = OVERLAY; return false end
+    local c, why = sendable(cx, t.pane, id)
+    if not c then S.error = why; return false end
+    t.effort = c.effort or t.effort
     local before = read(cx, t.pane, ECHO)
     if not before then S.error = NO_HISTORY; return false end
     if not pcall(cx.agents.ask, cx.agents, t.pane, text) then S.error = ASK_FAILED; return false end
-    t.surface, t.state = id, block.state
+    t.surface, t.state, t.prepared = id, block.state, nil
+    S.prepared[t.pane] = nil
     t.pending, t.want, t.before, t.sentAt = text, trim(text), before, tern.now()
     t.lastSeen, t.unknown, t.delivery = str(block.last_message), nil, nil
     endTurn(t)
@@ -536,6 +848,12 @@ local function handle(cx, board, key, ev, value)
         S.visible = false
         return true
     end
+    -- Nothing reaches or replaces the agent while the settings sheet is open.
+    if S.locked and ev ~= "show" then
+        S.error = LOCKED
+        if not own and key == S.token then reject() end
+        return true
+    end
     if not own then
         -- A consumed token repeats an already answered send: ignore it.
         if key ~= S.token then
@@ -562,7 +880,7 @@ local function handle(cx, board, key, ev, value)
     elseif ev == "new" then
         stash()
         clearView()
-        S.root = board.root
+        S.root, S.draft = board.root, S.draft + 1
     else
         select(cx, board, value)
     end
@@ -586,4 +904,66 @@ local function hide()
     S.visible = false
 end
 
-return { update = update, model = model, handle = handle, pane = pane, busy = busy, hide = hide }
+local function owns(key)
+    return S.token ~= nil and key == S.token
+end
+
+-- The sheet locks the chat first and holds its pane once it targets it.
+local function lock(pane)
+    S.locked, S.hold = true, pane
+end
+
+-- Called by the sheet right before an event on the held pane: `label` is the
+-- exact model label a change may bring; `any` allows one change of any label,
+-- only after a confirmed, persistent roles apply.
+local function expect(label, any)
+    local t = S.target
+    if not t or t.pane ~= S.hold then return end
+    if label then t.expect = label end
+    if any then t.allowOne = true end
+end
+
+-- Unlocks after the sheet. The held binding must be back on its inline base
+-- surface with its model unchanged or the change the sheet allowed;
+-- anything else disconnects it. An allowed change or a model OMP does not
+-- report yet may still arrive within MODEL_GRACE_MS (`update` decides).
+local function release(cx)
+    local pane = S.hold
+    S.locked, S.hold = false, nil
+    local t = S.target
+    if not t or t.lost or not pane or t.pane ~= pane then
+        if t then settleModel(t) end
+        return
+    end
+    local model
+    for _, b in ipairs(cx.agents:list()) do
+        if b.pane == t.pane then model = str(b.model); break end
+    end
+    if t.expect or t.allowOne or model == nil then t.grace = tern.now() + MODEL_GRACE_MS end
+    if model == nil then return end
+    if not modelOk(t, model) then
+        settleModel(t)
+        lose(t)
+        S.error = MODEL_CHANGED
+        return
+    end
+    local block, id, mode = fresh(cx, t)
+    if not block or mode ~= "inline" then
+        settleModel(t)
+        lose(t)
+        S.error = LOST
+        return
+    end
+    local c = composer(cx, t.pane, id)
+    if c and c.effort then t.effort = c.effort end
+end
+
+local function notice(message)
+    S.error = message
+end
+
+return {
+    update = update, model = model, handle = handle, pane = pane, busy = busy, hide = hide,
+    owns = owns, base = base, guard = guard, prepare = prepare, adopt = adopt, lock = lock, expect = expect,
+    release = release, notice = notice,
+}
