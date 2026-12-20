@@ -1,0 +1,252 @@
+#!/usr/bin/env python3
+"""Inert OMP-shaped TSP fixture for Cataly's private acceptance tests."""
+
+import json
+import os
+from pathlib import Path
+import select
+import sys
+import tempfile
+import termios
+import time
+import tty
+
+
+APC = b"\x1b_tsp;"
+ST = b"\x1b\\"
+MODEL = "Cataly-Offline"
+EDITOR = "composer.input"
+MAX_EVENT = 65536
+
+
+def output(data):
+    sys.stdout.buffer.write(data)
+    sys.stdout.buffer.flush()
+
+
+def wire(verb, value):
+    output(APC + verb + b";" + json.dumps(value, separators=(",", ":")).encode("ascii") + ST)
+
+
+def status(working):
+    progress, state = (b"3", b"working") if working else (b"0", b"idle")
+    output(b"\x1b]9;4;" + progress + ST + b"\x1b]7501;state=" + state + b":app=omp" + ST)
+
+
+def incoming(buffer, chunk):
+    buffer.extend(chunk)
+    while buffer:
+        at = buffer.find(APC)
+        if at != 0:
+            end = at if at > 0 else len(buffer)
+            if at < 0:
+                for size in range(min(len(buffer), len(APC) - 1), 0, -1):
+                    if buffer.endswith(APC[:size]):
+                        end -= size
+                        break
+            interrupted = b"\x03" in buffer[:end]
+            del buffer[:end]
+            if interrupted:
+                yield b"interrupt", {}
+            if at < 0:
+                return
+        end = buffer.find(ST, len(APC))
+        if end < 0:
+            if len(buffer) > MAX_EVENT:
+                raise SystemExit("offline fixture: oversized TSP message")
+            return
+        verb, _, body = buffer[len(APC):end].partition(b";")
+        del buffer[:end + len(ST)]
+        if verb in (b"e", b"r"):
+            try:
+                value = json.loads(body)
+            except (ValueError, RecursionError):
+                continue
+            if isinstance(value, dict):
+                yield verb, value
+
+
+def node(ident, kind, props=None, children=None):
+    item = {"id": ident, "k": kind}
+    if props:
+        item["p"] = props
+    if children:
+        item["c"] = children
+    return item
+
+
+def add(parent, item):
+    return ["add", item["id"], parent, None, item]
+
+
+class Fixture:
+    def __init__(self, counts):
+        self.counts = counts
+        self.surface = f"s:offline:{os.getpid()}"
+        self.sequence = self.ack = self.turn = 0
+        self.credits = 2
+        self.pending = []
+        self.report_idle = False
+        self.opened = False
+        self.running = False
+        self.deadline = None
+        self.stage = None
+
+    def frame(self, *ops):
+        self.pending.extend(ops)
+        self.flush()
+
+    def flush(self):
+        if self.pending and self.sequence - self.ack < self.credits:
+            self.sequence += 1
+            wire(b"f", {"sf": self.surface, "s": self.sequence, "ops": self.pending})
+            self.pending.clear()
+        if self.report_idle and not self.pending:
+            self.report_idle = False
+            status(False)
+
+    def open(self, hello):
+        credits = hello.get("credits")
+        if type(credits) is int and credits > 0:
+            self.credits = min(credits, 2)
+        self.opened = True
+        wire(b"o", {"id": self.surface, "mode": "inline", "role": "omp.session", "title": MODEL})
+        welcome = node("welcome", "card", {"role": "omp.welcome", "chatPart": "welcome"}, [
+            node("ready", "text", {"text": f"{MODEL} READY"}),
+        ])
+        model = node("model", "row", {"role": "omp.composer.model", "composerPart": "model"}, [
+            node("model.name", "text", {"spans": [{"t": MODEL, "s": "statusLineModel"}]}),
+        ])
+        composer = node("composer", "col", {"role": "omp.editor", "composerPart": "composer"}, [
+            node("composer.line", "row", {"role": "omp.composer.line"}, [
+                node(EDITOR, "editor", {"text": "", "cursor": 0, "sendable": True, "placeholder": "Offline fixture"}),
+            ]),
+            node("composer.bar", "row", {"role": "omp.composer.bar", "composerPart": "bar", "hostChips": []}, [model]),
+        ])
+        self.frame(
+            add(self.surface, node("main", "col", children=[welcome])),
+            add(self.surface, node("dock", "col", children=[composer])),
+            ["focus", EDITOR],
+        )
+        status(False)
+
+    def reply_text(self, suffix):
+        return f"{MODEL} turn {self.turn}: {suffix}."
+
+    def send(self, text):
+        if not isinstance(text, str) or not text.strip():
+            return
+        try:
+            if len(text.encode("utf-8")) > 4096:
+                return
+        except UnicodeEncodeError:
+            return
+        # Record delivery even while busy so acceptance tests can detect duplicates.
+        self.counts.write("read\n")
+        if self.running or self.pending:
+            return
+        self.turn += 1
+        self.running = True
+        status(True)
+        disable_editor = ["set", EDITOR, {"sendable": False}]
+        if text == "noecho" or (self.turn == 1 and text == "delayed"):
+            self.stage, delay = ("noecho", 1.4) if text == "noecho" else ("delaying", 1.6)
+            self.deadline = time.monotonic() + delay
+            self.frame(disable_editor)
+        else:
+            self.echo(text, disable_editor)
+
+    def echo(self, text, *before):
+        self.stage = "started"
+        hold = text == "hold"
+        self.deadline = None if hold else time.monotonic() + 1
+        prompt_id, reply_id = f"u{self.turn}", f"a{self.turn}"
+        prompt = node(prompt_id, "card", {"role": "omp.user", "chatPart": "prompt", "tone": "user"}, [
+            node(prompt_id + ".text", "text", {"text": text, "wrap": "word"}),
+        ])
+        reply = node(reply_id, "col", {"role": "omp.assistant", "chatPart": "reply"}, [
+            node(reply_id + ".text", "md", {"text": self.reply_text("holding" if hold else "started"), "stream": True}),
+        ])
+        self.frame(*before, add("main", prompt), add("main", reply))
+
+    def finish(self, interrupted):
+        if self.stage == "delaying":
+            self.echo("delayed")
+        self.running, self.deadline, self.report_idle = False, None, True
+        enable_editor = ["set", EDITOR, {"sendable": True}]
+        if self.stage == "noecho":
+            self.frame(enable_editor)
+            return
+        reply_id = f"a{self.turn}"
+        self.frame(
+            ["text", reply_id + ".text", "append", "\n\n" + self.reply_text("cancelled" if interrupted else "complete")],
+            ["set", reply_id + ".text", {"stream": False}],
+            ["set", reply_id, {"interrupted": interrupted}],
+            enable_editor,
+        )
+
+    def tick(self, now):
+        if self.deadline is None or now < self.deadline:
+            return
+        if self.stage == "delaying":
+            self.echo("delayed")
+        elif self.stage == "started":
+            self.stage, self.deadline = "streaming", now + 1
+            self.frame(["text", f"a{self.turn}.text", "append", "\n\n" + self.reply_text("streaming")])
+        else:
+            self.finish(False)
+
+    def receive(self, verb, value):
+        if verb == b"r" and not self.opened and value.get("r") == "hello" and value.get("v") == 1:
+            self.open(value)
+        elif verb == b"interrupt" and self.running:
+            self.finish(True)
+        elif verb == b"e" and self.opened and value.get("sf") == self.surface:
+            if value.get("ev") == "send" and value.get("id") == EDITOR:
+                self.send(value.get("text"))
+            elif value.get("ev") == "ack":
+                seq = value.get("s")
+                if type(seq) is int and self.ack < seq <= self.sequence:
+                    self.ack = seq
+                    self.flush()
+
+    def run(self):
+        wire(b"q", {"q": "hello", "v": [1], "app": "omp", "ver": "offline", "features": ["send"]})
+        output(b"\x1b[c")
+        handshake = time.monotonic() + 3
+        buffer = bytearray()
+        while True:
+            deadline = self.deadline if self.opened else handshake
+            timeout = None if deadline is None else max(0, deadline - time.monotonic())
+            if select.select([0], [], [], timeout)[0]:
+                chunk = os.read(0, 4096)
+                if not chunk:
+                    return
+                for verb, value in incoming(buffer, chunk):
+                    self.receive(verb, value)
+            now = time.monotonic()
+            if not self.opened and now >= handshake:
+                raise SystemExit("offline fixture: no TSP v1 hello reply")
+            self.tick(now)
+
+
+def main():
+    if not os.isatty(0) or not os.isatty(1):
+        raise SystemExit("offline fixture: a TSP PTY is required")
+    cwd = Path.cwd()
+    temp_roots = (Path("/tmp"), Path("/var/tmp"), Path(os.environ.get("TMPDIR", "/tmp")))
+    if not any(root.resolve() in cwd.parents for root in temp_roots):
+        raise SystemExit("offline fixture: run from a dedicated temporary working directory")
+    fd, _ = tempfile.mkstemp(prefix=".cataly-offline-omp-", suffix=".count", dir=".")
+    with os.fdopen(fd, "w", encoding="ascii", buffering=1) as counts:
+        counts.write("invocation\n")
+        settings = termios.tcgetattr(0)
+        tty.setraw(0)
+        try:
+            Fixture(counts).run()
+        finally:
+            termios.tcsetattr(0, termios.TCSANOW, settings)
+
+
+if __name__ == "__main__":
+    main()

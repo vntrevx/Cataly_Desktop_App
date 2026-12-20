@@ -20,7 +20,7 @@ local paths = {
     terminal = 'M4 6L10 12L4 18M12 18H20',
     folder = 'M2 6Q2 4 4 4H9L12 7H20Q22 7 22 9V18Q22 20 20 20H4Q2 20 2 18ZM2 10H22',
     file = 'M5 3H14L19 8V21H5ZM14 3V9H19M9 13H15M9 17H14',
-    copy = 'M9 9H21V21H9ZM5 15H3V3H15V5',
+    stop = 'M6 6H18V18H6Z',
 }
 local glyphs = {}
 local function icon(parent, name, class)

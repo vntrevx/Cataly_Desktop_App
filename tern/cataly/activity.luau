@@ -476,6 +476,9 @@ local function snapshot(cx, paneToPrioritize)
     for _, node in ipairs(result.nodes) do
         if node.partial then result.truncated = true; break end
     end
+    -- The same session-scoped agent blocks, by pane, for the window's own use;
+    -- the window removes them before publishing the model.
+    result.blocks = agents
     return result
 end
 

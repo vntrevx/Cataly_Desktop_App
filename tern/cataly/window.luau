@@ -1,12 +1,14 @@
 -- A window owns one ephemeral board. Neither the model nor drafts are saved
 -- into Tern's daemon, the agent's transcript or a project file.
 local activity = require("./activity")
+local chat = require("./chat")
 local files = require("./files")
 local mount = "workspace"
 local board, pending, urgent, reader, readingRoot, readingSession
 local paused = {}
 local mac = tern.runtime.os == 'macos'
 local shortcut = if mac then '⌘⌥Y' else 'Alt+Shift+Y'
+local sendShortcut = if mac then '⌘ Enter' else 'Ctrl + Enter'
 
 local function stopTimer()
     if pending then pending:cancel(); pending, urgent = nil, false end
@@ -25,10 +27,12 @@ local function releaseUnpinned()
     if not state.pin or state.disconnected then disconnect() end
 end
 
+-- The chat target and any unsettled prompt outlive the modal.
 local function hide()
     stopTimer()
     releaseUnpinned()
     activity.clear()
+    chat.hide()
     board = nil
 end
 
@@ -41,6 +45,7 @@ local function publish()
     if not board then releaseUnpinned(); return end
     board.paused = next(paused) ~= nil
     board.nativeLeaves = nil
+    board.chat = chat.model(board)
     board.files = if reader then reader:state() else nil
     local file = board.files and board.files.view
     if board.files and not board.reviewing then
@@ -56,11 +61,14 @@ end
 
 -- Stable UI keys, even when the host reorders its tabs. Never expose a
 -- transcript ID as a DOM key, command name, selector or path.
+-- Returns the board model and, apart from it, the agent blocks by pane.
 local function collect(cx, priority)
     local ok, data = pcall(activity.snapshot, cx, priority)
     if not ok then
         return { nodes = {}, name = "Tern", error = "작업 정보를 읽지 못했어요. 새로고침해 주세요." }
     end
+    local blocks = data.blocks
+    data.blocks = nil
     local old, keys, owners, rank = {}, {}, {}, -1
     data.serial = if board then board.serial or 0 else 0
     if board and board.session == data.session then
@@ -91,8 +99,9 @@ local function collect(cx, priority)
         if score > rank then rank, data.focus = score, node.key end
     end
     data.shortcut = shortcut
+    data.sendShortcut = sendShortcut
     data.checked = os.date('%H:%M:%S')
-    return data
+    return data, blocks
 end
 
 local refresh
@@ -112,7 +121,8 @@ end
 local changedFolder = '세션이나 작업 폴더가 바뀌어 파일 검토를 종료했어요.'
 
 local function snapshot(cx)
-    local fresh = collect(cx)
+    local fresh, blocks = collect(cx, chat.pane())
+    chat.update(cx, fresh, blocks)
     if reader then
         if not fresh.localHost or fresh.session ~= readingSession or fresh.root ~= readingRoot then
             disconnect()
@@ -128,7 +138,7 @@ refresh = function(cx)
     local fresh = snapshot(cx)
     board = fresh
     publish()
-    if fresh.working or fresh.unread then schedule(900) end
+    if fresh.working or fresh.unread or chat.busy() then schedule(900) end
 end
 
 local function notice(message)
@@ -136,9 +146,10 @@ local function notice(message)
     publish()
 end
 
-local function enter(cx, key, draft)
-    -- Look up the owning pane again after the click, not the pane in the
-    -- same position in the next snapshot. No key injection, send or resume.
+-- Deliberate access to the original pane (approvals, diagnostics). Look up
+-- the owning pane again after the click, not the pane in the same position
+-- in the next snapshot. No key injection, send, resume or clipboard.
+local function enter(cx, key)
     local chosen, original
     for _, n in board.nodes do if n.key == key then chosen = n; break end end
     if not chosen then return end
@@ -150,21 +161,15 @@ local function enter(cx, key, draft)
         local matched = chosen.kind == 'terminal'
         for _, n in fresh.nodes do
             if original and n.kind == 'agent' and n.pane == original.pane and n.surface == original.surface
-                and n.model == original.model and (n.surface or not draft and chosen.kind == 'agent') then
+                and n.model == original.model and (n.surface or chosen.kind == 'agent') then
                 matched = true
             end
         end
         for _, row in fresh.nodes do
             if matched and row.key == key and row.state ~= 'exited' and not row.stale then
-                if draft and #draft > 4096 then
-                    notice('메모를 4 KiB 이내로 줄여 주세요.')
-                    return
-                end
                 local focused = pcall(function() cx.layout:focus(row.pane) end)
                 if not focused then break end
-                if draft then cx:copy(draft) end
                 close()
-                if draft then cx:toast('info', '메모를 복사했어요', '원본에 붙여넣고 확인한 뒤 보내세요.') end
                 return
             end
         end
@@ -226,15 +231,11 @@ local function handle(ev, cx)
     board.notice = nil
     if ev.ev == 'close' then close()
     elseif ev.ev == 'refresh' then refresh(cx)
-    elseif ev.ev == 'join' then enter(cx, ev.key, if ev.value ~= '' then ev.value else nil)
+    elseif ev.ev == 'join' then enter(cx, ev.key)
     elseif ev.key == 'review' then review(cx, ev.ev, ev.value)
-    elseif ev.ev == 'new' and board.localHost then
-        if cx.sessions:current().id ~= board.session or cx.hosts:current().kind ~= 'local' then
-            refresh(cx)
-            return
-        end
-        close()
-        cx:command('new_agent_block')
+    elseif chat.handle(cx, board, ev.key, ev.ev, ev.value) then
+        publish()
+        if chat.busy() then schedule(250) end
     end
 end
 

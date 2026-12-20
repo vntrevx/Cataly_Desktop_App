@@ -12,6 +12,8 @@ local data, selected, page, previous = nil, nil, 1, 3
 local sidebar, search, filter = true, false, ''
 local follow, hovered, drafts = true, nil, {}
 local lostDraft = false
+local opening, sending, memoKey, focusEditor, editor
+local newRoot
 local raw, reveal, embedKey = false, nil, nil
 local byKey = {}
 local render
@@ -48,28 +50,50 @@ end
 local function choose(ui, node)
     if not node then return end
     ui.focus('app')
+    if page == 2 then ui.send('chat', 'hide', '') end
     if data.reviewing then ui.send('review', 'leave', '') end
     if page ~= 5 then previous = page end
     page, selected, follow, raw, reveal = 5, node.key, false, false, nil
     search, filter = false, ''
     render(ui)
 end
+local function agentAt(pane)
+    if not pane then return end
+    for _, n in data.nodes do
+        if n.kind == 'agent' and n.pane == pane then return n end
+    end
+end
+local function openChat(ui, op, node)
+    local owner = node and agentAt(node.pane)
+    if node and not owner then return end
+    ui.focus('app')
+    if data.reviewing then ui.send('review', 'leave', '') end
+    page, follow, search, filter = 2, false, false, ''
+    if op ~= 'show' then
+        selected, memoKey = owner and owner.key, node and node.key
+    end
+    -- Never leave the previous thread's send button live during a switch.
+    opening, focusEditor = op, true
+    ui.send('chat', op, if owner then owner.key else '')
+    render(ui)
+end
+local function newChat(ui)
+    openChat(ui, 'new')
+end
 local function navigate(ui, nextPage)
+    if nextPage == 2 then openChat(ui, 'show'); return end
+    if page == 2 then ui.send('chat', 'hide', '') end
     local leaving = data.reviewing and nextPage ~= 4
     -- Focus outlives the control that opened the next page. Otherwise Tern
     -- routes the next keystroke to the terminal or dismisses the modal.
     ui.focus('app')
     page, raw, reveal, search, filter, lostDraft = nextPage, false, nil, false, '', false
-    if nextPage == 2 then follow = false end
     if nextPage == 3 and follow then graph.readable(selected) end
     if leaving then ui.send('review', 'leave', '') end
     render(ui)
 end
 local function join(ui, row)
     if row then ui.send(row.key, 'join', '') end
-end
-local function newAgent(ui)
-    ui.send('workspace', 'new', '')
 end
 local function refresh(ui)
     lostDraft = false
@@ -168,18 +192,16 @@ local function empty(parent, message)
     local body = el(parent, 'empty', 'section', { class = 'empty' })
     label(body, 'title', 'empty-title', message)
     if data.localHost then
-        label(body, 'how', 'muted', '대화에서 일을 맡긴 뒤 ' .. data.shortcut .. '로 이 화면에 돌아오세요.')
-        button(body, 'new', 'primary', '새 대화 열기', 'plus', newAgent)
+        label(body, 'how', 'muted', '이곳에서 대화를 시작하고 진행 상황을 지켜보세요.')
+        button(body, 'new', 'primary', '새 대화 열기', 'plus', newChat)
     end
 end
 
 local function composer(parent, n)
     if not n or n.kind == 'terminal' or n.state == 'exited' then return end
+    local owner = agentAt(n.pane)
+    if not owner or not owner.chat then return end
     local dock = el(parent, 'dock', 'footer', { class = 'dock' })
-    if not n.source then
-        button(dock, 'original', 'primary', '원본 대화 열기', 'go', function(ui) join(ui, n) end)
-        return
-    end
     local key = n.key
     local draft = drafts[key] or ''
     local form = el(dock, 'form' .. key, 'div', { class = 'composer' })
@@ -194,13 +216,12 @@ local function composer(parent, n)
         end },
     })
     ring(form)
-    local action = if draft == '' then '원본 대화 열기' else '메모 복사 후 원본 대화 열기'
-    button(form, 'join', 'icon submit', action, if draft == '' then 'go' else 'copy',
-        function(ui) ui.send(key, 'join', drafts[key] or '') end, #draft > 4096)
+    local action = if draft == '' then '대화 보기' else '대화에서 메모 이어 쓰기'
+    button(form, 'chat', 'icon submit', action, 'chat', function(ui) openChat(ui, 'select', n) end)
     local hint = el(dock, 'hint', 'div', {class = 'row memo-hint'})
     label(hint, 'target', 'small ellipsis', n.name .. '  ·  ' .. n.title)
     local how = if #draft > 4096 then '4 KiB 이내로 줄여 주세요.'
-        elseif draft == '' then '원본 대화에서 직접 참여' else '복사 후 붙여넣기  ·  자동 전송 안 함'
+        elseif draft == '' then '대화에서 이어 쓰기' else '대화에서 확인 후 전송'
     label(hint, 'how', 'small', how)
 end
 
@@ -231,7 +252,8 @@ local function home(parent)
         end
     end
     local titles = el(content, 'section', 'div', { class = 'section-head' })
-    label(titles, 'title', 'section-title', if running > 0 then '진행 중' else '현재 작업')
+    label(titles, 'title', 'section-title grow', if running > 0 then '진행 중' else '현재 작업')
+    if #data.nodes > 0 then button(titles, 'new', 'flat', '새 대화', 'plus', newChat) end
     button(titles, 'board', 'quiet', '작업 보드', 'go', function(ui) navigate(ui, 3) end)
     local shown = 0
     local list = el(content, 'tasks', 'div', { class = 'list' })
@@ -353,7 +375,13 @@ local function detail(parent, n)
     if n.tools then label(headerRow, 'tools', 'muted', '도구 ' .. n.tools .. '회') end
     el(headerRow, 'sp', 'div', {class = 'grow'})
     if n.state ~= 'exited' then
-        button(headerRow, 'join', 'primary', if n.kind == 'task' then '담당 대화로' else '원본으로', 'go', function(ui) join(ui, n) end)
+        local owner = agentAt(n.pane)
+        if not owner or not owner.chat then
+            button(headerRow, 'join', 'primary', '원본 터미널 열기', 'terminal', function(ui) join(ui, n) end)
+        else
+            button(headerRow, 'chat', 'primary', if n.kind == 'task' then '담당 대화로' else '대화 보기', 'chat',
+                function(ui) openChat(ui, 'select', n) end)
+        end
     end
     label(content, 'title', 'page-title', n.title)
     if n.owner and byKey[n.owner] then
@@ -387,39 +415,120 @@ local function detail(parent, n)
     composer(parent, n)
 end
 
-local function chat(parent)
-    local scroll = el(parent, 'chat', 'div', {class = 'scroll'})
-    local content = el(scroll, 'content', 'section', {class = 'content chat-page'})
-    local head = el(content, 'header', 'div', {class = 'section-head'})
-    label(head, 'title', 'page-title', '대화')
-    button(head, 'new', 'primary', '새 대화', 'plus', newAgent)
-    local first, selectedAgent
-    for _, n in data.nodes do
-        if n.kind == 'agent' then
-            first = first or n
-            if active() and active().pane == n.pane then selectedAgent = n end
-        end
+local phases = {
+    queued = '전달 확인 중', working = '응답 중', waiting = '입력 또는 승인 필요',
+    stopping = '중지 요청 중', unconfirmed = '전달 여부 미확인', unavailable = '연결 확인 필요',
+    failed = '전송 실패', exited = '대화 종료',
+}
+local function draftState(text)
+    if #text > 4096 then return '4 KiB 이내로 줄여 주세요.' end
+    if text:find('[%z\1-\8\11-\31\127]') or text:find('\194[\128-\159]') then return '제어 문자를 제거해 주세요.' end
+    if not text:find('%S') then return '' end
+end
+
+local function chatComposer(parent, c, key)
+    local draft = drafts[key] or ''
+    local problem = draftState(draft)
+    local function submit(ui)
+        local text = drafts[key] or ''
+        if sending or opening or data.paused or not c.canSend or draftState(text) ~= nil then return end
+        sending = {token = c.token, key = key, text = text}
+        ui.focus('app')
+        ui.send(c.token, 'send', text)
+        render(ui)
     end
-    local current = selectedAgent or first
-    if not current then
-        label(content, 'none', 'muted', '열린 에이전트 대화가 없어요. 새 대화는 Tern의 기본 에이전트에서 열립니다.')
+    local dock = el(parent, 'dock', 'div', {class = 'column chat-dock'})
+    local form = el(dock, 'form-' .. c.token, 'div', {class = 'column chat-form'})
+    editor = el(form, 'input', 'textarea', {
+        class = 'message', rows = '3', value = draft, ['aria-label'] = '메시지',
+        placeholder = if c.pane then '이어 할 일을 적어 주세요…' else '무엇을 도와드릴까요?',
+        keys = {['ctrl+enter'] = 'send', ['cmd+enter'] = 'send'},
+        on = {
+            shortcut = function(ui, ev) if ev.value == 'send' then submit(ui) end end,
+            input = function(ui, ev)
+                drafts[key] = if ev.value == '' then nil else ev.value
+                if key == 'new' then newRoot = c.root end
+                if draftState(ev.value) ~= problem then render(ui) end
+            end,
+        },
+    }).key
+    local actions = el(form, 'actions', 'div', {class = 'row chat-actions'})
+    icon(actions, 'folder')
+    el(actions, 'root', 'span', {class = 'small grow ellipsis', text = c.root or '작업 폴더 확인 필요', title = c.root})
+    label(actions, 'model', 'small model-name ellipsis', c.model or 'OMP 기본 설정')
+    if c.canInterrupt then
+        button(actions, 'stop', 'icon submit stop', '응답 중지', 'stop', function(ui)
+            ui.focus(editor)
+            ui.send(c.token, 'interrupt', '')
+        end, data.paused)
+    else
+        button(actions, 'send', 'icon submit send', '전송', 'up', submit,
+            not c.canSend or data.paused or sending or problem ~= nil)
+    end
+    local hint = el(dock, 'hint', 'div', {class = 'row send-hint'})
+    if problem and problem ~= '' then label(hint, 'limit', 'small waiting', problem)
+    elseif not c.pane then label(hint, 'policy', 'small', '전송할 때 설치된 OMP의 모델과 도구 권한을 사용합니다.')
+    elseif key ~= selected and byKey[key] then label(hint, 'task', 'small ellipsis', byKey[key].name .. '  ·  담당 대화로 전송') end
+    if data.sendShortcut then label(hint, 'keys', 'small send-keys', data.sendShortcut .. '로 전송') end
+end
+
+local function chat(parent)
+    local c = data.chat
+    if opening or not c then
+        label(parent, 'opening', 'muted empty', '대화를 준비하고 있어요.')
         return
     end
-    local choices = el(content, 'choices', 'div', {class = 'choices'})
+    local current = byKey[c.origin]
+    local blank = not c.pane and c.phase == 'draft'
+    local top = el(parent, 'threads', 'div', {class = 'row threads'})
+    local choices = el(top, 'choices', 'nav', {class = 'choices grow', ['aria-label'] = '열린 대화'})
     for _, n in data.nodes do
-        if n.kind == 'agent' then
-            button(choices, n.key, if current.key == n.key then 'flat chosen' else 'flat', n.title, nil,
-                function(ui) selected = n.key; render(ui) end)
+        if n.chat then
+            button(choices, n.key, if current == n then 'flat chosen' else 'flat', n.title, 'chat',
+                function(ui) openChat(ui, 'select', n) end)
         end
     end
-    if current.prompt then label(content, 'me', 'me', current.prompt) end
-    local name = el(content, 'who', 'div', {class = 'row'})
-    ring(name)
-    label(name, 'name', 'bold', current.name)
-    status(name, current)
-    label(content, 'answer', 'prose', current.reply or '표시할 답변이 없어요. 원본 대화에서 확인해 주세요.')
-    label(content, 'info', 'small tail', '최근 대화 발췌  ·  전체 기록과 승인 요청은 원본에서 확인하세요.')
-    composer(parent, current)
+    if not blank or c.error then button(top, 'new', 'flat', '새 대화', 'plus', newChat) end
+    local body = el(parent, 'chat', 'section', {class = if blank then 'column chat-page compose' else 'column chat-page'})
+    if blank then
+        local intro = el(body, 'intro', 'div', {class = 'column chat-intro'})
+        ring(intro)
+        label(intro, 'title', 'page-title', '무엇을 함께 할까요?')
+    else
+        local scroll = el(body, 'log-' .. tostring(c.pane), 'div', {class = 'scroll transcript', follow = true})
+        if c.partial then label(scroll, 'partial', 'small', '최근 대화 일부만 표시합니다.') end
+        local function outgoing(id, text, pending)
+            local row = el(scroll, id, 'div', {class = if pending then 'row outgoing unconfirmed' else 'row outgoing'})
+            label(row, 'body', 'question', text)
+        end
+        for i, msg in c.messages do
+            if msg.role == 'user' then outgoing(i, msg.text)
+            elseif msg.role == 'assistant' then
+                local answer = el(scroll, i, 'div', {class = 'answer'})
+                local name = el(answer, 'from', 'div', {class = 'row'})
+                ring(name)
+                label(name, 'name', 'bold', 'Cataly')
+                label(answer, 'text', 'prose', msg.text)
+            end
+        end
+        if c.pending then outgoing('pending', c.pending, true) end
+        if #c.messages == 0 and not c.pending then label(scroll, 'none', 'muted', '아직 표시할 메시지가 없어요.') end
+    end
+    if c.pane and not current and c.phase == 'queued' then
+        focusEditor = true
+    end
+    if phases[c.phase] or sending then
+        local state = el(body, 'phase', 'div', {class = 'row chat-state'})
+        el(state, 'dot', 'span', {class = 'dot ' .. c.phase})
+        label(state, 'status', 'small grow', if sending then '요청 확인 중' else phases[c.phase])
+        if current and (c.phase == 'waiting' or c.phase == 'unconfirmed' or c.phase == 'unavailable' or c.phase == 'failed') then
+            button(state, 'original', 'quiet', if c.phase == 'waiting' then '원본에서 확인' else '원본 터미널 열기',
+                'terminal', function(ui) join(ui, current) end)
+        end
+    end
+    notice(body, 'error', c.error)
+    local key = if blank then 'new' elseif current then memoKey or current.key else nil
+    if key and c.phase ~= 'exited' then chatComposer(body, c, key) end
 end
 
 local function computer(parent)
@@ -499,6 +608,7 @@ end
 local function shortcut(ui, ev)
     if ev.value == 'back' then
         if search then ui.focus('app'); search, filter = false, ''; render(ui)
+        elseif page == 2 then navigate(ui, 1)
         elseif page == 5 then navigate(ui, previous)
         elseif data.reviewing then reading(ui, 'leave')
         else ui.send('workspace', 'close', '') end
@@ -512,7 +622,7 @@ end
 
 render = function(ui)
     local priorEmbed = embedKey
-    embedKey = nil
+    embedKey, editor = nil, nil
     view.render(ui, '', nil, function(root)
         local keys = { escape = 'back', ['ctrl+b'] = 'side', ['cmd+b'] = 'side', ['ctrl+3'] = 'board', ['cmd+3'] = 'board' }
         if page == 3 then keys.down = 'next'; keys.up = 'prev'; keys.f = 'focus'; keys['0'] = 'fit' end
@@ -523,7 +633,7 @@ render = function(ui)
         header(main)
         notice(main, 'paused', if data.paused then '업데이트 일시 중단  ·  마지막 확인 ' .. (data.checked or '불가') .. '  ·  이전 상태를 표시합니다.' else nil)
         notice(main, 'notice', data.notice)
-        notice(main, 'draft', if lostDraft then '원본 작업이 사라져 해당 메모를 지웠어요. 다른 작업에 전달하지 않았습니다.' else nil)
+        notice(main, 'draft', if lostDraft then '작업이나 폴더가 바뀌어 해당 초안을 지웠어요. 다른 대화에 전달하지 않았습니다.' else nil)
         if data.error or not data.localHost then
             notice(main, 'error', data.error or '이 화면은 로컬 Tern 세션에서만 사용할 수 있어요.')
         elseif page == 1 then home(main)
@@ -533,13 +643,35 @@ render = function(ui)
         else detail(main, active()) end
     end)
     if embedKey and embedKey ~= priorEmbed then ui.embed(embedKey, 'native', 'preview') end
+    if page == 2 and focusEditor and editor then ui.focus(editor); focusEditor = false end
 end
 
 local function update(ui, model)
+    local oldSession = data and data.session
     data, byKey = model, {}
     for _, n in model.nodes do byKey[n.key] = n end
+    local c = model.chat
+    if c and sending then
+        -- A previous error can still be in flight. Only the receipt for
+        -- this attempt can clear its draft; acceptance isn't delivery.
+        if c.accepted == sending.token or c.rejected == sending.token then
+            if c.accepted == sending.token and drafts[sending.key] == sending.text then drafts[sending.key] = nil end
+            sending, focusEditor = nil, page == 2
+        elseif not c.visible or opening then
+            -- A navigation acknowledgement also releases a lost UI event.
+            sending = nil
+        end
+    end
+    if oldSession ~= model.session then newRoot, memoKey, sending = nil, nil, nil end
+    if page == 2 and c and c.visible then
+        opening = nil
+        selected = c.origin
+        if not byKey[memoKey] or byKey[memoKey].pane ~= c.pane then memoKey = nil end
+    end
     for key in drafts do
-        if not byKey[key] then drafts[key], lostDraft = nil, true end
+        if key == 'new' then
+            if not newRoot or (c and c.phase == 'draft' and c.root ~= newRoot) then drafts[key], lostDraft = nil, true end
+        elseif not byKey[key] then drafts[key], lostDraft = nil, true end
     end
     data.waiting = count('agent', 'waiting')
     graph.sync(model.nodes)

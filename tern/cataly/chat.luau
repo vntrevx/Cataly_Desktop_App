@@ -1,0 +1,589 @@
+-- Native composer over the installed OMP agent blocks of this window's local
+-- session. Only an explicit send starts or asks an agent, and only an explicit
+-- stop interrupts one. Nothing is saved: the conversation shown is a bounded
+-- view of the agent's own chat, read once per selection, show or finished
+-- turn, plus the reply streamed from the agent list. A prompt is never resent.
+
+-- The only program started and the only agent command a follow-up may reach.
+local COMMAND = "omp"
+local MAX_PROMPT = 4096
+local MAX_REPLY = 3000
+local MAX_MESSAGES = 16
+local MAX_HELD = 8
+local HISTORY, ECHO = 12, 4
+-- Past this without an echo, a queued prompt's delivery is unknown.
+local QUEUE_MS = 120000
+local PROBE = { depth = 1, nodes = 1, max_chars = 64 }
+
+local NO_ROOT = "작업 폴더를 확인할 수 없어요. 폴더가 열린 창을 선택한 뒤 새 대화를 시작해 주세요."
+local ROOT_CHANGED = "작업 폴더가 바뀌었어요. 새 대화를 다시 시작해 주세요."
+local STALE = "대화 대상이 바뀌었어요. 다시 확인하고 보내 주세요."
+local BAD_TEXT = "비어 있지 않은 4 KiB 이내의 일반 텍스트만 보낼 수 있어요."
+local HELD = "보낸 요청이 아직 확인되지 않았어요."
+local NOT_READY = "에이전트가 입력을 기다릴 때만 보낼 수 있어요."
+local LOST = "원래 대화를 확인할 수 없어 연결을 끊었어요. 대화를 다시 선택해 주세요."
+local SELECT_FAILED = "선택한 대화를 확인할 수 없어요. 설치된 OMP 에이전트 대화만 이어갈 수 있어요."
+local START_FAILED = "OMP 대화를 시작하지 못했어요. 보내지 않았어요."
+local ASK_FAILED = "요청을 전달하지 못했어요. 보내지 않았어요."
+local NO_HISTORY = "대화 내용을 확인할 수 없어 보내지 않았어요."
+local UNDELIVERED = "요청이 아직 전달되지 않았어요. Tern이 보관 중이며 다시 보내지 않아요."
+local UNKNOWN = "전달 여부를 확인할 수 없어요. 다시 보내지 않았어요. 원본 대화에서 확인해 주세요."
+local NO_STOP = "이 대화에서 보낸 요청이 진행 중일 때만 중지할 수 있어요."
+local STOP_FAILED = "중지 요청을 보내지 못했어요."
+
+-- One chat per window VM. `target` is nil for a new conversation; `held`
+-- keeps conversations switched away from, by pane, until rebound or reset.
+local S = {
+    serial = 0, token = nil, accepted = nil, rejected = nil, consumed = {}, session = nil, root = nil,
+    target = nil, held = {}, visible = false, messages = {}, partial = false, error = nil,
+}
+
+-- AgentBlock leaves unknown optional fields as tern.json.null, which is truthy.
+local function str(value)
+    return if type(value) == "string" then value else nil
+end
+
+local function newToken()
+    S.serial += 1
+    return string.format("c%d_%06x", S.serial, math.random(0, 0xffffff))
+end
+
+local function clearView()
+    S.token, S.messages, S.partial = newToken(), {}, false
+end
+
+local function reset(session, root)
+    S.session, S.root, S.target, S.held = session, root, nil, {}
+    clearView()
+end
+
+-- Keep the current conversation for an explicit return to the same pane.
+local function stash()
+    local t = S.target
+    S.target = nil
+    if not t or t.lost or not t.pane then return end
+    S.serial += 1
+    t.stashed = S.serial
+    S.held[t.pane] = t
+    local count, oldest = 0, nil
+    for _, other in S.held do
+        count += 1
+        if not oldest or other.stashed < oldest.stashed then oldest = other end
+    end
+    if count > MAX_HELD then S.held[oldest.pane] = nil end
+end
+
+-- Plain text bounded at a codepoint boundary, without control characters.
+local function clip(text, limit)
+    local cut = #text > limit
+    if cut then
+        local at = limit
+        while at > 0 and bit32.band(string.byte(text, at + 1), 0xC0) == 0x80 do at -= 1 end
+        text = string.sub(text, 1, at)
+    end
+    text = string.gsub(string.gsub(text, "[%z\1-\8\11-\31\127]", ""), "\194[\128-\159]", "")
+    return text, cut
+end
+
+local function trim(text)
+    return string.match(text, "^%s*(.-)%s*$")
+end
+
+local function outgoing(text)
+    if type(text) ~= "string" or #text > MAX_PROMPT or not string.find(text, "%S")
+        or utf8.len(text) == nil or string.find(text, "[%z\1-\8\11-\31\127]")
+        or string.find(text, "\194[\128-\159]") then
+        return nil
+    end
+    return text
+end
+
+local function same(a, b)
+    return a.role == b.role and a.text == b.text
+end
+
+local function surfaceId(cx, pane)
+    local ok, tree = pcall(cx.session.surface, cx.session, pane, PROBE)
+    local surface = ok and type(tree) == "table" and tree.surface
+    if type(surface) == "table" and surface.role == "omp.session" and str(surface.id) and surface.id ~= "" then
+        return surface.id
+    end
+end
+
+-- Last messages, oldest first, as raw role/text pairs; nil when unreadable.
+local function read(cx, pane, last)
+    local ok, list = pcall(cx.agents.transcript, cx.agents, pane, { last = last })
+    if not ok or type(list) ~= "table" then return nil end
+    local out = {}
+    for i = math.max(1, #list - last + 1), #list do
+        local m = list[i]
+        if type(m) == "table" and (m.role == "user" or m.role == "assistant") and str(m.text) then
+            out[#out + 1] = { role = m.role, text = m.text }
+        end
+    end
+    return out
+end
+
+local function push(role, text)
+    local shown, cut = clip(text, if role == "user" then MAX_PROMPT else MAX_REPLY)
+    if cut then S.partial = true end
+    if shown == "" then return end
+    S.messages[#S.messages + 1] = { role = role, text = shown }
+    if #S.messages > MAX_MESSAGES then
+        table.remove(S.messages, 1)
+        S.partial = true
+    end
+end
+
+local function tailIsReply()
+    local tail = S.messages[#S.messages]
+    return tail ~= nil and tail.role == "assistant"
+end
+
+-- A fresh, exact binding: the same local session, a tabbed (not sleeping)
+-- agent pane, an agent block running exactly COMMAND with the same cwd and
+-- model, and the same omp.session surface. Returns the block and surface id.
+local function fresh(cx, t)
+    local current, host = cx.sessions:current(), cx.hosts:current()
+    if current.id ~= t.session or host.kind ~= "local" or current.host ~= host.id then return nil end
+    local here = false
+    for _, id in ipairs(host.panes) do
+        if id == t.pane then here = true; break end
+    end
+    if not here then return nil end
+    local pane
+    for _, p in ipairs(cx.session:panes()) do
+        if p.pane == t.pane then pane = p; break end
+    end
+    if not pane or pane.parked or pane.kind ~= "agent"
+        or (t.cwd and str(pane.cwd) ~= t.cwd) then
+        return nil
+    end
+    local tabbed = false
+    for _, tab in ipairs(cx.session:tabs()) do
+        if tab.id == pane.tab then tabbed = tab.session == current.id; break end
+    end
+    if not tabbed then return nil end
+    local block
+    for _, b in ipairs(cx.agents:list()) do
+        if b.pane == t.pane then block = b; break end
+    end
+    if not block or block.command ~= COMMAND or not str(block.cwd)
+        or (t.cwd and block.cwd ~= t.cwd)
+        or (t.model and str(block.model) ~= t.model)
+        or (type(block.session) == "number" and block.session ~= current.id) then
+        return nil
+    end
+    local id = surfaceId(cx, t.pane)
+    if not id or (t.surface and id ~= t.surface) then return nil end
+    return block, id
+end
+
+local function lose(t)
+    t.lost = true
+    if t.pending then t.unknown = true end
+end
+
+-- How many messages at the end of `window` follow the send-time `before`
+-- tail: the longest consistent overlap wins, so repeated history counts as old.
+local function arrived(before, window)
+    if #before == 0 then return #window end
+    for m = #window, 0, -1 do
+        local overlaps = true
+        for j = 1, math.min(m, #before) do
+            if not same(window[m - j + 1], before[#before - j + 1]) then overlaps = false; break end
+        end
+        if overlaps then return #window - m end
+    end
+    return #window
+end
+
+local function findEcho(t, window)
+    for i = #window - arrived(t.before, window) + 1, #window do
+        local m = window[i]
+        if m.role == "user" and #m.text <= 2 * MAX_PROMPT and trim(m.text) == t.want then return i end
+    end
+end
+
+-- `unknown` is only a label: a late echo still settles the prompt.
+local function settle(t)
+    t.lastUser = t.want
+    t.pending, t.want, t.before, t.sentAt = nil, nil, nil, nil
+    t.echoed, t.unknown, t.delivery = true, nil, nil
+end
+
+-- Whether the window's last user message is still this chat's prompt.
+local function ownsTurn(t, window)
+    for i = #window, 1, -1 do
+        local m = window[i]
+        if m.role == "user" then
+            return t.lastUser ~= nil and #m.text <= 2 * MAX_PROMPT and trim(m.text) == t.lastUser
+        end
+    end
+    return false
+end
+
+-- Replace the view with the agent's own last messages; settles an echo too.
+local function reload(cx, t, block)
+    local window = read(cx, t.pane, HISTORY)
+    t.stale = nil
+    if not window then
+        S.partial = true
+        return nil
+    end
+    S.messages, S.partial = {}, #window >= HISTORY
+    for _, m in window do push(m.role, m.text) end
+    if t.pending and findEcho(t, window) then settle(t) end
+    if block then t.lastSeen = str(block.last_message) end
+    -- Only a running turn's trailing reply is the one the list streams.
+    t.replied = t.state == "working" and tailIsReply() or nil
+    return window
+end
+
+-- A finished or lost turn no longer belongs to this chat's stop button.
+local function endTurn(t)
+    t.sawWorking, t.echoed, t.replied, t.stopping = nil, nil, nil, nil
+end
+
+-- Tern reports `working` while it holds a prompt. An unknown prompt still
+-- unmatched after a successful read of a freshly idle, unchanged binding
+-- without a delivery error is retired, never counted as delivered or resent;
+-- UNKNOWN is shown once. Returns whether it re-read the chat.
+local function retire(cx, t)
+    local block = fresh(cx, t)
+    if not block or block.state ~= "idle" or str(block.delivery_error) then return false end
+    t.state, t.delivery = "idle", nil
+    local window = reload(cx, t, block)
+    if window and t.pending then
+        t.pending, t.want, t.before, t.sentAt, t.unknown = nil, nil, nil, nil, nil
+        endTurn(t)
+        S.error = UNKNOWN
+    end
+    return true
+end
+
+local function observe(t, block, node)
+    t.state, t.delivery = block.state, str(block.delivery_error)
+    t.failed = node and node.state == "failed" or nil
+end
+
+local function update(cx, board, blocks)
+    if not board.localHost then return end
+    if S.session ~= board.session then reset(board.session, board.root) end
+    if not S.target and not S.root then S.root = board.root end
+    blocks = blocks or {}
+    for _, n in board.nodes do
+        local b = n.kind == "agent" and blocks[n.pane]
+        if b and b.command == COMMAND and n.surface and not n.stale
+            and n.state ~= "exited" and n.state ~= "failed" then
+            n.chat = true
+        end
+    end
+    local t = S.target
+    if not t or t.lost then return end
+    local b, node = blocks[t.pane], nil
+    for _, n in board.nodes do
+        if n.kind == "agent" and n.pane == t.pane then node = n; break end
+    end
+    if not b or not node then
+        -- A just-started block may not be listed yet.
+        t.misses = (t.misses or 0) + 1
+        if t.observed or t.misses > 3 then lose(t) end
+        return
+    end
+    local model = str(b.model)
+    if b.command ~= COMMAND or b.cwd ~= t.cwd or board.session ~= t.session
+        or (t.model and model ~= t.model)
+        or (t.surface and node.surface and not node.cached and node.surface ~= t.surface) then
+        lose(t)
+        return
+    end
+    -- A started agent may report its model only once it is up.
+    t.model = t.model or model
+    t.observed = true
+    if not t.surface and S.visible then t.surface = surfaceId(cx, t.pane) end
+    observe(t, b, node)
+    local state = b.state
+    if state ~= "working" then t.stopping = nil end
+    if t.pending then
+        local wasUnknown = t.unknown
+        if state == "working" then t.sawWorking = true end
+        -- `working` alone is no evidence: only the echo settles a prompt.
+        if S.visible and not t.delivery then
+            local window = read(cx, t.pane, ECHO)
+            if window and findEcho(t, window) then
+                -- One rebuild from the agent's chat, never an appended copy.
+                settle(t)
+                reload(cx, t, b)
+            elseif t.sawWorking and state ~= "working" then
+                reload(cx, t, b)
+            end
+        end
+        if t.pending and (state == "exited" or tern.now() - t.sentAt > QUEUE_MS
+            or (t.sawWorking and state ~= "working" and S.visible)) then
+            t.unknown = true
+        end
+        -- Only on a later visible refresh, never on the one that labelled it.
+        if t.pending and wasUnknown and S.visible and state == "idle" and not t.delivery then
+            retire(cx, t)
+        end
+        if t.pending then return end
+    end
+    if state == "working" then t.sawWorking = true end
+    local last = str(b.last_message)
+    -- Stream this turn's reply from the agent list; no transcript per tick.
+    if state == "working" and last and last ~= t.lastSeen then
+        t.lastSeen = last
+        if t.replied and tailIsReply() then
+            S.messages[#S.messages].text = (clip(last, MAX_REPLY))
+        else
+            push("assistant", last)
+            t.replied = true
+        end
+    end
+    if t.sawWorking and state ~= "working" then
+        endTurn(t)
+        if S.visible then reload(cx, t, b) else t.stale = true end
+    end
+end
+
+local function originKey(board, t)
+    if not t or t.lost then return nil end
+    for _, n in board.nodes do
+        if n.kind == "agent" and n.pane == t.pane then return n.key end
+    end
+end
+
+local function model(board)
+    if not board.localHost then return nil end
+    if S.session ~= board.session then reset(board.session, board.root) end
+    local t = S.target
+    local phase, err, canSend, canInterrupt = "draft", nil, false, false
+    if not t then
+        canSend = S.root ~= nil
+        if not S.root then err = NO_ROOT end
+    elseif t.lost then
+        phase, err = "unavailable", if t.unknown then UNKNOWN else LOST
+    elseif t.pending then
+        if t.delivery then
+            phase, err = "unconfirmed", UNDELIVERED .. " (" .. clip(t.delivery, 160) .. ")"
+        elseif t.unknown then
+            -- Still tracked: a late echo settles it. Never resent or replaced.
+            phase, err = "unconfirmed", UNKNOWN
+        else
+            phase = "queued"
+        end
+    elseif t.failed then
+        phase = "failed"
+    elseif t.state == "working" then
+        phase = if t.stopping then "stopping" else "working"
+        canInterrupt = t.echoed == true and not t.stopping
+    elseif t.state == "waiting_input" then
+        phase = "waiting"
+    elseif t.state == "idle" then
+        phase, canSend = "ready", t.surface ~= nil
+    elseif t.state == "exited" then
+        phase = "exited"
+    else
+        phase = "unavailable"
+    end
+    return {
+        token = S.token, visible = S.visible, pane = t and t.pane, root = if t then t.cwd else S.root,
+        model = t and t.model and (clip(t.model, 100)), phase = phase, messages = S.messages,
+        partial = S.partial or nil, error = S.error or err, canSend = canSend,
+        canInterrupt = canInterrupt, pending = t and t.pending, accepted = S.accepted,
+        rejected = S.rejected, origin = originKey(board, t),
+    }
+end
+
+-- Every explicit send consumes its token: accepted or rejected, never both.
+local function accept()
+    S.consumed[S.token] = true
+    S.accepted, S.token = S.token, newToken()
+end
+
+local function reject()
+    S.consumed[S.token] = true
+    S.rejected, S.token = S.token, newToken()
+end
+
+-- Rebinds a conversation switched away from only if its exact binding holds;
+-- its prompt and stop eligibility come back with it.
+local function restore(cx, t, node)
+    local block, id = fresh(cx, t)
+    if not block then return false end
+    t.surface, t.stale = id, nil
+    observe(t, block, node)
+    if block.state == "working" then t.sawWorking = true else endTurn(t) end
+    S.target = t
+    local window
+    if not (t.pending and t.unknown and retire(cx, t)) then window = reload(cx, t, block) end
+    -- A turn someone else started meanwhile is not this chat's to stop.
+    if t.echoed and not (window and ownsTurn(t, window)) then t.echoed, t.stopping = nil, nil end
+    return true
+end
+
+local function select(cx, board, key)
+    local t = S.target
+    -- Selecting the shown chat again resumes it.
+    if t and not t.lost and originKey(board, t) == key then
+        if t.stale or #S.messages == 0 then reload(cx, t, nil) end
+        return
+    end
+    local node
+    for _, n in board.nodes do
+        if n.key == key and n.kind == "agent" then node = n; break end
+    end
+    stash()
+    clearView()
+    local held = node and S.held[node.pane]
+    if held then
+        S.held[node.pane] = nil
+        if node.chat and restore(cx, held, node) then return end
+    end
+    t = { pane = node and node.pane, session = board.session, surface = node and node.surface }
+    S.target = t
+    local block, id
+    if node and node.chat and t.surface then block, id = fresh(cx, t) end
+    if not block then
+        t.lost = true
+        S.error = SELECT_FAILED
+        return
+    end
+    t.cwd, t.model, t.surface, t.observed = block.cwd, str(block.model), id, true
+    observe(t, block, node)
+    t.sawWorking = block.state == "working" or nil
+    reload(cx, t, block)
+end
+
+-- The new conversation's folder must still be the focused local pane's cwd.
+local function focusedRoot(cx, host)
+    local focused = cx.session:focused()
+    local here = false
+    for _, id in ipairs(host.panes) do
+        if id == focused then here = true; break end
+    end
+    if not here then return nil end
+    for _, p in ipairs(cx.session:panes()) do
+        if p.pane == focused then return str(p.cwd) end
+    end
+end
+
+-- Sets S.error and returns false when nothing was sent.
+local function send(cx, board, value)
+    local text = outgoing(value)
+    if not text then S.error = BAD_TEXT; return false end
+    local t = S.target
+    if not t then
+        local current, host = cx.sessions:current(), cx.hosts:current()
+        if not S.root then S.error = NO_ROOT; return false end
+        if current.id ~= S.session or current.id ~= board.session or host.kind ~= "local"
+            or current.host ~= host.id then
+            S.error = STALE
+            return false
+        end
+        if focusedRoot(cx, host) ~= S.root then S.error = ROOT_CHANGED; return false end
+        local ok, pane = pcall(cx.agents.start, cx.agents,
+            { prompt = text, cwd = S.root, command = COMMAND, how = "tab" })
+        if not ok or type(pane) ~= "number" then S.error = START_FAILED; return false end
+        -- Bound at once: another click asks this pane, never starts a second agent.
+        S.target = {
+            pane = pane, session = current.id, cwd = S.root, pending = text, want = trim(text),
+            before = {}, sentAt = tern.now(),
+        }
+        return true
+    end
+    if t.lost then S.error = LOST; return false end
+    if t.pending then S.error = HELD; return false end
+    local block, id = fresh(cx, t)
+    if not block then lose(t); S.error = LOST; return false end
+    if block.state ~= "idle" or str(block.delivery_error) then S.error = NOT_READY; return false end
+    local before = read(cx, t.pane, ECHO)
+    if not before then S.error = NO_HISTORY; return false end
+    if not pcall(cx.agents.ask, cx.agents, t.pane, text) then S.error = ASK_FAILED; return false end
+    t.surface, t.state = id, block.state
+    t.pending, t.want, t.before, t.sentAt = text, trim(text), before, tern.now()
+    t.lastSeen, t.unknown, t.delivery = str(block.last_message), nil, nil
+    endTurn(t)
+    return true
+end
+
+local function interrupt(cx)
+    local t = S.target
+    if not t or t.lost or t.pending or not t.echoed or t.stopping then S.error = NO_STOP; return end
+    local block = fresh(cx, t)
+    if not block then lose(t); S.error = LOST; return end
+    if block.state ~= "working" or str(block.delivery_error) then S.error = NO_STOP; return end
+    local window = read(cx, t.pane, HISTORY)
+    if not (window and ownsTurn(t, window)) then
+        t.echoed = nil
+        S.error = NO_STOP
+        return
+    end
+    if not pcall(cx.agents.interrupt, cx.agents, t.pane) then S.error = STOP_FAILED; return end
+    -- One Ctrl-C per running turn.
+    t.stopping = true
+end
+
+-- Returns true for a chat event; the caller publishes once afterwards.
+local function handle(cx, board, key, ev, value)
+    local own = key == "chat" and (ev == "new" or ev == "select" or ev == "show" or ev == "hide")
+    if not own and ev ~= "send" and ev ~= "interrupt" then return false end
+    if not board.localHost then return true end
+    if S.session ~= board.session then reset(board.session, board.root) end
+    S.error = nil
+    if ev == "hide" then
+        S.visible = false
+        return true
+    end
+    if not own then
+        -- A consumed token repeats an already answered send: ignore it.
+        if key ~= S.token then
+            if not S.consumed[key] then S.error = STALE end
+            return true
+        end
+        S.visible = true
+        if ev == "interrupt" then
+            interrupt(cx)
+        elseif send(cx, board, value) then
+            accept()
+        else
+            reject()
+        end
+        return true
+    end
+    S.visible = true
+    if ev == "show" then
+        local t = S.target
+        if t and not t.lost and not (t.pending and t.unknown and retire(cx, t))
+            and (t.stale or t.pending or #S.messages == 0) then
+            reload(cx, t, nil)
+        end
+    elseif ev == "new" then
+        stash()
+        clearView()
+        S.root = board.root
+    else
+        select(cx, board, value)
+    end
+    return true
+end
+
+local function pane()
+    local t = S.target
+    return t and not t.lost and t.pane or nil
+end
+
+-- Poll only while the chat page shows a starting, queued or running turn.
+local function busy()
+    local t = S.target
+    return S.visible and t ~= nil and not t.lost
+        and ((t.pending ~= nil and not t.unknown and not t.delivery)
+            or t.state == "working" or t.observed ~= true)
+end
+
+local function hide()
+    S.visible = false
+end
+
+return { update = update, model = model, handle = handle, pane = pane, busy = busy, hide = hide }
