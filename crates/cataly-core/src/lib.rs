@@ -19,9 +19,13 @@ pub enum Connection {
     NeedsReview,
 }
 
-/// Whether command termination was confirmed.
+/// Activity is separate from evidence of termination.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Execution {
+    Waiting,
+    Running,
+    AwaitingApproval,
+    Stopping,
     Unconfirmed,
     Ended,
 }
@@ -29,6 +33,7 @@ pub enum Execution {
 /// Confirmed command result; `Unknown` when effects are unknown or unattributed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
+    Pending,
     Unknown,
     Succeeded,
     Failed,
@@ -39,6 +44,7 @@ pub enum Outcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Storage {
     Unconfirmed,
+    Saved,
     Failed,
 }
 
@@ -87,6 +93,7 @@ impl Observation {
     pub fn completed(&mut self, outcome: Outcome) {
         if self.state.connection != Connection::Connected
             || self.state.execution == Execution::Ended
+            || outcome == Outcome::Pending
         {
             self.invalidate();
             return;

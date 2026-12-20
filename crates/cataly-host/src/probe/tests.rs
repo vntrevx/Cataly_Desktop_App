@@ -126,6 +126,11 @@ fn setup_rehearsal_acknowledges_all_settings_then_confirms_exit() {
         evidence(rehearse("confined", &spaced, &reordered, "")),
         Ok(())
     );
+    let full = FILTER_ACK.replace("\"delta\"", "\"full\"");
+    assert_eq!(
+        evidence(rehearse("confined", &state, &full, "")),
+        Err((Fault::Protocol, "setup"))
+    );
     let incomplete = FILTER_ACK.replace("message_update", "message_end");
     assert_eq!(
         evidence(rehearse("confined", &state, &incomplete, "")),

@@ -182,9 +182,12 @@ impl Job {
         let pending = state.write.take().ok_or(Fault::Denied)?;
         let allow = state.turn.phase() == Phase::Sending
             && pending.part == part
-            && pending.digest == digest
-            && pending.phrase == input
-            && Instant::now() < pending.expires;
+            && super::accepts_offer(
+                (&pending.digest, &pending.phrase),
+                (&digest, input),
+                pending.expires,
+                Instant::now(),
+            );
         pending.decision.send(allow).map_err(|_| Fault::Denied)?;
         if !allow {
             return Err(Fault::Denied);

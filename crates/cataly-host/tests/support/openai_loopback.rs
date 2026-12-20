@@ -132,6 +132,16 @@ impl Sse {
         write_fixed(stream, deadline, events.len(), &events[..first]);
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn write_remaining_events(&self, stream: &mut TcpStream, deadline: Instant) {
+        let Self::Fixed(events) = self else {
+            panic!("the partial response fixture requires Content-Length");
+        };
+        let (_, rest) = events.split_once("\n\n").unwrap();
+        stream.set_write_timeout(Some(remaining(deadline))).unwrap();
+        stream.write_all(rest.as_bytes()).unwrap();
+    }
+
     pub(super) fn assert_usage(&self, reported: Reply, posted: u64) {
         let Reply::TurnUsage {
             attempted_body_bytes,

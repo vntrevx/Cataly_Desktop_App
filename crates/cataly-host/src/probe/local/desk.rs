@@ -11,6 +11,7 @@ mod chat;
 mod checks;
 #[cfg(target_os = "linux")]
 mod context;
+mod control;
 #[cfg(target_os = "linux")]
 mod native;
 mod pressure;
@@ -31,8 +32,9 @@ use crate::probe::{
 };
 #[cfg(target_os = "linux")]
 use crate::project::review::edit::Proposal;
-use cataly_core::budget::{Budget, Lease};
-use cataly_core::turn::{Phase, Turn};
+use cataly_core::budget::{Budget, Charge, Lease};
+use cataly_core::turn::{Phase, Turn, accepts_offer};
+use cataly_core::{Outcome, Storage};
 use cataly_protocol::{self as wire, Fault, Reply, Request, TurnInfo, TurnPhase};
 use std::{
     fs::File,
@@ -75,7 +77,6 @@ struct State {
     history: Option<[u8; 32]>,
     reservation: Lease,
     pressured: bool,
-    missing_from: Option<u64>,
     attempted_body_bytes: Option<u64>,
     tokens: Option<wire::TokenUsage>,
 }
@@ -100,7 +101,6 @@ impl State {
             #[cfg(target_os = "linux")]
             history: None,
             pressured: false,
-            missing_from: None,
             attempted_body_bytes: None,
             tokens: None,
         }
@@ -185,7 +185,7 @@ impl Job {
         }
         if !state.turn.append(text) {
             if text.len() > wire::MAX_TEXT - len {
-                state.missing_from = Some(len as u64);
+                state.turn.mark_missing();
                 return Err(Failure::Oversize);
             }
             return Err(Failure::Protocol);
@@ -193,6 +193,27 @@ impl Job {
         drop(state);
         self.changes.changed();
         Ok(())
+    }
+
+    // The relay releases the charge as soon as the backing buffer goes away.
+    // An exhausted reservation ends this response, not every job on the host.
+    pub(super) fn reserve_event(
+        &self,
+        charge: &mut Option<Charge>,
+        bytes: u64,
+    ) -> Result<(), Failure> {
+        if let Some(extra) = charge {
+            if extra.resize(bytes) {
+                return Ok(());
+            }
+        } else if let Some(extra) = self.lock().reservation.reserve_extra(bytes) {
+            *charge = Some(extra);
+            return Ok(());
+        }
+        let mut state = self.lock();
+        state.turn.mark_missing();
+        state.pressured = true;
+        Err(Failure::Oversize)
     }
 
     fn stop(&self) {
@@ -260,9 +281,23 @@ impl Job {
 
     fn info(&self) -> TurnInfo {
         let state = self.lock();
+        #[cfg(target_os = "linux")]
+        let (waiting, archived) = (state.write.is_some(), state.history.is_some());
+        #[cfg(target_os = "macos")]
+        let (waiting, archived) = (false, false);
+        let storage = if state.storage_failed {
+            Storage::Failed
+        } else if archived && state.turn.phase() == Phase::Finished {
+            Storage::Saved
+        } else {
+            Storage::Unconfirmed
+        };
+        let evidence = state.turn.snapshot(waiting, storage);
+        let success = evidence.outcome == Outcome::Succeeded;
+        let storage_failed = evidence.storage == Storage::Failed;
         TurnInfo {
             #[cfg(target_os = "linux")]
-            editable: state.proposal.is_some() && !state.storage_failed && state.turn.success(),
+            editable: state.proposal.is_some() && !storage_failed && success,
             #[cfg(target_os = "macos")]
             editable: false,
             session: self.session.clone(),
@@ -270,7 +305,7 @@ impl Job {
             version: state.turn.version(),
             started: state.turn.started(),
             bytes: state.turn.text().len() as u64,
-            success: state.turn.success(),
+            success,
             phase: match state.turn.phase() {
                 Phase::Starting => TurnPhase::Starting,
                 Phase::Sending => TurnPhase::Sending,
@@ -279,7 +314,7 @@ impl Job {
                 Phase::Finished => TurnPhase::Finished,
             },
             cause: state.cause,
-            storage_failed: state.storage_failed,
+            storage_failed,
         }
     }
 
@@ -356,7 +391,7 @@ impl Job {
                 history,
                 state.pressured,
                 state.storage_failed,
-                state.missing_from,
+                state.turn.missing_from(),
             )
         };
         let (text, cause) = match result {
@@ -461,9 +496,16 @@ impl Scheduler {
 // stays: no later approval retries it.
 type Engine = Option<Result<Scheduler, Fault>>;
 
-fn runtime(engine: &mut Engine) -> Result<&Scheduler, Fault> {
+fn runtime<'a>(
+    engine: &'a mut Engine,
+    observer: &pressure::Observer,
+) -> Result<&'a Scheduler, Fault> {
     engine
-        .get_or_insert_with(Scheduler::start)
+        .get_or_insert_with(|| {
+            let scheduler = Scheduler::start()?;
+            observer.attach(&scheduler.monitor);
+            Ok(scheduler)
+        })
         .as_ref()
         .map_err(|e| *e)
 }
@@ -537,7 +579,7 @@ struct Selection {
     session: String,
     version: u64,
     bytes: usize,
-    can_copy: bool,
+    partial_copy: bool,
 }
 
 #[derive(Default)]
@@ -619,7 +661,7 @@ pub(crate) fn serve(
     } else {
         wire::HostRole::Local
     };
-    let mut views = Windows::<View>::new(role);
+    let observer = pressure::Observer::default();
     let mut chats = chat::Chats::default();
     #[cfg(target_os = "linux")]
     let mut checks = checks::Checks::default();
@@ -638,6 +680,7 @@ pub(crate) fn serve(
         16 << 20,
     )
     .unwrap();
+    let mut views = Windows::<View>::with_budget(role, budget.clone());
     let writer = journal::Writer::acquire(records);
     let startup = writer
         .as_ref()
@@ -649,18 +692,19 @@ pub(crate) fn serve(
     let unresolved = startup.as_deref().map(journal::unresolved).map_err(|e| *e);
     let mut revoked = false;
     #[cfg(target_os = "linux")]
-    let mut detached = false;
+    let detached = std::cell::Cell::new(false);
     let mut dispatch =
         |request,
          id,
          #[cfg(target_os = "linux")] restored: bool,
          #[cfg(target_os = "linux")] checks: &mut checks::Checks| {
+            changes.received();
             #[cfg(target_os = "macos")]
             if !supported(&request) {
                 return Err(Fault::Unsupported);
             }
             #[cfg(target_os = "linux")]
-            if detached {
+            if detached.get() {
                 return Err(Fault::Denied);
             }
             #[cfg(target_os = "linux")]
@@ -743,7 +787,7 @@ pub(crate) fn serve(
                 }
                 #[cfg(target_os = "linux")]
                 Request::ResumeTurns if restored && id == 1 => {
-                    views = Windows::new(role);
+                    views = Windows::with_budget(role, budget.clone());
                     chats.stop(None);
                 }
                 Request::Revoke => {
@@ -778,14 +822,26 @@ pub(crate) fn serve(
                 Request::Memory => {
                     // A live estimate; only a running event watch counts.
                     let watching = matches!(&engine, Some(Ok(s)) if s.monitor.watching());
-                    return Ok(memory::snapshot(
+                    let snapshot = memory::snapshot(
                         launching(
                             &slots,
                             #[cfg(target_os = "linux")]
                             checks,
                         ),
                         watching,
-                    ));
+                    );
+                    if matches!(
+                        snapshot,
+                        Reply::Memory {
+                            level: wire::MemoryLevel::Reclaim
+                                | wire::MemoryLevel::Limited
+                                | wire::MemoryLevel::Critical,
+                            ..
+                        }
+                    ) {
+                        observer.reclaim();
+                    }
+                    return Ok(snapshot);
                 }
                 Request::Resources => {
                     return Ok(Reply::Resources {
@@ -1076,7 +1132,7 @@ pub(crate) fn serve(
                                 channel,
                                 || {
                                     sessions::reserve(starting(&slots), true, memory::available)?;
-                                    runtime(&mut engine)
+                                    runtime(&mut engine, &observer)
                                 },
                             )
                             .inspect_err(|fault| {
@@ -1105,7 +1161,10 @@ pub(crate) fn serve(
                     Request::ResumeTurns if restored && id == 1 => {
                         // The new connection has a fresh read-only view, no grants.
                         for slot in &slots {
-                            if !slot.job.lock().turn.started() {
+                            let mut state = slot.job.lock();
+                            state.turn.disconnect();
+                            if !state.turn.started() {
+                                drop(state);
                                 slot.job.stop();
                             }
                         }
@@ -1131,7 +1190,7 @@ pub(crate) fn serve(
                         // Only keep an already responding POST, never initiate one.
                         for (index, session) in sessions.iter().enumerate() {
                             if sessions[..index].contains(session)
-                                || find(session)?.lock().turn.phase() != Phase::Responding
+                                || !find(session)?.lock().turn.can_drain()
                             {
                                 return Err(Fault::Changed);
                             }
@@ -1142,7 +1201,8 @@ pub(crate) fn serve(
                         }) {
                             return Err(Fault::Busy);
                         }
-                        detached = true;
+                        detached.set(true);
+                        observer.detach();
                         Ok(Reply::Detached)
                     }
                     Request::WatchTurns => {
@@ -1191,7 +1251,7 @@ pub(crate) fn serve(
                             return Err(Fault::Changed);
                         }
                         let bytes = state.turn.text().len();
-                        let content = if let Some(from) = state.missing_from {
+                        let content = if let Some(from) = state.turn.missing_from() {
                             wire::TurnContent::MissingTail { from }
                         } else if state.turn.success() {
                             wire::TurnContent::Confirmed
@@ -1205,7 +1265,7 @@ pub(crate) fn serve(
                             session: session.clone(),
                             version,
                             bytes,
-                            can_copy: state.turn.success() || partial_copy,
+                            partial_copy,
                         });
                         Ok(Reply::TurnPin {
                             pin: id,
@@ -1250,7 +1310,7 @@ pub(crate) fn serve(
                                     .turn
                                     .prefix(s.version, s.bytes)
                                     .ok_or(Fault::Changed)?,
-                                s.can_copy,
+                                state.turn.success() || s.partial_copy,
                             ),
                             None => (state.turn.text(), state.turn.success()),
                         };
@@ -1595,10 +1655,12 @@ pub(crate) fn serve(
                         #[cfg(target_os = "macos")]
                         let permission = pending_turn.ok_or(Fault::Denied)?;
                         permission.policy.verify()?;
-                        if permission.session != session
-                            || permission.phrase != input
-                            || Instant::now() >= permission.expires
-                        {
+                        if !accepts_offer(
+                            (&permission.session, &permission.phrase),
+                            (&session, &input),
+                            permission.expires,
+                            Instant::now(),
+                        ) {
                             return Err(Fault::Denied);
                         }
                         if occupied(
@@ -1762,7 +1824,7 @@ pub(crate) fn serve(
                         let tty = File::from(OwnedFd::from(
                             channel.try_clone().map_err(|_| Fault::Unavailable)?,
                         ));
-                        let scheduler = runtime(&mut engine)?;
+                        let scheduler = runtime(&mut engine, &observer)?;
                         writer
                             .as_ref()
                             .map_err(|e| *e)?
@@ -1906,6 +1968,10 @@ pub(crate) fn serve(
                     }
                 }
             });
+            if matches!(reply, Ok(Reply::WindowClosed { .. })) && views.len() == 0 {
+                // With no view a refresh would be rejected as Changed.
+                changes.unsubscribe();
+            }
             // A final ForgetTurn or ForgetCheck, or an approval that failed
             // after starting the scheduler, can leave no owner.
             retire(
@@ -1918,12 +1984,16 @@ pub(crate) fn serve(
             );
             reply
         };
+    let connected = |channel: &UnixStream| control::connected(channel, &changes, &observer);
     #[cfg(target_os = "macos")]
-    let result = crate::ipc::serve_requests(channel, &mut dispatch);
+    let result = crate::ipc::serve_from(channel, 1, || connected(channel), &mut dispatch);
     #[cfg(target_os = "linux")]
-    let mut result = crate::ipc::serve_requests(channel, |request, id| {
-        dispatch(request, id, false, &mut checks)
-    });
+    let mut result = crate::ipc::serve_from(
+        channel,
+        1,
+        || connected(channel),
+        |request, id| dispatch(request, id, false, &mut checks),
+    );
     #[cfg(target_os = "linux")]
     checks.stop();
     let _ = channel.shutdown(std::net::Shutdown::Both);
@@ -1937,25 +2007,32 @@ pub(crate) fn serve(
     #[cfg(target_os = "linux")]
     let grace = Instant::now() + std::time::Duration::from_secs(3);
     #[cfg(target_os = "linux")]
-    if let Some(spare) = standby {
+    if let Some(spare) = standby.filter(|_| !detached.get()) {
         let mut frame = wire::Deadline::new(&spare, grace);
         if let Ok(Request::ResumeTurns) = wire::receive(&mut frame, 1)
             && let Ok(snapshot) = dispatch(Request::ResumeTurns, 1, true, &mut checks)
             && wire::respond(&mut frame, 1, snapshot).is_ok()
         {
-            result = crate::ipc::serve_from(&spare, 2, |request, id| {
-                dispatch(request, id, true, &mut checks)
-            });
+            result = crate::ipc::serve_from(
+                &spare,
+                2,
+                || connected(&spare),
+                |request, id| dispatch(request, id, true, &mut checks),
+            );
         }
     }
     #[cfg(target_os = "linux")]
-    if !detached || result.is_err() {
+    let drain_archive = detached.get() && result.is_ok();
+    #[cfg(target_os = "macos")]
+    let drain_archive = false;
+    #[cfg(target_os = "linux")]
+    if !drain_archive {
         // Explicit last CloseWindow, protocol faults and revocations do not
         // receive a grace period. On a crash only a response already arriving
         // may drain into a previously opted-in archive. Never start a new POST.
         let drain = target.archive.is_some() && result.is_ok() && !revoked && views.len() != 0;
         for slot in &slots {
-            if !drain || slot.job.lock().turn.phase() != Phase::Responding {
+            if !drain || !slot.job.lock().turn.can_drain() {
                 slot.job.stop();
             }
         }
@@ -1974,7 +2051,8 @@ pub(crate) fn serve(
             }
         }
     }
-    let mut cleanup_failed = chats.shutdown();
+    debug_assert!(!drain_archive || target.archive.is_some());
+    let mut cleanup_failed = chats.shutdown(drain_archive);
     #[cfg(target_os = "linux")]
     {
         cleanup_failed |= checks.shutdown();

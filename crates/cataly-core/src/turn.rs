@@ -1,4 +1,17 @@
 //! One review generation. A stop request is not evidence of cancellation.
+use crate::{Connection, Execution, Outcome, Snapshot, Storage};
+use std::time::Instant;
+
+/// The host has already consumed this one-use offer and checked its owner.
+pub fn accepts_offer<T: PartialEq>(
+    expected: (T, &str),
+    supplied: (T, &str),
+    expires: Instant,
+    now: Instant,
+) -> bool {
+    expected == supplied && now < expires
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Phase {
     Starting,
@@ -14,7 +27,10 @@ pub struct Turn {
     started: bool,
     version: u64,
     text: String,
+    confirmed_prefix: usize,
     success: bool,
+    missing_tail: bool,
+    disconnected: bool,
 }
 
 impl Turn {
@@ -25,7 +41,10 @@ impl Turn {
             started: false,
             version: 1,
             text: String::new(),
+            confirmed_prefix: 0,
             success: false,
+            missing_tail: false,
+            disconnected: false,
         }
     }
 
@@ -45,8 +64,36 @@ impl Turn {
         &self.text
     }
 
+    /// This generation never inherits the replacement controller's authority.
+    pub fn disconnect(&mut self) {
+        self.disconnected = true;
+    }
+
+    /// A completed response proves neither the downstream action nor storage.
+    pub fn snapshot(&self, awaiting_approval: bool, storage: Storage) -> Snapshot {
+        let (execution, outcome) = match self.phase {
+            Phase::Starting => (Execution::Waiting, Outcome::Pending),
+            Phase::Sending if awaiting_approval => (Execution::AwaitingApproval, Outcome::Pending),
+            Phase::Sending | Phase::Responding => (Execution::Running, Outcome::Pending),
+            Phase::Stopping => (Execution::Stopping, Outcome::Pending),
+            Phase::Finished if self.success => (Execution::Ended, Outcome::Succeeded),
+            Phase::Finished if !self.started => (Execution::Ended, Outcome::Unknown),
+            Phase::Finished => (Execution::Unconfirmed, Outcome::Unknown),
+        };
+        Snapshot {
+            connection: if self.disconnected {
+                Connection::Disconnected
+            } else {
+                Connection::Connected
+            },
+            execution,
+            outcome,
+            storage,
+        }
+    }
+
     pub fn begin(&mut self) -> bool {
-        if self.phase != Phase::Starting {
+        if self.phase != Phase::Starting || self.disconnected {
             return false;
         }
 
@@ -58,6 +105,7 @@ impl Turn {
 
     pub fn append(&mut self, delta: &str) -> bool {
         if !matches!(self.phase, Phase::Sending | Phase::Responding)
+            || self.missing_tail
             || delta.is_empty()
             || delta.len() > self.limit - self.text.len()
             || delta.contains('\0')
@@ -78,6 +126,29 @@ impl Turn {
         true
     }
 
+    /// Once a fragment was lost, later deltas cannot fill in its byte range.
+    pub fn mark_missing(&mut self) {
+        if self.started && self.phase != Phase::Finished {
+            self.missing_tail = true;
+        }
+    }
+
+    pub fn missing_from(&self) -> Option<u64> {
+        self.missing_tail.then_some(self.text.len() as u64)
+    }
+
+    /// Only an already arriving, uninterrupted response can drain.
+    pub fn can_drain(&self) -> bool {
+        self.phase == Phase::Responding && !self.missing_tail
+    }
+
+    /// Only reclaim unused capacity; never invalidate a version or discard text.
+    pub fn reclaim(&mut self) {
+        if self.phase == Phase::Finished {
+            self.text.shrink_to_fit();
+        }
+    }
+
     pub fn stop(&mut self) -> bool {
         if matches!(self.phase, Phase::Stopping | Phase::Finished) {
             return false;
@@ -95,6 +166,7 @@ impl Turn {
 
         if let Some(text) = confirmed {
             if !self.started
+                || self.missing_tail
                 || text.len() > self.limit
                 || text.contains('\0')
                 || text.trim().is_empty()
@@ -102,6 +174,14 @@ impl Turn {
                 return false;
             }
 
+            // A pin contains the end of the original prefix, not a copy. Keep
+            // exactly the common prefix, even if a later block was replaced.
+            self.confirmed_prefix = self
+                .text
+                .bytes()
+                .zip(text.bytes())
+                .take_while(|(a, b)| a == b)
+                .count();
             self.text = if text.capacity() > self.limit {
                 text.into_boxed_str().into_string()
             } else {
@@ -125,7 +205,10 @@ impl Turn {
         if version == self.version {
             return (bytes == self.text.len()).then_some(self.text.as_str());
         }
-        if version == 0 || version > self.version || self.phase == Phase::Finished {
+        if version == 0
+            || version > self.version
+            || (self.phase == Phase::Finished && (!self.success || bytes > self.confirmed_prefix))
+        {
             return None;
         }
 
@@ -154,6 +237,37 @@ impl Turn {
 #[cfg(test)]
 mod tests {
     use super::{Phase, Turn};
+
+    #[test]
+    fn offer_requires_the_same_scope_and_phrase_strictly_before_expiry() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let expires = now + Duration::from_secs(1);
+        let offered = ((1, "original"), "one-use");
+        for (supplied, at, valid) in [
+            (offered, now, true),
+            (offered, expires, false),
+            (((2, "original"), "one-use"), now, false),
+            (((1, "changed"), "one-use"), now, false),
+            (((1, "original"), ""), now, false),
+        ] {
+            assert_eq!(super::accepts_offer(offered, supplied, expires, at), valid);
+        }
+    }
+
+    #[test]
+    fn reclaim_preserves_the_only_partial_response_and_its_version() {
+        let mut turn = Turn::new(128);
+        assert!(turn.begin());
+        assert!(turn.append("01234567"));
+        assert!(turn.append("!"));
+        assert!(turn.finish(None));
+        let version = turn.version();
+        turn.reclaim();
+        assert_eq!(turn.text.capacity(), turn.text.len());
+        assert_eq!(turn.read(version, 0, 128), Some("01234567!"));
+        assert!(!turn.success());
+    }
 
     #[test]
     fn stop_before_begin_blocks_sending_and_confirmation() {
@@ -205,7 +319,7 @@ mod tests {
     }
 
     #[test]
-    fn pins_preserve_utf8_prefixes_through_append_and_stop_but_not_finish() {
+    fn pins_preserve_utf8_prefixes_through_append_stop_and_confirmation() {
         let mut turn = Turn::new(7);
         assert_eq!(turn.prefix(1, 0), Some(""));
         assert!(turn.begin());
@@ -229,10 +343,53 @@ mod tests {
         assert_eq!(turn.prefix(first, 3), Some("aé"));
         assert_eq!(turn.prefix(last, 7), Some("aé\u{20000}"));
         assert!(turn.finish(Some("aé\u{20000}".into())));
-        assert_eq!(turn.prefix(first, 3), None);
-        assert_eq!(turn.prefix(last, 7), None);
-        assert_eq!(turn.prefix(stopped, 7), None);
+        assert_eq!(turn.prefix(first, 3), Some("aé"));
+        assert_eq!(turn.prefix(last, 7), Some("aé\u{20000}"));
+        assert_eq!(turn.prefix(stopped, 7), Some("aé\u{20000}"));
         assert_eq!(turn.prefix(turn.version(), 7), Some("aé\u{20000}"));
+    }
+
+    #[test]
+    fn confirmation_preserves_only_intact_pins_and_storage_is_independent() {
+        use crate::{Connection, Execution, Outcome, Storage};
+        let mut turn = Turn::new(32);
+        assert!(turn.begin());
+        assert_eq!(
+            turn.snapshot(true, Storage::Unconfirmed).execution,
+            Execution::AwaitingApproval
+        );
+        assert!(turn.append("한"));
+        let first = turn.version();
+        assert!(turn.append("글"));
+        let second = turn.version();
+        assert!(turn.stop());
+        assert_eq!(
+            turn.snapshot(false, Storage::Unconfirmed).outcome,
+            Outcome::Pending
+        );
+        assert!(turn.finish(Some("한길".into())));
+        turn.disconnect();
+        turn.reclaim();
+        assert_eq!(turn.prefix(first, 3), Some("한"));
+        assert_eq!(turn.prefix(second, 6), None);
+        let evidence = turn.snapshot(false, Storage::Failed);
+        assert_eq!(evidence.connection, Connection::Disconnected);
+        assert_eq!(evidence.execution, Execution::Ended);
+        assert_eq!(evidence.outcome, Outcome::Succeeded);
+        assert_eq!(evidence.storage, Storage::Failed);
+    }
+
+    #[test]
+    fn lost_fragment_fences_later_deltas_and_confirmation() {
+        let mut turn = Turn::new(12);
+        assert!(turn.begin());
+        assert!(turn.append("안녕"));
+        turn.mark_missing();
+        assert!(!turn.append("!"));
+        assert!(!turn.finish(Some("안녕!".into())));
+        assert!(turn.finish(None));
+        assert_eq!(turn.missing_from(), Some(6));
+        assert!(!turn.success());
     }
 
     #[test]

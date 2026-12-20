@@ -159,7 +159,10 @@ async fn streams_checked_events_but_stops_before_error_even_if_upstream_stalls()
             peer
         };
         let (result, _open) = tokio::time::timeout(Duration::from_secs(2), async {
-            tokio::join!(forward(&hold, &mut client, port, b"{}", |_| Ok(())), server)
+            tokio::join!(
+                forward(&hold, &mut client, port, b"{}", |_| Ok(None)),
+                server
+            )
         })
         .await
         .unwrap();
@@ -212,7 +215,7 @@ async fn cancelling_an_open_post_closes_the_socket_without_inferring_provider_fa
     let hold = Hold::default();
     let mut upstream = tokio::select! {
         peer = accept_post(&listener, port) => peer,
-        result = forward(&hold, &mut client, port, b"{}", |_| Ok(())) => {
+        result = forward(&hold, &mut client, port, b"{}", |_| Ok(None)) => {
             panic!("unexpected completion: {result:?}")
         }
     };
@@ -249,8 +252,10 @@ async fn clean_end_requires_both_http_completion_and_done() {
             peer.write_all(response.as_bytes()).await.unwrap();
             peer.shutdown().await.unwrap();
         };
-        let (result, ()) =
-            tokio::join!(forward(&hold, &mut client, port, b"{}", |_| Ok(())), server);
+        let (result, ()) = tokio::join!(
+            forward(&hold, &mut client, port, b"{}", |_| Ok(None)),
+            server
+        );
         if success {
             assert_eq!(result, Ok(()));
             assert_eq!(hold.get(), None);

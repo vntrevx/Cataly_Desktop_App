@@ -60,11 +60,10 @@ impl Owner {
     }
 
     fn cleanup_failed(self) -> bool {
+        // The desk keeps a failed journal's slot and blocks new decisions.
+        // Reaping its worker must not relabel that failure as failed cleanup.
         matches!(self.worker.join(), Err(_) | Ok(Err(Failure::Cleanup)))
-            || match self.current.lock() {
-                Ok(job) => job.lock().storage_failed,
-                Err(_) => true,
-            }
+            || self.current.is_poisoned()
     }
 }
 
@@ -109,8 +108,12 @@ impl Chats {
             }
         }
     }
-    pub fn shutdown(mut self) -> bool {
-        self.stop(None);
+    pub fn shutdown(mut self, drain_archive: bool) -> bool {
+        // Archived conversations close admission after one response. Only an
+        // explicit clean handoff can join them without signalling cancellation.
+        if !drain_archive {
+            self.stop(None);
+        }
         for owner in self.owners {
             self.cleanup_failed |= owner.cleanup_failed();
         }

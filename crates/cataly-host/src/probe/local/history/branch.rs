@@ -31,6 +31,11 @@ impl Catalog {
         self.digest
     }
 
+    /// Heap bytes this catalog owns. Both buffers are exact-length.
+    pub fn heap_bytes(&self) -> usize {
+        self.session.capacity() + std::mem::size_of_val(&*self.tips)
+    }
+
     /// Vouches for one of these tips. Each root or fork adds a tip that no
     /// later record can remove, so exactly one tip means a linear chain.
     pub fn tip(&self, leaf: &str) -> Option<Proof<'_>> {
@@ -257,6 +262,8 @@ fn block(id: &str, raw: &RawValue, remaining: usize) -> Result<Block, Fault> {
         }
         Ok(())
     })?;
+    // Appending parts grows by doubling. Retained text keeps no spare.
+    text.shrink_to_fit();
     Ok(Block {
         id: id.to_owned(),
         user,
@@ -268,12 +275,14 @@ pub(super) fn excerpts(source: Source<'_>) -> Result<Excerpts, Fault> {
     let mut bytes = 0;
     let mut gaps = 0;
     let mut unknown = false;
-    let (identity, pieces) = selected(source, |id, message, pieces| {
+    let (identity, mut pieces) = selected(source, |id, message, pieces| {
         let id = id.as_bytes().try_into().expect("validated id length");
-        let mut emit = |kind: PieceKind, text: String| {
+        let mut emit = |kind: PieceKind, mut text: String| {
             if pieces.len() == MAX_BLOCKS || text.len() > MAX_BYTES - bytes {
                 return Err(Fault::TooLarge);
             }
+            // Only a stripped truncation notice leaves spare capacity.
+            text.shrink_to_fit();
             bytes += text.len();
             gaps += u32::from(!kind.visible());
             unknown |= kind == PieceKind::Unknown;
@@ -285,6 +294,8 @@ pub(super) fn excerpts(source: Source<'_>) -> Result<Excerpts, Fault> {
             None => emit(PieceKind::Unknown, String::new()),
         }
     })?;
+    // The piece table grew by doubling; keep only what the snapshot retains.
+    pieces.shrink_to_fit();
     let coverage = if unknown {
         Coverage::Unknown
     } else if gaps != 0 {

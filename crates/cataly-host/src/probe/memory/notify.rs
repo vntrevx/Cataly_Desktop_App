@@ -2,7 +2,7 @@
 //! proof of pressure: counters are cumulative and can include sibling activity.
 
 use super::{MEMBERSHIP, ROOT, available, hierarchy, invalid, number};
-use cataly_core::pressure::HEADROOM;
+use cataly_core::pressure::{self, Pressure};
 use rustix::event::{PollFd, PollFlags, poll};
 use rustix::fs::inotify::{self, CreateFlags, ReadFlags, WatchFlags};
 use rustix::io::Errno;
@@ -59,7 +59,7 @@ impl Events {
 
 impl Watch {
     pub(crate) fn start(
-        on_pressure: impl Fn() + Send + 'static,
+        on_pressure: impl Fn(Pressure) + Send + 'static,
         on_loss: impl FnOnce() + Send + 'static,
     ) -> io::Result<Self> {
         let events = Events::open(Path::new(MEMBERSHIP), Path::new(ROOT))
@@ -70,13 +70,13 @@ impl Watch {
 
     #[cfg(test)]
     pub(crate) fn without_events(on_loss: impl FnOnce() + Send + 'static) -> Self {
-        Self::spawn(None, || unreachable!(), || unreachable!(), on_loss).unwrap()
+        Self::spawn(None, || unreachable!(), |_| unreachable!(), on_loss).unwrap()
     }
 
     fn spawn(
         events: Option<Events>,
         measure: impl Fn() -> io::Result<u64> + Send + 'static,
-        on_pressure: impl Fn() + Send + 'static,
+        on_pressure: impl Fn(Pressure) + Send + 'static,
         on_loss: impl FnOnce() + Send + 'static,
     ) -> io::Result<Self> {
         let watching = Arc::new(AtomicBool::new(events.is_some()));
@@ -88,8 +88,10 @@ impl Watch {
             .spawn(move || {
                 if let Some(mut events) = events {
                     if observe(&lifetime, &events.fd, || {
-                        if pressured(&mut events.sources, &mut events.text, &measure) {
-                            on_pressure();
+                        if let Some(level) =
+                            pressured(&mut events.sources, &mut events.text, &measure)
+                        {
+                            on_pressure(level);
                         }
                     }) {
                         return;
@@ -165,7 +167,7 @@ fn pressured(
     sources: &mut [Source],
     text: &mut String,
     measure: impl FnOnce() -> io::Result<u64>,
-) -> bool {
+) -> Option<Pressure> {
     // Advance every baseline before measuring once, including when headroom
     // turns out to be unknown. Never replay a stale event on the next wake.
     let mut changed = false;
@@ -175,7 +177,13 @@ fn pressured(
             source.last = next;
         }
     }
-    changed && measure().is_ok_and(|bytes| bytes < HEADROOM)
+    if !changed {
+        return None;
+    }
+    match pressure::classify(measure().ok(), 0) {
+        Pressure::Normal | Pressure::Unknown => None,
+        level => Some(level),
+    }
 }
 
 fn counters(path: &Path, text: &mut String) -> io::Result<[u64; 5]> {
@@ -209,6 +217,7 @@ mod tests {
     use super::*;
     use std::{fs, sync::mpsc};
 
+    use cataly_core::pressure::HEADROOM;
     const INITIAL: &str = "low 1\nhigh 4\nmax 2\noom 0\n";
 
     #[test]
@@ -225,16 +234,21 @@ mod tests {
         let parent = temp.path().join("parent");
         let child = temp.path().join("child");
         fs::write(&child, "low 9\nhigh 4\nmax 2\noom 0\n").unwrap();
-        assert!(!sample(Ok(0)));
+        assert_eq!(sample(Ok(0)), None);
         fs::write(&parent, "high 7\nmax 2\noom 0\n").unwrap();
         fs::write(&child, "high 7\nmax 3\noom 1\n").unwrap();
-        assert!(!sample(Err(io::ErrorKind::PermissionDenied.into())));
-        assert!(!sample(Ok(0)));
+        assert_eq!(sample(Err(io::ErrorKind::PermissionDenied.into())), None);
+        assert_eq!(sample(Ok(0)), None);
         fs::write(&parent, "high 7\nmax 3\noom 0\n").unwrap();
-        assert!(!sample(Ok(HEADROOM)));
+        assert_eq!(sample(Ok(HEADROOM)), Some(Pressure::Limited));
+        fs::write(&parent, "high 8\nmax 3\noom 0\n").unwrap();
+        assert_eq!(
+            sample(Ok(HEADROOM + pressure::PER_STARTING)),
+            Some(Pressure::Reclaim)
+        );
         fs::write(&child, "high 7\nmax 3\noom 2\n").unwrap();
-        assert!(sample(Ok(HEADROOM - 1)));
-        assert!(!sample(Ok(0)));
+        assert_eq!(sample(Ok(HEADROOM - 1)), Some(Pressure::Critical));
+        assert_eq!(sample(Ok(0)), None);
     }
 
     #[test]
@@ -254,12 +268,15 @@ mod tests {
         let watch = Watch::spawn(
             start().unwrap(),
             || Ok(0),
-            move || tx.send(()).unwrap(),
+            move |level| tx.send(level).unwrap(),
             || unreachable!(),
         )
         .unwrap();
         fs::write(&path, "high 5\nmax 2\noom 0\n").unwrap();
-        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            Pressure::Critical
+        );
         assert!(watch.active());
         drop(watch);
         assert_eq!(
@@ -280,7 +297,7 @@ mod tests {
         let watch = Watch::spawn(
             Events::open(&membership, root).unwrap(),
             || Ok(0),
-            || unreachable!(),
+            |_| unreachable!(),
             move || tx.send(()).unwrap(),
         )
         .unwrap();

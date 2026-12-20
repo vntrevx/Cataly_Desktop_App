@@ -374,10 +374,11 @@ impl Target {
                 let turn = async {
                     let transfer = worker.forward(text, started, None, |bytes| {
                         grant.verify()?;
-                        if let Some((job, _)) = grant.live {
+                        let job = grant.live.map(|(job, _)| job);
+                        if let Some(job) = job {
                             job.attempt(bytes)?;
                         }
-                        Ok(())
+                        Ok(job)
                     });
                     let rpc = exchange(child, session, worker.route, text, grant, started, permit);
                     Worker::complete(worker.listener, rpc, transfer, DRAIN).await
@@ -658,12 +659,12 @@ impl Worker<'_> {
         }
     }
 
-    async fn forward(
+    async fn forward<'a>(
         &self,
         text: &str,
         started: &AtomicBool,
         history: Option<&mut body::History>,
-        authorize: impl FnOnce(usize) -> Result<(), Failure>,
+        authorize: impl FnOnce(usize) -> Result<Option<&'a desk::Job>, Failure>,
     ) -> Result<(), Failure> {
         // The static profile needs exactly one connection, after the prompt.
         let (mut client, _) = Self::accept(self.listener).await.map_err(|_| Failure::Io)?;

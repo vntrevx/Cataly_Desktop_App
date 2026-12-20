@@ -2,13 +2,17 @@ use std::borrow::Cow;
 
 use tokio::io::AsyncWriteExt;
 
-use super::{Failure, Hold, TcpStream, event, idle};
+use super::super::desk::Job;
+use super::{Failure, Hold, MAX_HEAD, MAX_STREAM, TcpStream, event, idle};
+use cataly_core::budget::Charge;
 
 // At most one unfinished event plus a socket read, within MAX_STREAM.
 // Keep the original bytes, but never expose even a prefix of a bad event.
 #[derive(Default)]
-pub(super) struct Events {
+pub(super) struct Events<'a> {
     bytes: Vec<u8>,
+    job: Option<&'a Job>,
+    extra: Option<Charge>,
     ready: usize,
     line: usize,
     cr: bool,
@@ -16,9 +20,32 @@ pub(super) struct Events {
     done: bool,
 }
 
-impl Events {
+impl<'a> Events<'a> {
+    pub(super) fn new(job: Option<&'a Job>) -> Self {
+        Self {
+            job,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn push(&mut self, bytes: &[u8], hold: &Hold) -> Result<(), Failure> {
         let start = self.bytes.len();
+        let needed = start + bytes.len();
+        if needed > MAX_STREAM {
+            return Err(Failure::Oversize);
+        }
+        let capacity = self.bytes.capacity();
+        if needed > capacity {
+            let target = (capacity * 2).max(needed).min(MAX_STREAM);
+            // Small events fit the job's existing I/O allowance. Beyond it,
+            // cover both old/new overlap and multiline data reassembly.
+            if target > MAX_HEAD
+                && let Some(job) = self.job
+            {
+                job.reserve_event(&mut self.extra, (2 * (target - MAX_HEAD)) as u64)?;
+            }
+            self.bytes.reserve_exact(target - start);
+        }
         self.bytes.extend_from_slice(bytes);
         for (offset, &byte) in bytes.iter().enumerate() {
             let pos = start + offset;
@@ -58,7 +85,12 @@ impl Events {
     pub(super) async fn flush(&mut self, client: &mut TcpStream) -> Result<(), Failure> {
         if self.ready != 0 {
             idle(client.write_all(&self.bytes[..self.ready])).await?;
-            self.bytes.drain(..self.ready);
+            if self.ready == self.bytes.len() && self.bytes.capacity() > MAX_HEAD * 4 {
+                self.bytes = Vec::new();
+                self.extra = None;
+            } else {
+                self.bytes.drain(..self.ready);
+            }
             self.line -= self.ready;
             self.ready = 0;
         }
@@ -84,6 +116,11 @@ fn frame(raw: &[u8], hold: &Hold) -> Result<Option<bool>, Failure> {
             "data" => match &mut data {
                 None => data = Some(Cow::Borrowed(value)),
                 Some(data) => {
+                    if let Cow::Borrowed(first) = data {
+                        let mut joined = String::with_capacity(raw.len());
+                        joined.push_str(first);
+                        *data = Cow::Owned(joined);
+                    }
                     let joined = data.to_mut();
                     joined.push('\n');
                     joined.push_str(value);

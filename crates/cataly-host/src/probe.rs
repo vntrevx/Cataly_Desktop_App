@@ -282,7 +282,7 @@ fn command_outcome(outcome: cataly_core::Outcome) -> wire::CommandOutcome {
     use cataly_core::Outcome;
     use wire::CommandOutcome;
     match outcome {
-        Outcome::Unknown => CommandOutcome::Unknown,
+        Outcome::Pending | Outcome::Unknown => CommandOutcome::Unknown,
         Outcome::Succeeded => CommandOutcome::Succeeded,
         Outcome::Failed => CommandOutcome::Failed,
         Outcome::Cancelled => CommandOutcome::Cancelled,

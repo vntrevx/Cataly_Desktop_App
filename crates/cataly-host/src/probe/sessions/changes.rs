@@ -12,6 +12,8 @@ use rustix::net::{SendFlags, send};
 const LIVE: u8 = 1;
 /// When LIVE, one hint is owed and consumed by exactly one `changed`.
 const ARMED: u8 = 2;
+// An accepted arm stays observable until the first request after delivery.
+const SUBSCRIBED: u8 = 4;
 // A vanished peer must never raise SIGPIPE. Darwin has no MSG_NOSIGNAL;
 // The host sets SO_NOSIGPIPE before advertising the socket instead.
 #[cfg(target_os = "linux")]
@@ -38,17 +40,37 @@ impl Changes {
         }
         // AcqRel RMW pairs with the RMW in `changed`. Either that call observes ARMED,
         // or its preceding state writes happen-before our subsequent state reads.
-        if self.state.fetch_or(ARMED, Ordering::AcqRel) & LIVE == 0 {
+        if self.state.fetch_or(ARMED | SUBSCRIBED, Ordering::AcqRel) & LIVE == 0 {
             return Err(Fault::Unavailable);
         }
         Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", feature = "macos-local"))]
+    pub(in crate::probe) fn subscribed(&self) -> bool {
+        self.state.load(Ordering::Acquire) & (LIVE | SUBSCRIBED) == (LIVE | SUBSCRIBED)
+    }
+
+    /// Only the controller arms a subscription. A non-watch request answers
+    /// the last delivered edge, but cannot consume an arm still awaiting one.
+    #[cfg(any(target_os = "linux", feature = "macos-local"))]
+    pub(in crate::probe) fn received(&self) {
+        if self.state.load(Ordering::Acquire) == (LIVE | SUBSCRIBED) {
+            self.state.fetch_and(!SUBSCRIBED, Ordering::AcqRel);
+        }
+    }
+
+    #[cfg(any(target_os = "linux", feature = "macos-local"))]
+    pub(in crate::probe) fn unsubscribe(&self) {
+        self.state.fetch_and(LIVE, Ordering::AcqRel);
     }
 
     /// Call after a state transition, from any task. Never blocks, never panics.
     pub(in crate::probe) fn changed(&self) {
         let Some(socket) = &self.socket else { return };
         // Always a write, never a bare load, so the release reaches the next `arm`.
-        if self.state.fetch_and(!ARMED, Ordering::AcqRel) != (LIVE | ARMED) {
+        let before = self.state.fetch_and(!ARMED, Ordering::AcqRel);
+        if before & (LIVE | ARMED) != (LIVE | ARMED) {
             return;
         }
         let sent = loop {

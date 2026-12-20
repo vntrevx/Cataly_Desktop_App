@@ -432,6 +432,78 @@ fn configured_slots_do_not_allocate_bodies_and_revocation_is_sticky() {
 }
 
 #[test]
+fn shared_transcripts_and_catalogs_are_reserved_once_until_the_last_view_closes() {
+    let dir = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(fs::canonicalize("/tmp").unwrap())
+        .unwrap();
+    let path = dir.path().join("session.jsonl");
+    fs::write(
+        &path,
+        concat!(
+            "{\"type\":\"title\",\"v\":1}\n",
+            "{\"type\":\"session\",\"version\":3,\"id\":\"synthetic\"}\n",
+            "{\"type\":\"message\",\"id\":\"00000001\",\"parentId\":null,",
+            "\"message\":{\"role\":\"user\",\"content\":\"charged\"}}\n",
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let path = path.to_str().unwrap().to_owned();
+    fn reserved(host: &mut Host) -> u64 {
+        match host.call(Request::Resources) {
+            Reply::Resources { reserved, .. } => reserved,
+            reply => panic!("expected resources, got {reply:?}"),
+        }
+    }
+    let mut host = Host::spawn();
+    let idle = reserved(&mut host);
+    let open = || Request::OpenTranscript {
+        path: path.clone(),
+        leaf: None,
+    };
+    let Reply::Transcript { document, .. } = host.call(open()) else {
+        panic!("expected a transcript")
+    };
+    let pinned = reserved(&mut host);
+    assert!(pinned > idle, "pinned transcript was not charged");
+    let Reply::Window { window } = host.call(Request::OpenWindow) else {
+        panic!("expected a window")
+    };
+    let in_window = |request| Request::InWindow {
+        window,
+        request: Box::new(request),
+    };
+    assert!(matches!(
+        host.call(in_window(open())),
+        Reply::Transcript { .. }
+    ));
+    assert_eq!(reserved(&mut host), pinned);
+    assert!(matches!(
+        host.call(Request::CloseTranscript { document }),
+        Reply::Released
+    ));
+    assert_eq!(reserved(&mut host), pinned);
+    let Reply::Branches { catalog, .. } = host.call(Request::ListBranches { path: path.clone() })
+    else {
+        panic!("expected a branch catalog")
+    };
+    let listed = reserved(&mut host);
+    assert!(listed > pinned);
+    assert!(matches!(
+        host.call(Request::CloseWindow { window }),
+        Reply::WindowClosed { .. }
+    ));
+    assert_eq!(reserved(&mut host), idle + listed - pinned);
+    assert!(matches!(
+        host.call(Request::CloseBranches { catalog }),
+        Reply::Released
+    ));
+    assert_eq!(reserved(&mut host), idle);
+    host.assert_no_receipt();
+}
+
+#[test]
 fn chat_requires_a_fresh_owner_and_an_explicit_per_message_decision() {
     let mut host = Host::spawn();
     for message in ["", "   ", "/login", " !echo", "a\0b"] {

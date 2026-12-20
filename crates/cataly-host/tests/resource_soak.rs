@@ -60,21 +60,18 @@ fn sample(proc: &Path, cycle: usize) -> (usize, usize) {
     (fds, threads)
 }
 
-fn resources(client: &mut Connection, pending: bool) {
+fn reserved(client: &mut Connection) -> u64 {
     let reply = client.call(Request::Resources).unwrap();
-    assert!(
-        matches!(
-            reply,
-            Reply::Resources {
-                occupied: 0,
-                conversations: 0,
-                reserved,
-                revoked: false,
-                ..
-            } if (reserved > 0) == pending
-        ),
-        "pending check={pending}: {reply:?}"
-    );
+    match reply {
+        Reply::Resources {
+            occupied: 0,
+            conversations: 0,
+            reserved,
+            revoked: false,
+            ..
+        } => reserved,
+        other => panic!("unexpected resource snapshot: {other:?}"),
+    }
 }
 
 fn cycle(client: &mut Connection, project: &Path, transcript: &Path) {
@@ -167,6 +164,9 @@ fn cycle(client: &mut Connection, project: &Path, transcript: &Path) {
         Reply::Preview { text, .. } if text == "synthetic text"
     ));
 
+    let pinned = reserved(client);
+    assert!(pinned > 0, "surviving document was not charged");
+
     let offer = || {
         in_window(Request::OfferCheck {
             tool: "/bin/false".into(),
@@ -180,7 +180,7 @@ fn cycle(client: &mut Connection, project: &Path, transcript: &Path) {
     else {
         panic!("expected a check offer")
     };
-    resources(client, true);
+    assert!(reserved(client) > pinned);
     let reject = Request::DecideCheck {
         session,
         input: String::new(),
@@ -190,19 +190,19 @@ fn cycle(client: &mut Connection, project: &Path, transcript: &Path) {
         client.call(in_window(reject)).unwrap(),
         Reply::Error(Fault::Denied)
     ));
-    resources(client, false);
+    assert_eq!(reserved(client), pinned);
 
     // Closing a window with an undecided offer must also release its lease.
     assert!(matches!(
         client.call(offer()).unwrap(),
         Reply::CheckOffer { .. }
     ));
-    resources(client, true);
+    assert!(reserved(client) > pinned);
     assert!(matches!(
         client.call(Request::CloseWindow { window }).unwrap(),
         Reply::WindowClosed { window: closed } if closed == window
     ));
-    resources(client, false);
+    assert_eq!(reserved(client), 0);
 }
 
 #[test]

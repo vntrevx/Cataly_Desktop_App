@@ -6,6 +6,10 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+use cataly_protocol::{
+    HostLaunch, RecordDetail, RecordEvidence, RecordKind, RecordState, RecoveryRecord, Reply,
+    Request,
+};
 use serde_json::json;
 use tempfile::TempDir;
 
@@ -141,6 +145,80 @@ fn pending_receipt_round_trips_and_existing_targets_are_preserved() {
         assert!(!run(op, from, digest, Some(&existing)).status.success());
         assert_eq!(fs::read(existing.join("sentinel")).unwrap(), b"keep");
         assert_eq!(fs::read_dir(&existing).unwrap().count(), 1);
+    }
+}
+
+// An update keeps the live records in place; a verified backup is the way
+// back. The live check finishes after the backup. Restoring must not replace
+// that newer outcome, and a fresh host reading the restored copy must still
+// see the backed-up check as pending, never as resolved.
+#[test]
+fn fresh_host_keeps_pending_backup_evidence_and_restore_never_replaces_newer_records() {
+    let (parent, src, pending) = fixture();
+    let snapshot = parent.path().join("snapshot");
+    let sha = backup(&src, &snapshot);
+    let newer =
+        format!("{pending}{{\"state\":\"Observed\",\"session\":\"{SESSION}\",\"exit\":7}}\n");
+    write_receipt(&src.join(NAME), &newer);
+
+    assert!(
+        !run("restore-records", &snapshot, Some(&sha), Some(&src))
+            .status
+            .success()
+    );
+    assert_eq!(fs::read_dir(&src).unwrap().count(), 1);
+    assert_eq!(fs::read(src.join(NAME)).unwrap(), newer.as_bytes());
+
+    let restored = parent.path().join("restored");
+    assert!(
+        run("verify-records", &snapshot, Some(&sha), None)
+            .status
+            .success()
+    );
+    assert!(
+        run("restore-records", &snapshot, Some(&sha), Some(&restored))
+            .status
+            .success()
+    );
+    for (records, state, bytes) in [
+        (&restored, RecordState::Pending, &pending),
+        (&src, RecordState::Exited(7), &newer),
+    ] {
+        let record = RecoveryRecord {
+            session: SESSION.into(),
+            kind: RecordKind::Check,
+            state,
+            archived: false,
+        };
+        let mut host = HostLaunch::Recovery {
+            records: records.as_path(),
+        }
+        .spawn(test_host().as_ref())
+        .unwrap();
+        let Reply::Recovery(rows) = host.connection.call(Request::Recovery).unwrap() else {
+            panic!("expected recovery status");
+        };
+        assert_eq!(rows, std::slice::from_ref(&record));
+        let Reply::RecordDetail(detail) = host
+            .connection
+            .call(Request::RecordDetail {
+                session: SESSION.into(),
+                kind: RecordKind::Check,
+            })
+            .unwrap()
+        else {
+            panic!("expected record detail");
+        };
+        assert_eq!(
+            detail,
+            RecordDetail {
+                record,
+                evidence: RecordEvidence::Check { manifest: [0; 32] },
+            }
+        );
+        assert!(host.shutdown().unwrap().success());
+        assert_eq!(fs::read_dir(records).unwrap().count(), 1);
+        assert_eq!(fs::read(records.join(NAME)).unwrap(), bytes.as_bytes());
     }
 }
 

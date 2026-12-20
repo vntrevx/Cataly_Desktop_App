@@ -11,6 +11,35 @@ use std::io;
 use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::time::{Duration, Instant};
 
+/// The control thread observes the scheduler's existing registry. It must
+/// never prolong a scheduler, a worker or a payload reservation.
+#[derive(Default)]
+pub(super) struct Observer(std::cell::RefCell<Weak<Active>>);
+
+impl Observer {
+    pub(super) fn attach(&self, monitor: &Monitor) {
+        self.0.replace(Arc::downgrade(&monitor.active));
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn detach(&self) {
+        self.0.replace(Weak::new());
+    }
+
+    pub(super) fn live(&self) -> bool {
+        self.0
+            .borrow()
+            .upgrade()
+            .is_some_and(|active| active.live())
+    }
+
+    pub(super) fn reclaim(&self) {
+        if let Some(active) = self.0.borrow().upgrade() {
+            active.reclaim();
+        }
+    }
+}
+
 #[derive(Default)]
 struct Active {
     jobs: Mutex<Vec<Weak<Job>>>,
@@ -59,37 +88,43 @@ impl Active {
                         Ok(()) | Err(mpsc::RecvTimeoutError::Timeout) => continue,
                     }
                 }
-                if measure().is_ok_and(|room| room < pressure::HEADROOM) {
-                    self.shed();
+                if let Ok(room) = measure() {
+                    self.respond(pressure::classify(Some(room), 0));
                 }
                 last = Instant::now();
             }
         }
     }
 
+    fn respond(&self, level: pressure::Pressure) {
+        match level {
+            pressure::Pressure::Critical => self.shed(),
+            pressure::Pressure::Reclaim | pressure::Pressure::Limited => self.reclaim(),
+            pressure::Pressure::Normal | pressure::Pressure::Unknown => {}
+        }
+    }
+
+    fn reclaim(&self) {
+        let jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        for job in jobs.iter().filter_map(Weak::upgrade) {
+            job.lock().turn.reclaim();
+        }
+    }
+
     fn shed(&self) {
+        self.reclaim();
         // Prefer stopping a disposable sandbox to losing a live answer.
         #[cfg(target_os = "linux")]
         if self.check().is_some_and(|task| task.stop()) {
             return;
         }
         let jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
-        // Coalesced events cannot cascade across all jobs while a previous
-        // pressure stop is waiting for its bounded cleanup.
-        let mut candidate = None;
-        for job in jobs.iter().rev().filter_map(Weak::upgrade) {
+        let candidate = pressure::victim(jobs.iter().rev().filter_map(Weak::upgrade).map(|job| {
             let state = job.lock();
-            match state.turn.phase() {
-                Phase::Finished => continue,
-                Phase::Stopping if state.pressured => return,
-                Phase::Stopping => continue,
-                _ => {}
-            }
+            let status = (state.turn.phase(), state.pressured);
             drop(state);
-            if candidate.is_none() {
-                candidate = Some(job);
-            }
-        }
+            (job, status.0, status.1)
+        }));
         drop(jobs);
         if let Some(job) = candidate {
             job.request_stop(true);
@@ -150,7 +185,7 @@ impl Monitor {
         let events = active.clone();
         let fallback = active.clone();
         let watch = memory::Watch::start(
-            move || events.shed(),
+            move |level| events.respond(level),
             move || fallback.sample(receiver, Duration::from_secs(1), memory::available),
         )
         .ok();
@@ -246,6 +281,43 @@ mod tests {
                 state: Mutex::new(State::new(budget.enter().unwrap())),
             })
         }
+    }
+
+    #[test]
+    fn oversized_relay_event_keeps_the_previous_text_and_protects_other_slots() {
+        let budget = Budget::new(2, 4096, 1024, 1024, 1024).unwrap();
+        let job = jobs(&budget);
+        let first = job();
+        first.begin().unwrap();
+        first.append("앞").unwrap();
+        let mut charge = None;
+        first.reserve_event(&mut charge, 1024).unwrap();
+        assert!(first.reserve_event(&mut charge, 1025).is_err());
+        let second = job();
+        second.begin().unwrap();
+        second.append("계속").unwrap();
+        assert_eq!(budget.used(), 3072);
+        assert_eq!(first.lock().turn.missing_from(), Some(3));
+        assert_eq!(first.lock().turn.text(), "앞");
+        assert!(first.lock().pressured);
+        assert!(!first.lock().turn.can_drain());
+        assert!(second.lock().turn.can_drain());
+        drop(charge);
+        assert_eq!(budget.used(), 2048);
+    }
+
+    #[test]
+    fn lost_owner_surfaces_storage_failure_without_losing_partial_text() {
+        let budget = Budget::new(1, 4096, 1024, 1024, 1024).unwrap();
+        let job = jobs(&budget)();
+        job.begin().unwrap();
+        job.append("partial").unwrap();
+        job.owner_lost();
+        let info = job.info();
+        assert_eq!(info.outcome(), cataly_protocol::TurnOutcome::Unknown);
+        assert_eq!(info.cause, Some(cataly_protocol::Fault::Unavailable));
+        assert!(info.storage_failed);
+        assert_eq!(job.lock().turn.text(), "partial");
     }
 
     #[test]

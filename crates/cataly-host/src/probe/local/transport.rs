@@ -176,12 +176,12 @@ pub(super) async fn receive(
     Ok(body)
 }
 
-pub(super) async fn forward(
+pub(super) async fn forward<'a>(
     hold: &Hold,
     client: &mut TcpStream,
     port: u16,
     body: impl AsRef<[u8]>,
-    authorize: impl FnOnce(usize) -> Result<(), Failure>,
+    authorize: impl FnOnce(usize) -> Result<Option<&'a super::desk::Job>, Failure>,
 ) -> Result<(), Failure> {
     hold.check()?;
     #[cfg(target_os = "linux")]
@@ -203,7 +203,7 @@ pub(super) async fn forward(
     // Don't consume an approval if a hold arrived during connect, or send
     // the POST if another request tripped the hold during authorization.
     hold.check()?;
-    authorize(len)?;
+    let job = authorize(len)?;
     hold.begin(&up, request.as_bytes(), body.as_ref()).await?;
     drop(body);
 
@@ -244,7 +244,7 @@ pub(super) async fn forward(
     // and trailers; the worker already expects a single response per socket.
     const HEAD: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
         Cache-Control: no-cache\r\nConnection: close\r\n\r\n";
-    let mut events = Events::default();
+    let mut events = Events::new(job);
     let mut total = 0;
     let end = buf.len();
     buf.resize(MAX_HEAD, 0);
@@ -379,7 +379,7 @@ mod tests {
                 peer
             };
             let (result, _open) = tokio::join!(
-                forward(&hold, &mut client, addr.port(), b"{}", |_| Ok(())),
+                forward(&hold, &mut client, addr.port(), b"{}", |_| Ok(None)),
                 server
             );
             assert_eq!(result, Err(Failure::Denied));
@@ -410,7 +410,7 @@ mod tests {
         let result = forward(&hold, &mut client, addr.port(), b"{}", |_| {
             assert_eq!(hold.check_status(Some(429)), Err(Failure::Denied));
             assert_eq!(hold.check_status(Some(402)), Err(Failure::Denied));
-            Ok(())
+            Ok(None)
         })
         .await;
         assert_eq!(result, Err(Failure::Denied));

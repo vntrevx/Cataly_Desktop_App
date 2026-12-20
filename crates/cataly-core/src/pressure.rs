@@ -59,6 +59,22 @@ pub fn allows(available: Option<u64>, starting: usize, new_worker: bool) -> bool
     Sample::new(available, starting).allows(new_worker)
 }
 
+/// Candidates arrive newest first. Do not cascade pressure stops while a
+/// previous victim is still cleaning up, even if a newer job is available.
+pub fn victim<T>(jobs: impl Iterator<Item = (T, crate::turn::Phase, bool)>) -> Option<T> {
+    use crate::turn::Phase;
+    let mut candidate = None;
+    for (job, phase, pressured) in jobs {
+        match phase {
+            Phase::Stopping if pressured => return None,
+            Phase::Stopping | Phase::Finished => {}
+            _ if candidate.is_none() => candidate = Some(job),
+            _ => {}
+        }
+    }
+    candidate
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Pressure::*, *};

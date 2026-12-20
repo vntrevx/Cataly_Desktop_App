@@ -1,15 +1,83 @@
 //! A trusted GUI connection multiplexes views, not principals. Connection
 //! sequence numbers are also non-reusable window and snapshot generations.
 use crate::probe::local::history;
+use cataly_core::budget::{Budget, Charge};
 use cataly_core::text::Document;
 use cataly_protocol::{self as wire, Fault, Reply, Request, TextBlock, TextQuery, TextSource};
 use rustix::fs::Stat;
 use std::path::Path;
 use std::rc::Rc;
 
+/// One retained value and the charge for its heap, shared by every view that
+/// pins it. Fields drop in order: the last `Rc` frees the value, then returns
+/// the charge. Views without a budget hold no charge.
+struct Held<T> {
+    value: T,
+    _charge: Option<Charge>,
+}
+
+impl<T> std::ops::Deref for Held<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.value
+    }
+}
+
+/// Reserves a cold open's transient peak before the source is buffered.
+fn admit(budget: Option<&Budget>, bytes: u64) -> Result<Option<Charge>, Fault> {
+    budget
+        .map(|budget| budget.reserve(bytes).ok_or(Fault::MemoryPressure))
+        .transpose()
+}
+
+/// Trims the transient reservation to what the value retains, including the
+/// shared allocation's two counts, then shares it.
+fn hold<T>(
+    value: T,
+    mut charge: Option<Charge>,
+    heap: fn(&T) -> usize,
+) -> Result<Rc<Held<T>>, Fault> {
+    if let Some(charge) = &mut charge {
+        let shared = std::mem::size_of::<Held<T>>() + 2 * std::mem::size_of::<usize>();
+        let bytes = (heap(&value) + shared) as u64;
+        // A refused shrink (poisoned ledger) keeps the larger charge.
+        if !charge.resize(bytes) && bytes > charge.bytes() {
+            return Err(Fault::MemoryPressure);
+        }
+    }
+    Ok(Rc::new(Held {
+        value,
+        _charge: charge,
+    }))
+}
+
+/// Conservative transient peak for a cold open of `size` source bytes: the
+/// buffered file, the record index, and for a projection the decoded text,
+/// with one block's append growth, plus the block or piece tables. Released
+/// down to the retained size once the snapshot is built.
+fn scratch(size: usize, projection: bool) -> u64 {
+    // Shortest valid record: {"type":"","id":"12345678","parentId":null}\n
+    const MIN_RECORD: usize = 44;
+    // Vec<Entry> (64 bytes) and a node map, each mid-growth, per record.
+    const PER_RECORD: u64 = 320;
+    // Every piece or block costs at least `{"type":""},` of source.
+    const MIN_ITEM: usize = 8;
+    // Parsed block plus its index row and table row, or a piece, mid-growth.
+    const PER_ITEM: u64 = 256;
+    const FIXED: u64 = 4096;
+    let records = (size / MIN_RECORD + 1).min(wire::MAX_BRANCH_NODES) as u64;
+    let mut bytes = size as u64 + 1 + records * PER_RECORD + FIXED;
+    if projection {
+        let text = (size as u64).min(wire::MAX_DOCUMENT);
+        let items = (size / MIN_ITEM + 1).min(wire::MAX_BLOCKS as usize) as u64;
+        bytes += 3 * text + items * PER_ITEM;
+    }
+    bytes
+}
+
 struct Pinned {
     id: u64,
-    snapshot: Rc<Snapshot>,
+    snapshot: Rc<Held<Snapshot>>,
     // Receipt-backed pins always go through full receipt validation instead.
     source: Option<Stat>,
 }
@@ -17,7 +85,7 @@ struct Pinned {
 struct Directory {
     id: u64,
     path: String,
-    catalog: Rc<history::Catalog>,
+    catalog: Rc<Held<history::Catalog>>,
     source: Stat,
 }
 
@@ -41,11 +109,12 @@ impl Snapshot {
 
     fn open<T>(
         views: &[View<T>],
+        budget: Option<&Budget>,
         path: &str,
         leaf: Option<&str>,
         proof: Option<history::Proof<'_>>,
         excerpts: bool,
-    ) -> Result<(Rc<Self>, Stat), Fault> {
+    ) -> Result<(Rc<Held<Self>>, Stat), Fault> {
         history::Source::read(
             Path::new(path),
             leaf,
@@ -59,18 +128,22 @@ impl Snapshot {
                     .then(|| (identity.digest, Rc::clone(&pin.snapshot)))
                 })
             },
-            |source| match proof {
-                Some(proof) => Self::load(views, source.proven(proof)?, excerpts),
-                None => Self::load(views, source, excerpts),
+            |size| admit(budget, scratch(size, true)),
+            |source, charge| match proof {
+                Some(proof) => Self::load(views, source.proven(proof)?, excerpts, charge),
+                None => Self::load(views, source, excerpts, charge),
             },
         )
     }
 
+    /// `charge` covers this cold load's transient peak. A shared hit returns
+    /// it at once; a new snapshot keeps only its retained size.
     fn load<T>(
         views: &[View<T>],
         source: history::Source<'_>,
         excerpts: bool,
-    ) -> Result<Rc<Self>, Fault> {
+        charge: Option<Charge>,
+    ) -> Result<Rc<Held<Self>>, Fault> {
         // Never upgrade a partial projection to a complete transcript on a
         // cache hit. Both modes still verify the private file before lookup.
         for pin in views.iter().filter_map(|v| v.transcript.as_ref()) {
@@ -83,7 +156,8 @@ impl Snapshot {
             }
         }
         if excerpts {
-            return Ok(Rc::new(Self::Excerpts(source.excerpts()?)));
+            let data = Self::Excerpts(source.excerpts()?);
+            return hold(data, charge, Self::heap_bytes);
         }
 
         let original = source.parse()?;
@@ -101,11 +175,36 @@ impl Snapshot {
             block.text
         }))
         .ok_or(Fault::TooLarge)?;
-        Ok(Rc::new(Self::Text {
+        let data = Self::Text {
             identity: original.identity,
             text,
             blocks,
-        }))
+        };
+        hold(data, charge, Self::heap_bytes)
+    }
+
+    /// Heap bytes retained by this snapshot; computed once when it is built.
+    fn heap_bytes(&self) -> usize {
+        fn identity(id: &history::Identity) -> usize {
+            id.session.capacity() + id.leaf.capacity()
+        }
+        match self {
+            Self::Text {
+                identity: id,
+                text,
+                blocks,
+            } => {
+                identity(id)
+                    + text.heap_bytes()
+                    + blocks.capacity() * std::mem::size_of::<TextBlock>()
+                    + blocks.iter().map(|b| b.id.capacity()).sum::<usize>()
+            }
+            Self::Excerpts(data) => {
+                identity(&data.identity)
+                    + data.pieces.capacity() * std::mem::size_of::<history::Piece>()
+                    + data.pieces.iter().map(|p| p.text.capacity()).sum::<usize>()
+            }
+        }
     }
 
     fn reply(&self, document: u64) -> Reply {
@@ -457,7 +556,7 @@ impl<T> View<T> {
         self.transcript
             .as_ref()
             .filter(|pin| pin.id == document)
-            .map(|pin| pin.snapshot.as_ref())
+            .map(|pin| &pin.snapshot.value)
             .ok_or(Fault::Changed)
     }
     fn directory(&self, catalog: u64) -> Result<&Directory, Fault> {
@@ -470,14 +569,23 @@ impl<T> View<T> {
 
 // Bind the role before unwrapping InWindow. Snapshot requests are handled
 // here, before the role-specific action closure has a chance to deny them.
-pub(crate) struct Windows<T>(Vec<View<T>>, wire::HostRole);
+// With a budget, each distinct retained snapshot or catalog is charged once,
+// however many views share it, and new cold opens can be refused.
+pub(crate) struct Windows<T>(Vec<View<T>>, wire::HostRole, Option<Budget>);
 
 impl<T: Default> Windows<T> {
     pub(crate) fn new(role: wire::HostRole) -> Self {
-        Self(vec![View::default()], role)
+        Self(vec![View::default()], role, None)
     }
 
-    #[cfg(target_os = "linux")]
+    /// Charges retained documents and catalogs to the shared extra pool.
+    /// Job slots, floors and the control allowance are never touched.
+    #[cfg(any(target_os = "linux", feature = "macos-local"))]
+    pub(crate) fn with_budget(role: wire::HostRole, budget: Budget) -> Self {
+        Self(vec![View::default()], role, Some(budget))
+    }
+
+    #[cfg(any(target_os = "linux", feature = "macos-local"))]
     pub(crate) fn len(&self) -> usize {
         self.0.len()
     }
@@ -487,7 +595,13 @@ impl<T: Default> Windows<T> {
         self.0.iter_mut().map(|view| &mut view.data)
     }
 
-    fn pin(&mut self, pos: usize, id: u64, snapshot: Rc<Snapshot>, source: Option<Stat>) -> Reply {
+    fn pin(
+        &mut self,
+        pos: usize,
+        id: u64,
+        snapshot: Rc<Held<Snapshot>>,
+        source: Option<Stat>,
+    ) -> Reply {
         let reply = snapshot.reply(id);
         self.0[pos].transcript = Some(Pinned {
             id,
@@ -557,6 +671,7 @@ impl<T: Default> Windows<T> {
         match request {
             Request::ListBranches { path } => {
                 let directories = || self.0.iter().filter_map(|v| v.directory.as_ref());
+                let budget = self.2.as_ref();
                 let (catalog, source) = history::Source::read(
                     Path::new(&path),
                     None,
@@ -565,9 +680,15 @@ impl<T: Default> Windows<T> {
                             .find(|d| crate::project::unchanged(&d.source, version))
                             .map(|d| (d.catalog.digest(), Rc::clone(&d.catalog)))
                     },
-                    |source| match directories().find(|d| d.catalog.digest() == source.digest()) {
+                    |size| admit(budget, scratch(size, false)),
+                    |source, charge| match directories()
+                        .find(|d| d.catalog.digest() == source.digest())
+                    {
                         Some(d) => Ok(Rc::clone(&d.catalog)),
-                        None => source.catalog().map(Rc::new),
+                        None => {
+                            let catalog = source.catalog()?;
+                            hold(catalog, charge, history::Catalog::heap_bytes)
+                        }
                     },
                 )?;
                 let reply = catalog.page(id, 0)?;
@@ -604,8 +725,14 @@ impl<T: Default> Windows<T> {
                 let proof = pin.catalog.tip(&leaf).ok_or(Fault::Missing)?;
                 // Recheck ownership, permissions and bytes before even a shared
                 // snapshot hit. A failed selection must not replace the old pin.
-                let (snapshot, source) =
-                    Snapshot::open(&self.0, &pin.path, Some(&leaf), Some(proof), excerpts)?;
+                let (snapshot, source) = Snapshot::open(
+                    &self.0,
+                    self.2.as_ref(),
+                    &pin.path,
+                    Some(&leaf),
+                    Some(proof),
+                    excerpts,
+                )?;
                 Ok(self.pin(pos, id, snapshot, Some(source)))
             }
             Request::OpenReviewTranscript { path } | Request::OpenReviewExcerpts { path } => {
@@ -615,12 +742,18 @@ impl<T: Default> Windows<T> {
                 // Revalidate even when another window has already pinned the
                 // same transcript. Only replace this pin after every check.
                 let source = crate::probe::local::review_source(Path::new(&path))?;
-                let snapshot = Snapshot::load(&self.0, source, excerpts)?;
+                let snapshot = Snapshot::load(&self.0, source, excerpts, None)?;
                 Ok(self.pin(pos, id, snapshot, None))
             }
             Request::OpenTranscript { path, leaf } | Request::OpenExcerpts { path, leaf } => {
-                let (snapshot, source) =
-                    Snapshot::open(&self.0, &path, leaf.as_deref(), None, excerpts)?;
+                let (snapshot, source) = Snapshot::open(
+                    &self.0,
+                    self.2.as_ref(),
+                    &path,
+                    leaf.as_deref(),
+                    None,
+                    excerpts,
+                )?;
                 Ok(self.pin(pos, id, snapshot, Some(source)))
             }
             Request::Pieces { document, first } => {
@@ -785,6 +918,106 @@ mod tests {
         let mut views = Windows::new(wire::HostRole::Files);
         call(&mut views, 1, 0, Request::OpenWindow).unwrap();
         (dir, views)
+    }
+
+    #[cfg(any(target_os = "linux", feature = "macos-local"))]
+    fn budgeted(pool: u64) -> (tempfile::TempDir, Windows<()>, Budget) {
+        let (dir, _) = fixture();
+        let budget = Budget::new(1, pool, 0, 0, 0).unwrap();
+        let mut views = Windows::with_budget(wire::HostRole::Local, budget.clone());
+        call(&mut views, 1, 0, Request::OpenWindow).unwrap();
+        (dir, views, budget)
+    }
+
+    #[cfg(any(target_os = "linux", feature = "macos-local"))]
+    #[test]
+    fn shared_snapshots_and_catalogs_are_charged_once_until_the_last_view_releases() {
+        let (dir, mut views, budget) = budgeted(1 << 20);
+        let a = source(dir.path(), "a.jsonl", LINEAR);
+        let b = source(dir.path(), "b.jsonl", LINEAR);
+        call(&mut views, 2, 0, open(&a, None)).unwrap();
+        let text = budget.used();
+        // The transient reservation is trimmed to the retained snapshot.
+        assert!(text > 0 && text < scratch(LINEAR.len(), true));
+        // Same bytes under another name share the first window's snapshot.
+        call(&mut views, 3, 1, open(&b, None)).unwrap();
+        assert_eq!(budget.used(), text);
+        call(&mut views, 4, 0, Request::CloseTranscript { document: 2 }).unwrap();
+        assert_eq!(budget.used(), text);
+
+        call(&mut views, 5, 0, Request::ListBranches { path: a.clone() }).unwrap();
+        let listed = budget.used();
+        assert!(listed > text);
+        call(&mut views, 6, 1, Request::ListBranches { path: a }).unwrap();
+        assert_eq!(budget.used(), listed);
+        call(&mut views, 7, 0, Request::CloseWindow { window: 1 }).unwrap();
+        assert_eq!(budget.used(), listed - text);
+        call(&mut views, 8, 0, Request::CloseBranches { catalog: 5 }).unwrap();
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[cfg(any(target_os = "linux", feature = "macos-local"))]
+    #[test]
+    fn replacement_returns_the_old_charge() {
+        let (dir, mut views, budget) = budgeted(1 << 20);
+        let a = source(dir.path(), "a.jsonl", LINEAR);
+        let c = source(dir.path(), "c.jsonl", &LINEAR.replace("two", "twenty"));
+        let (_, mut alone, expected) = budgeted(1 << 20);
+        call(&mut alone, 2, 0, open(&c, None)).unwrap();
+        call(&mut views, 2, 0, open(&a, None)).unwrap();
+        assert_ne!(budget.used(), expected.used());
+        call(&mut views, 3, 0, open(&c, None)).unwrap();
+        assert_eq!(budget.used(), expected.used());
+        call(&mut views, 4, 0, Request::CloseTranscript { document: 3 }).unwrap();
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[cfg(any(target_os = "linux", feature = "macos-local"))]
+    #[test]
+    fn refused_cold_opens_keep_pins_and_cached_reuse() {
+        let (dir, mut views, budget) = budgeted(scratch(LINEAR.len(), true));
+        let a = source(dir.path(), "a.jsonl", LINEAR);
+        let c = source(dir.path(), "c.jsonl", &LINEAR.replace("two", "six"));
+        let big = source(
+            dir.path(),
+            "big.jsonl",
+            &LINEAR.replace("two", &"x".repeat(4096)),
+        );
+        call(&mut views, 2, 0, open(&a, None)).unwrap();
+        let held = budget.used();
+        assert!(matches!(
+            call(&mut views, 3, 1, open(&big, None)),
+            Err(Fault::MemoryPressure)
+        ));
+        // The retained snapshot leaves too little room for another cold read.
+        assert!(matches!(
+            call(&mut views, 4, 0, open(&c, None)),
+            Err(Fault::MemoryPressure)
+        ));
+        assert!(matches!(
+            call(&mut views, 5, 1, Request::ListBranches { path: big }),
+            Err(Fault::MemoryPressure)
+        ));
+        assert_eq!(budget.used(), held);
+        assert!(matches!(
+            call(&mut views, 6, 0, page(2)),
+            Ok(Reply::Preview { text, .. }) if text == "onetwo"
+        ));
+        // An unchanged pinned file needs no new reservation.
+        call(&mut views, 7, 1, open(&a, None)).unwrap();
+        assert_eq!(budget.used(), held);
+        assert!(matches!(
+            call(&mut views, 8, 1, page(7)),
+            Ok(Reply::Preview { text, .. }) if text == "onetwo"
+        ));
+        call(&mut views, 9, 0, Request::CloseTranscript { document: 2 }).unwrap();
+        call(&mut views, 10, 1, Request::CloseTranscript { document: 7 }).unwrap();
+        assert_eq!(budget.used(), 0);
+        call(&mut views, 11, 0, open(&c, None)).unwrap();
+        assert!(matches!(
+            call(&mut views, 12, 0, page(11)),
+            Ok(Reply::Preview { text, .. }) if text == "onesix"
+        ));
     }
 
     #[test]

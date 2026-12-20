@@ -160,7 +160,8 @@ impl Target {
                             let transfer =
                                 worker.forward(&input.text, &started, Some(&mut history), |bytes| {
                                     input.verify()?;
-                                    input.job.attempt(bytes)
+                                    input.job.attempt(bytes)?;
+                                    Ok(Some(input.job.as_ref()))
                                 });
                             #[cfg(target_os = "linux")]
                             if input.job.draft != 0 {

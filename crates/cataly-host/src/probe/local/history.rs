@@ -68,15 +68,19 @@ impl<'a> Source<'a> {
 
     /// Only the selected projection can be shared. Check the entire digest
     /// under the same lock and path checks as a cold read before using it.
-    pub(crate) fn read<T>(
+    /// A miss calls `admit` with the locked file size before any byte is
+    /// buffered; its refusal is returned as is and nothing is read.
+    pub(crate) fn read<G, T>(
         path: &Path,
         leaf: Option<&'a str>,
         candidate: impl FnOnce(&Stat) -> Option<([u8; 32], T)>,
-        load: impl FnOnce(Self) -> std::result::Result<T, Fault>,
+        admit: impl FnOnce(usize) -> std::result::Result<G, Fault>,
+        load: impl FnOnce(Self, G) -> std::result::Result<T, Fault>,
     ) -> std::result::Result<(T, Stat), Fault> {
-        enum Content<T> {
+        enum Content<G, T> {
             Shared(T),
-            Raw(Vec<u8>),
+            Raw(Vec<u8>, G),
+            Refused(Fault),
         }
         Self::validate(path, leaf)?;
         let (content, version) = storage::read_input(path, MAX_SOURCE, |mut input| {
@@ -85,17 +89,26 @@ impl<'a> Source<'a> {
             {
                 return Ok(Content::Shared(cached));
             }
-            input.bytes().map(Content::Raw)
+            // The size was checked against MAX_SOURCE, so it fits a usize.
+            let size = usize::try_from(input.version.st_size).unwrap_or(usize::MAX);
+            match admit(size) {
+                Ok(guard) => input.bytes().map(|bytes| Content::Raw(bytes, guard)),
+                Err(fault) => Ok(Content::Refused(fault)),
+            }
         })
         .map_err(Self::read_fault)?;
         let view = match content {
             Content::Shared(cached) => cached,
-            Content::Raw(bytes) => load(Self {
-                digest: review_digest(&bytes),
-                bytes,
-                leaf,
-                catalogued: None,
-            })?,
+            Content::Raw(bytes, guard) => load(
+                Self {
+                    digest: review_digest(&bytes),
+                    bytes,
+                    leaf,
+                    catalogued: None,
+                },
+                guard,
+            )?,
+            Content::Refused(fault) => return Err(fault),
         };
         Ok((view, version))
     }
@@ -453,7 +466,14 @@ mod tests {
     const BUNDLE: &str = "번들\r\n본문";
 
     fn transcript(path: &Path, leaf: Option<&str>) -> std::result::Result<Transcript, Fault> {
-        Source::read(path, leaf, |_| None, Source::parse).map(|(text, _)| text)
+        Source::read(
+            path,
+            leaf,
+            |_| None,
+            |_| Ok(()),
+            |source, ()| source.parse(),
+        )
+        .map(|(text, _)| text)
     }
 
     fn lines() -> Vec<String> {
@@ -505,7 +525,8 @@ mod tests {
             source.path(),
             None,
             |_| Some((previous, String::from("stale answer"))),
-            |current| Ok(current.parse()?.blocks.pop().unwrap().text),
+            |_| Ok(()),
+            |current, ()| Ok(current.parse()?.blocks.pop().unwrap().text),
         )
         .unwrap();
         assert_eq!(got, "검토\r\n완료");

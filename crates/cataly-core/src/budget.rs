@@ -28,6 +28,39 @@ pub struct Lease {
     extra: u64,
 }
 
+/// Bytes drawn from the shared extra pool with no job slot, floor or per-job cap.
+/// Dropping it returns the full current charge.
+pub struct Charge {
+    budget: Budget,
+    bytes: u64,
+}
+
+impl Inner {
+    /// Moves one holder's extra from `old` to `new` if the pool allows it.
+    /// A poisoned lock refuses all changes.
+    fn swap(&self, old: u64, new: u64) -> bool {
+        let Ok(mut s) = self.state.lock() else {
+            return false;
+        };
+        let Some(others) = s.extra.checked_sub(old) else {
+            return false;
+        };
+        match others.checked_add(new) {
+            Some(total) if total <= self.pool => {
+                s.extra = total;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn release(&self, bytes: u64) {
+        // Releasing only shrinks counters; admission still refuses on poison.
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.extra = s.extra.saturating_sub(bytes);
+    }
+}
+
 impl Budget {
     pub fn new(
         max_jobs: usize,
@@ -67,6 +100,14 @@ impl Budget {
         })
     }
 
+    /// Charges `bytes` against the shared extra pool, never a job floor or control.
+    pub fn reserve(&self, bytes: u64) -> Option<Charge> {
+        self.inner.swap(0, bytes).then(|| Charge {
+            budget: self.clone(),
+            bytes,
+        })
+    }
+
     /// Live floors plus extra; excludes protected control.
     pub fn used(&self) -> u64 {
         let s = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -86,24 +127,20 @@ impl Lease {
             return false;
         }
         let want = target - inner.floor;
-        let Ok(mut s) = inner.state.lock() else {
+        if !inner.swap(self.extra, want) {
             return false;
-        };
-        let Some(others) = s.extra.checked_sub(self.extra) else {
-            return false;
-        };
-        match others.checked_add(want) {
-            Some(total) if total <= inner.pool => {
-                s.extra = total;
-                self.extra = want;
-                true
-            }
-            _ => false,
         }
+        self.extra = want;
+        true
     }
 
     pub fn bytes(&self) -> u64 {
         self.budget.inner.floor + self.extra
+    }
+
+    /// A separate pool charge. It may outlive this lease and never counts toward its cap.
+    pub fn reserve_extra(&self, bytes: u64) -> Option<Charge> {
+        self.budget.reserve(bytes)
     }
 }
 
@@ -118,6 +155,27 @@ impl Drop for Lease {
             .unwrap_or_else(|e| e.into_inner());
         s.live = s.live.saturating_sub(1);
         s.extra = s.extra.saturating_sub(self.extra);
+    }
+}
+
+impl Charge {
+    /// Sets the exact charge. On failure it is unchanged.
+    pub fn resize(&mut self, bytes: u64) -> bool {
+        if !self.budget.inner.swap(self.bytes, bytes) {
+            return false;
+        }
+        self.bytes = bytes;
+        true
+    }
+
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+}
+
+impl Drop for Charge {
+    fn drop(&mut self) {
+        self.budget.inner.release(self.bytes);
     }
 }
 
@@ -164,6 +222,34 @@ mod tests {
         for h in hs {
             h.join().unwrap();
         }
+        assert_eq!(b.used(), 0);
+    }
+
+    #[test]
+    fn charges_share_only_the_extra_pool() {
+        // Pool is 100 - 20 control - 2 * 10 floors = 60.
+        let b = Budget::new(2, 100, 20, 10, 50).unwrap();
+        let mut c = b.reserve(40).unwrap();
+        assert!(b.reserve(21).is_none());
+        let lease = b.enter().unwrap();
+        let mut extra = lease.reserve_extra(20).unwrap();
+        assert_eq!(b.used(), 70);
+        assert!(!c.resize(41));
+        assert_eq!(c.bytes(), 40);
+        assert!(c.resize(10));
+        assert!(extra.resize(50));
+        assert!(b.reserve(1).is_none());
+        // Floors stay admissible while the pool is exhausted.
+        let other = b.enter().unwrap();
+        assert_eq!(b.used(), 80);
+        drop((lease, other));
+        assert_eq!(b.used(), 60);
+        drop(extra);
+        assert_eq!(b.used(), 10);
+        drop(c);
+        assert_eq!(b.used(), 0);
+        assert!(b.reserve(60).is_some());
+        assert!(b.reserve(u64::MAX).is_none());
         assert_eq!(b.used(), 0);
     }
 

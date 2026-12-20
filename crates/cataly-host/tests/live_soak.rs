@@ -24,8 +24,12 @@ use std::process::{Child, Command};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[path = "live_soak/lifecycle.rs"]
+mod lifecycle;
 #[path = "support/openai_loopback.rs"]
 mod openai_loopback;
+#[path = "live_soak/saturation.rs"]
+mod saturation;
 use openai_loopback::{MODEL, Sse, read_post};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -1859,7 +1863,12 @@ fn live_successful_http_status_cannot_mask_a_payment_error() {
 
 // Waits for the single approved POST and reads all of it, without answering.
 fn pending_post(live: &mut Live, offer: &Offer, response: &Response<'_>) -> TcpStream {
-    let deadline = Instant::now() + Duration::from_secs(150);
+    let mut stream = pending_stream(live, Instant::now() + Duration::from_secs(150));
+    receive_post(&mut stream, &offer.prompt, response);
+    stream
+}
+
+fn pending_stream(live: &mut Live, deadline: Instant) -> TcpStream {
     loop {
         let mut fds = [
             PollFd::new(&live.listener, PollFlags::IN),
@@ -1873,9 +1882,7 @@ fn pending_post(live: &mut Live, offer: &Offer, response: &Response<'_>) -> TcpS
             "approved POST never arrived"
         );
         if !fds[0].revents().is_empty() {
-            let (mut stream, _) = live.listener.accept().unwrap();
-            receive_post(&mut stream, &offer.prompt, response);
-            return stream;
+            return live.listener.accept().unwrap().0;
         }
         read_session_change(&mut live.hints).unwrap();
         let Reply::Turns(turns) = call(&mut live.client, Request::WatchTurns) else {
@@ -1906,11 +1913,24 @@ fn await_turn<T>(
     session: &str,
     mut at_checkpoint: impl FnMut(&mut Connection, TurnInfo) -> Option<T>,
 ) -> T {
+    await_turns(client, hints, listener, |client, turns| {
+        at_checkpoint(client, only_turn(Reply::Turns(turns), session))
+    })
+}
+
+fn await_turns<T>(
+    client: &mut Connection,
+    hints: &mut UnixStream,
+    listener: &TcpListener,
+    mut at_checkpoint: impl FnMut(&mut Connection, Vec<TurnInfo>) -> Option<T>,
+) -> T {
     let deadline = Instant::now() + TIMEOUT;
     loop {
         no_post(listener);
-        let turn = only_turn(call(client, Request::WatchTurns), session);
-        if let Some(value) = at_checkpoint(client, turn) {
+        let Reply::Turns(turns) = call(client, Request::WatchTurns) else {
+            panic!("missing turn snapshot")
+        };
+        if let Some(value) = at_checkpoint(client, turns) {
             return value;
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -1945,9 +1965,13 @@ fn assert_turn_text(client: &mut Connection, turn: &TurnInfo, expected: &str) {
 }
 
 fn partial_response(live: &mut Live, offer: &Offer, text: &str) -> (TcpStream, TurnInfo) {
+    partial_turn(live, offer, &Response::new(0, text))
+}
+
+fn partial_turn(live: &mut Live, offer: &Offer, response: &Response<'_>) -> (TcpStream, TurnInfo) {
     live.approve_once(offer);
-    let response = Response::new(0, text);
-    let mut upstream = pending_post(live, offer, &response);
+    let text = response.text;
+    let mut upstream = pending_post(live, offer, response);
     // Keep the connection open and withhold the finish event and [DONE].
     response
         .sse

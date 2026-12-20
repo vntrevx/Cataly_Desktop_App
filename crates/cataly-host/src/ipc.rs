@@ -211,15 +211,21 @@ pub(crate) fn serve_requests(
     channel: &UnixStream,
     dispatch: impl FnMut(Request, u64) -> Result<Reply, Fault>,
 ) -> io::Result<()> {
-    serve_from(channel, 1, dispatch)
+    serve_from(channel, 1, || Ok(true), dispatch)
 }
 
+/// The controller may retire an unresponsive peer between frames only.
+/// Once a frame starts, its own absolute deadline and error semantics apply.
 pub(crate) fn serve_from(
     channel: &UnixStream,
     first: u64,
+    mut connected: impl FnMut() -> io::Result<bool>,
     mut dispatch: impl FnMut(Request, u64) -> Result<Reply, Fault>,
 ) -> io::Result<()> {
     for id in first..=u64::MAX {
+        if !connected()? {
+            break;
+        }
         let mut frame = wire::Deadline::idle(channel, Duration::from_secs(5));
         let request = match wire::receive(&mut frame, id) {
             Ok(r) => r,

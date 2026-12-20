@@ -133,10 +133,12 @@ impl Decision {
         job.policy.verify()?;
         let session = &job.session;
         let expires = self.offer.expires;
-        if self.offer.session != *session
-            || input != self.offer.phrase
-            || Instant::now() >= expires
-            || !review::still_connected(channel)
+        if !super::accepts_offer(
+            (&self.offer.session, &self.offer.phrase),
+            (session, input),
+            expires,
+            Instant::now(),
+        ) || !review::still_connected(channel)
         {
             return Err(Fault::Denied);
         }

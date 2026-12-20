@@ -39,6 +39,19 @@ impl<'a> Document<&'a str> {
         Self::from_blocks(blocks.iter().copied())
     }
 }
+impl Document<String> {
+    /// Heap bytes owned: the block index and every block buffer's capacity.
+    pub fn heap_bytes(&self) -> usize {
+        let index = match &self.blocks {
+            Blocks::One(_) => 0,
+            Blocks::Many(index) => index.capacity() * std::mem::size_of::<(u64, String)>(),
+        };
+        self.blocks
+            .iter()
+            .fold(index, |sum, (_, block)| sum + block.capacity())
+    }
+}
+
 impl<B: AsRef<str>> Document<B> {
     pub fn from_blocks(blocks: impl ExactSizeIterator<Item = B>) -> Option<Self> {
         let mut index = Vec::with_capacity(blocks.len());

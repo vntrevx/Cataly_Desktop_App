@@ -306,11 +306,15 @@ impl Offer {
     }
 
     fn decide(&self, session: &str, input: &str, sha256: [u8; 32]) -> Result<(), Fault> {
-        if self.plan.session != session
-            || self.phrase != input
-            || self.plan.sha256 != sha256
-            || self.expired(Instant::now())
-        {
+        if !cataly_core::turn::accepts_offer(
+            (
+                (self.plan.session.as_str(), &self.plan.sha256),
+                &self.phrase,
+            ),
+            ((session, &sha256), input),
+            self.plan.expires,
+            Instant::now(),
+        ) {
             return Err(Fault::Denied);
         }
         Ok(())

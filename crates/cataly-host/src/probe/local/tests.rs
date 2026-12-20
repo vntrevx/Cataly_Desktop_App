@@ -178,7 +178,7 @@ async fn rejects_redirect_before_exposing_location_to_worker() {
     };
     let hold = transport::Hold::default();
     let (result, ()) = tokio::join!(
-        transport::forward(&hold, &mut client, addr.port(), b"{}", |_| Ok(())),
+        transport::forward(&hold, &mut client, addr.port(), b"{}", |_| Ok(None)),
         server
     );
     assert!(result.is_err());
