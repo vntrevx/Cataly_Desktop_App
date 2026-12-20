@@ -33,6 +33,8 @@ cargo test --frozen -p cataly-core -p cataly-protocol -p cataly-host --tests
 
 패키지 간 의존성 규칙은 `python3 scripts/check-boundaries.py`로 별도 검사합니다.
 
+Linux에서는 GTK 개발 패키지와 잠금 파일의 의존성을 준비한 뒤 `./scripts/check-linux.sh`로 PR과 같은 오프라인 검사를 실행할 수 있습니다. 호스트와 데스크톱을 따로 빌드하고 파일 검토·복구 예제와 회귀 검사를 실행합니다. 이 검사는 AI 계정이나 OMP를 사용하지 않습니다.
+
 `offline_review`는 임시 폴더에서 한글과 CRLF가 포함된 파일의 기준선을 잡고, 변경분과 수정 요청에 들어갈 원문을 따로 확인합니다. 링크 접근을 거절하고, 파일을 다시 바꾸면 검토 자료가 `Changed`로 거절되는지 확인합니다. `offline_recovery`는 임시 영수증으로 미결 상태와 파일별 반영 결과를 읽습니다. 두 예제 모두 종료할 때 임시 폴더를 제거하며 개인 프로젝트를 수정하지 않습니다.
 
 ### Mac 백엔드 패키지
@@ -189,6 +191,8 @@ fn open(host: &Path, project: String) -> io::Result<Reply> {
 - 이 구분은 화면에서 호스트까지의 단일 요청에만 해당합니다. `Ok(Reply::Error(...))`는 호스트가 반환한 응답입니다. 모델 전송·파일 적용·영수증 저장 여부는 별도로 확인하고, 이전 승인이나 결과가 불명확한 요청을 자동으로 다시 보내지 마세요.
 - `files`는 파일 검토, `engine`은 단발 진단, `sessions`는 세션 관리, `workspace`는 파일 검토와 세션 관리를 담당합니다. `local`과 `local-history`만 로컬 모델 요청을 지원합니다. 별도 승인 후 파일 반영은 Linux에서만, 원문 보관은 Linux의 `local-history`에서만 가능합니다.
 - `HostLaunch`가 익명 소켓을 연결합니다. 공개 포트나 별도 데몬은 없습니다. `hints: true`라면 `WatchSessions` 또는 `WatchTurns`로 처음부터 구독하세요. 보조 소켓에서 `read_session_change`를 한 번 읽은 뒤 해당 구독 요청으로 최신 상태를 다시 받습니다. 알림 자체는 완료 증거가 아닙니다.
+- `Local`·`LocalHistory`에서 변경 알림을 구독한 클라이언트는 화면을 그리지 않을 때도 알림을 읽고 다시 조회하세요. 실행 중 5초간 요청이 없으면 새 출력이 없어도 호스트가 알림을 보냅니다. 이후 10초 동안 요청이 없고 작업이 아직 진행 중이면 호스트가 연결을 끊고 기존 단절 절차를 적용합니다. 실행 중인 작업이 없으면 주기적인 확인도 없습니다.
+- Linux `LocalHistory`에서 마지막 창의 `DetachTurns`가 `Detached`로 확인되면 제어·예비 소켓을 닫고 추가 요청을 보내지 마세요. 지정한 검토·저장 대화·이어쓰기의 이미 도착 중인 응답만 기존 기한까지 받습니다. 새로운 모델 요청은 보내지 않습니다. `Detached`는 응답 완료나 저장 성공을 뜻하지 않으므로 이후 영수증을 확인하세요.
 - `Local`에서 `standby: true`로 받은 예비 소켓은 정상 연결 후 제어선을 잃었을 때만 한 번 `Connection::resume`에 넘기세요. 기존 작업 조회·중지만 가능합니다. 최초 연결 실패나 중단된 명령을 재시도하는 수단이 아닙니다.
 - 기존 v2 클라이언트의 직접 실행 방식은 유지됩니다. 새 클라이언트는 호환되지 않는 호스트에 요청을 다시 보내지 않습니다. `Reply::Error`는 처리 결과이고, 통신 오류가 나면 그 연결은 끝납니다. 결과가 불명확한 작업은 영수증부터 확인하세요.
 
@@ -276,6 +280,8 @@ cataly status stats --json   | "$host" inspect-hub stats
 
 기본 동시 작업 상한은 4개입니다. `--local`에 `--jobs 8`처럼 상한을 지정할 수 있습니다(1~32). 완료 후 지우지 않은 작업도 자리를 차지합니다. 상한을 높여도 메모리가 부족하면 새 작업을 거절합니다. `SetCapacity`는 작업을 열기 전에만 허용합니다. `Resources`의 예약량은 호스트가 작업을 받기 위해 배정한 예산이며 OMP·OS의 실제 메모리 사용량이나 강제 상한이 아닙니다.
 
+`Local`·`LocalHistory`의 `Resources.reserved`에는 열어 둔 대화 기록·분기 목록과 큰 응답의 조립 공간도 포함됩니다. 여러 창에서 공유하는 같은 원문은 한 번만 계산합니다. 여유가 부족해 `MemoryPressure`로 열기가 거절되면 기존 문서는 유지됩니다. 필요 없는 문서·목록을 `CloseTranscript`·`CloseBranches`로 닫으면 마지막 창에서 해제할 때 예약이 반환됩니다.
+
 새 로컬 대화와 검토는 한 번에 최대 4개씩 OMP를 시작합니다. 준비가 끝난 세션은 다음 작업의 시작을 막지 않습니다. 시작 대기도 기존 승인 기한 30초에 포함됩니다. 대기 중 중지하거나 승인이 만료되면 자동으로 보내지 않습니다.
 
 ### 로컬 모델과 여러 번 대화하기 (Linux, 터미널)
@@ -350,9 +356,11 @@ CATALY_OMP=/absolute/omp CATALY_SANDLOCK=/absolute/sandlock CATALY_LIVE_CYCLES=2
   cargo test --frozen --release -p cataly-host --test live_soak -- --ignored --nocapture
 ```
 
+`./scripts/check-linux.sh --live /absolute/omp /absolute/sandlock`은 신뢰하는 실행 파일로 로컬 연동·장애 복구·다중 세션·유휴 자원 검사를 실행합니다. 링크가 아닌 절대 경로를 사용하세요. `CATALY_SESSION_COUNT`로 동시에 응답을 받는 세션 수를 지정합니다(기본 2, 최대 32). 각 세션은 독립된 OMP 프로세스를 사용하므로 메모리 여유를 확인하세요. 이 검사는 CI에서 실행하지 않습니다.
+
 ### 스트리밍 중 선택한 범위 유지 (Linux IPC)
 
-`WatchTurns`에서 받은 `session`과 `version`으로 `PinTurn`을 요청하면 그 창에서 선택한 끝 위치가 고정됩니다. `TurnPin` 응답의 `pin`과 `bytes`를 `TextSource::TurnPin`에 그대로 넣어 읽거나 검색하세요. 이후 덧붙인 내용은 포함되지 않습니다. 창마다 하나만 유지하며 새 선택, 응답 확정·교체, 작업 제거, 권한 철회 또는 연결 교체 후에는 이전 선택으로 읽을 수 없습니다.
+`WatchTurns`에서 받은 `session`과 `version`으로 `PinTurn`을 요청하면 그 창에서 선택한 끝 위치가 고정됩니다. `TurnPin` 응답의 `pin`과 `bytes`를 `TextSource::TurnPin`에 그대로 넣어 읽거나 검색하세요. 이후 덧붙인 내용은 포함되지 않습니다. 최종 응답에서 고정한 끝까지 원문이 그대로라면 이전 선택으로도 복사할 수 있습니다. 그 앞의 내용이 달라졌거나 응답이 미확정으로 끝나면 다시 선택하세요. 창마다 하나만 유지하며 새 선택, 작업 제거, 권한 철회 또는 연결 교체 후에는 이전 선택으로 읽을 수 없습니다.
 
 - `Draft`는 수신 중인 내용, `Confirmed`는 확인한 응답, `Unconfirmed`는 결과 미확인입니다. `MissingTail`의 `from`은 보관하지 못한 첫 조각의 시작 위치(UTF-8 바이트)이며 그 뒤 원문은 알 수 없습니다.
 - `partial_copy`는 기본적으로 `false`로 보내세요. 미확정·부분 응답은 사용자가 남은 부분만 복사하기로 선택한 경우에만 `true`로 지정합니다. 선택 범위는 실행·파일 반영 권한이 아닙니다. 기존 `TextSource::Turn`의 전체 복사는 확정된 응답에만 허용됩니다.

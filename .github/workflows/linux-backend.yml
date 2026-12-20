@@ -1,0 +1,55 @@
+name: Linux backend
+
+on:
+  pull_request:
+  push:
+    branches: [verify/native-backend]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-backend-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  linux:
+    if: github.repository == 'vntrevx/Cataly_Desktop_App' && !github.event.repository.private
+    name: Linux (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      # The only network steps: distribution packages and locked crates.
+      - name: Install system prerequisites
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            libgtk-4-dev pkg-config python3 shellcheck iproute2 util-linux
+          pkg-config --atleast-version=4.10 gtk4
+      - name: Fetch locked dependencies for the native toolchain
+        run: |
+          rustup component add rustfmt clippy
+          rustc -vV
+          cargo -vV
+          cargo fmt --version
+          cargo clippy --version
+          cargo fetch --locked --target "$(rustc -vV | awk '/^host:/ { print $2 }')"
+      - name: Lint the gate script
+        run: |
+          sh -n scripts/check-linux.sh
+          shellcheck scripts/check-linux.sh
+      - name: Run the gate with loopback only
+        run: |
+          set -eu
+          # A fresh network namespace has no route out. The gate then runs as
+          # the runner account again, without capabilities or the job's env.
+          sudo unshare --net -- /bin/sh -euc '
+            ip link set lo up
+            exec setpriv --reuid="$1" --regid="$2" --init-groups --inh-caps=-all \
+              /usr/bin/env -i HOME="$3" PATH="$4" CARGO_HOME="$5" RUSTUP_HOME="$6" \
+              LANG=C.UTF-8 CI=true CARGO_NET_OFFLINE=true ./scripts/check-linux.sh </dev/null
+          ' sh "$(id -u)" "$(id -g)" "$HOME" "$PATH" \
+            "${CARGO_HOME:-$HOME/.cargo}" "${RUSTUP_HOME:-$HOME/.rustup}"
