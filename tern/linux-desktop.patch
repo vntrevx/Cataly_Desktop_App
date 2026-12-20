@@ -1,0 +1,68 @@
+--- a/lib/platform/src/linux/mod.rs
++++ b/lib/platform/src/linux/mod.rs
+@@ -69,6 +69,16 @@
+ pub use wayland::on_presentation_error;
+ 
+ use crate::{App, HostError, WindowOptions};
++
++// Only window attribution changes. Keep the runtime identity used by the
++// secret store, web views and system integration intact.
++fn window_app_id(id: &str) -> &str {
++	if id == "so.stencil.tern" && std::env::var_os("CATALY_DESKTOP").is_some_and(|v| v == "1") {
++		"io.github.vntrevx.Cataly"
++	} else {
++		id
++	}
++}
+ 
+ /// The display server the process's windows are on.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+--- a/lib/platform/src/linux/wayland/toplevel.rs
++++ b/lib/platform/src/linux/wayland/toplevel.rs
+@@ -179,8 +179,11 @@
+ 		let xdg = globals.wm_base.get_xdg_surface(surface, &wl.qh, id);
+ 		let toplevel = xdg.get_toplevel(&wl.qh, id);
+ 		toplevel.set_title(self.title.borrow().clone());
+-		toplevel.set_app_id(app_identity().id.clone());
+-		if let (Some(manager), Some(icon)) = (&globals.icons, wl.toplevel_icon()) {
++		let app = app_identity();
++		let desktop_id = super::super::window_app_id(&app.id);
++		toplevel.set_app_id(desktop_id.to_owned());
++		if desktop_id == app.id && let (Some(manager), Some(icon)) = (&globals.icons, wl.toplevel_icon())
++		{
+ 			manager.set_icon(&toplevel, Some(icon));
+ 		}
+ 		match self.fixed.get() {
+@@ -1218,7 +1221,7 @@
+ 			token.set_serial(wl.seat.serial.get(), seat);
+ 			token.set_surface(&focused.surface);
+ 		}
+-		token.set_app_id(app_identity().id.clone());
++		token.set_app_id(super::super::window_app_id(&app_identity().id).to_owned());
+ 		token.commit();
+ 	}
+ 
+--- a/lib/platform/src/linux/x11/toplevel.rs
++++ b/lib/platform/src/linux/x11/toplevel.rs
+@@ -214,7 +214,7 @@
+ 		}
+ 		let atoms = &x.atoms;
+ 		let app = app_identity();
+-		let class = format!("{0}\0{0}\0", app.id);
++		let class = format!("{0}\0{0}\0", super::super::window_app_id(&app.id));
+ 		let _ = xcb.change_property8(
+ 			PropMode::REPLACE,
+ 			window,
+@@ -1176,7 +1176,11 @@
+ /// The app's icon as `_NET_WM_ICON` data: each square PNG render up to
+ /// [`ICON_MAX`] as its width, height and non-premultiplied ARGB pixels.
+ fn icon() -> Option<Vec<u32>> {
+-	let art = app_identity().icon?;
++	let app = app_identity();
++	if super::super::window_app_id(&app.id) != app.id {
++		return None; // Use the launcher icon, not the terminal's embedded art.
++	}
++	let art = app.icon?;
+ 	let mut data = Vec::new();
+ 	for &(px, png) in art.png.iter().filter(|&&(px, _)| px <= ICON_MAX) {
+ 		let Ok(image) =

@@ -31,6 +31,20 @@ Git, `patch`, Rust, Tern의 [빌드 환경](https://github.com/stencil-hq/tern#r
 
 창을 닫아도 진행 중인 에이전트는 전용 Tern 데몬에 남을 수 있습니다. 작업을 끝내려면 대화에서 먼저 중지하세요. 로그인 셸에서 `tern`이 다른 설치본을 가리키면 Cataly 터미널에서 `"$TERN_EXE" ls`로 번들 버전을 지정하세요.
 
+### Linux 바탕화면과 앱 메뉴에 설치
+
+터미널을 열지 않고 사용하려면 위 개발용 실행 경로 대신 아래 명령으로 한 번 설치하세요. 저장소의 `target`을 정리해도 설치한 앱은 남습니다.
+
+```sh
+mkdir -p "$HOME/.local/share"
+./scripts/build-tern.sh "$HOME/.local/share/cataly-desktop"
+./scripts/register-tern-linux.sh
+```
+
+바탕화면의 **Cataly** 아이콘을 두 번 클릭하거나 앱 메뉴에서 `Cataly`를 검색하세요. GNOME이 실행 허용을 요구하면 새 아이콘을 오른쪽 클릭해 **실행 허용**을 선택하세요. 터미널에서는 `~/.local/bin/cataly-desktop`으로도 실행할 수 있습니다. 별도의 `cataly` 명령과 개인 Tern은 변경하지 않습니다.
+
+새 세션은 기본적으로 설치 스크립트가 있는 Cataly 저장소에서 시작합니다. 저장소를 옮기거나 삭제했다면 홈 폴더에서 시작합니다. 설치본은 전용 설정 폴더 `${XDG_CONFIG_HOME:-$HOME/.config}/io.github.vntrevx.Cataly`를 사용합니다. 개발용 창과 세션을 공유하지 않으며, 설치 시 기존 파일을 덮어쓰지 않습니다.
+
 ## 저장소 구조
 
 | 경로 | 역할 |

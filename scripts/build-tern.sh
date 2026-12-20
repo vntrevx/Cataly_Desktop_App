@@ -37,6 +37,7 @@ git -C "$upstream/tern" archive HEAD --output="$work/source.tar"
 tar -xf "$work/source.tar" -C "$work"
 (cd "$work" && patch -f -F0 -p1 < "$root/tern/window-controls.patch" &&
     patch -f -F0 -p1 < "$root/tern/omp-offer.patch" &&
+    patch -f -F0 -p1 < "$root/tern/linux-desktop.patch" &&
     cargo build --locked --profile "$profile" --target-dir "$upstream/tern/target" \
         -p tern --bin tern --no-default-features --features workplane,devtools)
 rm -rf -- "$work"
