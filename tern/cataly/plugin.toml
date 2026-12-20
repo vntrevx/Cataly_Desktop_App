@@ -1,12 +1,12 @@
 schema = 1
 id = "cataly"
 name = "Cataly"
-version = "0.1.0"
+version = "0.2.0"
 description = "이 컴퓨터에서 진행 중인 작업과 에이전트를 한눈에 봅니다."
 icon = "layers"
 window = "window.luau"
 
 [ui.main]
 entry = "ui.luau"
-styles = ["halo.css", "picker.css"]
-modules = ["canvas.luau", "symbols.luau", "picker_ui.luau"]
+styles = ["halo.css", "picker.css", "results.css", "panels.css"]
+modules = ["canvas.luau", "symbols.luau", "picker_ui.luau", "results.luau", "panels.luau", "composer.luau"]

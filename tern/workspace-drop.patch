@@ -1,0 +1,217 @@
+--- a/app/tern/src/plugins/window.rs
++++ b/app/tern/src/plugins/window.rs
+@@ -198,6 +198,9 @@
+ 	at:     Option<Instant>,
+ 	/// A look put off to then (the last was too recent).
+ 	due:    Option<Instant>,
++	/// What this machine's agents in the current session showed at the last
++	/// look while Cataly's workspace was open ([`agent_content`]).
++	content: Option<u64>,
+ }
+ 
+ /// The window's links outside the plugin VMs, kept across reloads.
+@@ -1319,6 +1322,7 @@
+ 	if !listens {
+ 		w.agents.states = None;
+ 		w.agents.due = None;
++		w.agents.content = None;
+ 		return;
+ 	}
+ 	let now = Instant::now();
+@@ -1348,8 +1352,39 @@
+ 		events.extend(changed);
+ 	}
+ 	app.plugins.agents.states = Some(states);
++	// Content that changed with no state change (a child's result on an idle
++	// parent) hints the open workspace to refresh, as does the first look
++	// after it opened that finds agents (a frame may have come in between).
++	if !app.plugins.mounts.workspace_open() {
++		app.plugins.agents.content = None;
++		return;
++	}
++	let (stamp, any) = agent_content(&app.session);
++	let moved = app.plugins.agents.content.map_or(any, |before| before != stamp);
++	app.plugins.agents.content = Some(stamp);
++	if moved {
++		mounts::workspace_activity(app);
++	}
+ }
+ 
++/// A stamp of the TSP frames this machine's agents in the current session
++/// (parked ones too) last applied to their chats, which moves only with their
++/// programs' output, and whether there are any.
++fn agent_content(session: &crate::session::Session) -> (u64, bool) {
++	use std::hash::Hasher as _;
++
++	use super::ops::agents::{AgentScope, agents, chat};
++	use crate::session::hosts;
++	let (mut stamp, mut any) = (std::hash::DefaultHasher::new(), false);
++	for pane in agents(session, AgentScope { all_sessions: false }) {
++		if hosts::host_of(pane.id) == hosts::LOCAL {
++			(pane.id, chat(pane).map(stencil_term::surface::Surface::seq)).hash(&mut stamp);
++			any = true;
++		}
++	}
++	(stamp.finish(), any)
++}
++
+ /// Runs `f` with the runtime out of `app` (re-entered hook paths find no
+ /// plugins), then puts it back: installs the sheets and reads the
+ /// registrations the call made, runs a reload asked meanwhile, and (with
+--- a/app/tern/src/plugins/window/mounts.rs
++++ b/app/tern/src/plugins/window/mounts.rs
+@@ -99,6 +99,13 @@
+ 			.map(|o| &mut o.mount)
+ 	}
+ 
++	/// Whether Cataly's workspace modal is mounted.
++	pub(super) fn workspace_open(&self) -> bool {
++		self.open.iter().any(|o| {
++			o.plugin == "cataly" && o.id == "workspace" && o.target == Target::Window(Slot::Modal)
++		})
++	}
++
+ 	/// Retires every mount: the VMs that wanted them are going.
+ 	pub(super) fn retire_all(&mut self, app: &mut Tern) {
+ 		for o in self.open.drain(..) {
+@@ -361,6 +368,32 @@
+ 		.remove(id)
+ }
+ 
++/// Hints Cataly's open workspace that its agents showed new content
++/// ([`super::agent_states`]): an `activity-changed` event keyed `workspace`
++/// reaches its `event` handler as its bundle's would, one pending at a time.
++pub(super) fn workspace_activity(app: &mut Tern) {
++	let live = &app.plugins.mounts;
++	if !live.workspace_open() {
++		return;
++	}
++	{
++		let mut inbox = live.inbox.borrow_mut();
++		let pending = inbox.iter().any(|item| {
++			matches!(item, Inbound::Event { plugin, id, event }
++				if plugin == "cataly" && id == "workspace" && event.name == "activity-changed")
++		});
++		if pending {
++			return;
++		}
++		inbox.push(Inbound::Event {
++			plugin: "cataly".to_owned(),
++			id:     "workspace".to_owned(),
++			event:  UiEvent::named("workspace", "activity-changed", ""),
++		});
++	}
++	stencil_thread::Wake::Later(app.plugins.host.wake.clone()).wake();
++}
++
+ /// Hands the entries what reached their mounts since the last poll
+ /// ([`super::poll`]): the bundles' events to the `event` handlers, then a
+ /// dismissal, a host leaving the window or a mount that failed to open to the
+--- a/app/tern/src/view/replica/mount.rs
++++ b/app/tern/src/view/replica/mount.rs
+@@ -16,13 +16,13 @@
+ 
+ use serde_json::Value as Json;
+ use stencil_ui::{
+-	Document, NodeId,
++	Document, DropOp, Event, EventKind, NodeId,
+ 	top_layer::{InputTrap, LayerTier},
+ };
+ use tern_plugins::{
+ 	catalog::UiBundle,
+ 	replica::{
+-		Instance, ServiceSink,
++		Instance, ServiceSink, UiEvent,
+ 		slots::{self, Slot},
+ 	},
+ };
+@@ -180,6 +180,9 @@
+ 		for event in instance.drain_service_events() {
+ 			sink(&event);
+ 		}
++		if slot == Slot::Modal && plugin == "cataly" && id == "workspace" {
++			take_file_drops(doc, parent, Rc::clone(&sink));
++		}
+ 		instance.set_service_sink(sink);
+ 		let detached = Rc::clone(&gone);
+ 		doc.on_unmount(parent, move || detached(Gone::Detached));
+@@ -299,6 +302,79 @@
+ 	}
+ }
+ 
++/// The most paths one drop hands the workspace (the Files tree's
++/// multi-open cap).
++const DROP_MAX: usize = 20;
++
++/// Lets the Cataly workspace's composer (`.chat-form` under `parent`) take
++/// files dragged in from other apps: each absolute UTF-8 path goes to the
++/// window entry, one `file-drop` event keyed `workspace` per file, through
++/// `sink` like the bundle's own events. The composer wears `.drop-over`
++/// while the drag is over it. Drags this window started (Files rows, panes,
++/// a bundle's reorder) and drops elsewhere in the mount are refused, so
++/// nothing reaches the panes behind it.
++fn take_file_drops(doc: &mut Document, parent: NodeId, sink: ServiceSink) {
++	/// The composer `ev` is over, when it brings files from outside the
++	/// window.
++	fn form(doc: &Document, parent: NodeId, ev: &Event) -> Option<NodeId> {
++		if ev.kinds.files == 0 || doc.input().drag_out().is_some() {
++			return None;
++		}
++		composer(doc, parent, ev.target)
++	}
++	let over = move |doc: &mut Document, ev: &mut Event| {
++		if ev.kinds.files == 0 {
++			return;
++		}
++		ev.stop();
++		let at = form(doc, parent, ev);
++		let op = at.and_then(|_| {
++			[DropOp::Copy, DropOp::Link].into_iter().find(|&op| ev.allowed.contains(op))
++		});
++		ev.set_drop_operation(op);
++		if let Some(at) = at.filter(|_| op.is_some()) {
++			doc.add_class(at, "drop-over");
++		}
++	};
++	doc.on(parent, EventKind::DragEnter, over);
++	doc.on(parent, EventKind::DragOver, over);
++	doc.on(parent, EventKind::DragLeave, move |doc, ev| {
++		if let Some(at) = composer(doc, parent, ev.target) {
++			doc.remove_class(at, "drop-over");
++		}
++	});
++	doc.on(parent, EventKind::Drop, move |doc, ev| {
++		if ev.kinds.files == 0 {
++			return;
++		}
++		ev.stop();
++		let Some(at) = form(doc, parent, ev) else {
++			return;
++		};
++		ev.prevent();
++		doc.remove_class(at, "drop-over");
++		let Some(data) = ev.data.as_ref() else {
++			return;
++		};
++		for path in data
++			.files
++			.iter()
++			.filter(|p| p.is_absolute())
++			.filter_map(|p| p.to_str())
++			.take(DROP_MAX)
++		{
++			sink(&UiEvent::named("workspace", "file-drop", path));
++		}
++	});
++}
++
++/// The composer (`.chat-form`) at or above `node` inside mount `parent`.
++fn composer(doc: &Document, parent: NodeId, node: NodeId) -> Option<NodeId> {
++	doc.inclusive_ancestors(node)
++		.take_while(|&n| n != parent)
++		.find(|&n| doc.has_class(n, "chat-form"))
++}
++
+ /// How the window draws text in a leaf.
+ fn look(session: &Session) -> TextLook {
+ 	TextLook {

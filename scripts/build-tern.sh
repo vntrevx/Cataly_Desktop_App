@@ -38,6 +38,7 @@ tar -xf "$work/source.tar" -C "$work"
 (cd "$work" && patch -f -F0 -p1 < "$root/tern/window-controls.patch" &&
     patch -f -F0 -p1 < "$root/tern/omp-offer.patch" &&
     patch -f -F0 -p1 < "$root/tern/linux-desktop.patch" &&
+    patch -f -F0 -p1 < "$root/tern/workspace-drop.patch" &&
     cargo build --locked --profile "$profile" --target-dir "$upstream/tern/target" \
         -p tern --bin tern --no-default-features --features workplane,devtools)
 rm -rf -- "$work"
@@ -45,6 +46,7 @@ trap - EXIT HUP INT TERM
 cargo build --locked --profile "$profile" -p cataly-host -p cataly-tern --bins
 out=$profile
 if [ "$profile" = dev ]; then out=debug; fi
+umask 022
 stage=$(mktemp -d "${dest%/*}/.cataly.XXXXXXXX")
 trap 'if [ -n "$stage" ]; then rm -rf -- "$stage"; fi' EXIT
 trap 'exit 1' HUP INT TERM
@@ -61,7 +63,13 @@ if command -v strip >/dev/null; then strip -S "$stage/lib/tern" "$stage/workspac
 cp tern/launch.sh "$stage/cataly"
 chmod 755 "$stage/cataly"
 [ ! -e "$dest" ] && [ ! -L "$dest" ] || fail 'Output directory already exists.'
-mv -n "$stage" "$dest"
+if [ "$(uname -s)" = Linux ]; then
+    . "$root/scripts/tern-linux-bundle.sh"
+    cataly_bundle_seal "$stage" || fail 'Could not inventory the Cataly desktop bundle.'
+    mv -T --no-clobber -- "$stage" "$dest"
+else
+    mv -n "$stage" "$dest"
+fi
 [ ! -e "$stage" ] || fail 'Could not publish desktop.'
 stage=
 printf 'Cataly: %s/cataly\n' "$dest"

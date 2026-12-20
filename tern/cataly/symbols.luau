@@ -26,6 +26,11 @@ local paths = {
     team = 'M9 12A4 4 0 1 0 9 4A4 4 0 1 0 9 12ZM2 21V19A5 5 0 0 1 7 14H11A5 5 0 0 1 16 19V21M16 4A4 4 0 0 1 16 12M18 15Q22 16 22 20V21',
     adjust = 'M4 7H9M15 7H20M4 17H13M19 17H20M15 7A3 3 0 1 1 9 7A3 3 0 1 1 15 7M19 17A3 3 0 1 1 13 17A3 3 0 1 1 19 17',
     down = 'M6 9L12 15L18 9',
+    settings = 'M10 3H14L15 6L18 7L21 7L22 10L20 12L21 15L20 18L16 18L14 21H10L8 18H4L3 15L4 12L2 10L3 7H6L9 6ZM15 12A3 3 0 1 1 9 12A3 3 0 1 1 15 12Z',
+    paperclip = 'M8 13L15 6A3 3 0 0 1 19 10L10 19A5 5 0 0 1 3 12L13 2M6 15A1.5 1.5 0 0 0 8 17L16 9',
+    x = 'M6 6L18 18M6 18L18 6',
+    bell = 'M3 17H21L19 14V10A7 7 0 0 0 5 10V14ZM9 20A3 3 0 0 0 15 20M12 1V3',
+    copy = 'M8 8H20V21H8ZM4 16V3H16',
 }
 local glyphs = {}
 local function icon(parent, name, class)
@@ -35,8 +40,8 @@ local function icon(parent, name, class)
     return tern.kit.el(parent, 'icon', 'span', { svg = glyphs[name], class = class or 'glyph', ['aria-hidden'] = 'true' })
 end
 
--- The twisted ribbon from the Halo reference (src/graphics.js). One point
--- per pane needing a response. Cache the paths, not a continuously ticking effect.
+-- Halo's twisted ribbon. Cache its native canvas paths; only the attention
+-- accents depend on the current snapshot.
 local function point(t, s)
     local twist = 1.5 * t + 0.8
     local radius = 151 + 17 * s * math.cos(twist)
@@ -44,6 +49,7 @@ local function point(t, s)
     local y = .29 * radius * math.sin(t) + 19 * s * math.sin(twist)
     return 205 + x * .978 + y * .208, 90 + y * .978 - x * .208
 end
+
 local ribbon
 local function orbit(count)
     if not ribbon then
@@ -53,9 +59,9 @@ local function orbit(count)
             for step = 0, 100 do
                 local x, y = point(step * math.pi / 50, line / 16)
                 -- Tern's replica parses path data in hundredths of a pixel.
-                table.insert(path, string.format('%s%.0f %.0f', if step == 0 then 'M' else 'L', x*100, y*100))
+                path[#path + 1] = string.format('%s%.0f %.0f', if step == 0 then 'M' else 'L', x * 100, y * 100)
             end
-            table.insert(ribbon, { 'path', table.concat(path), stroke = if math.abs(line) > 13 then '--strand-rim' else '--strand', width = .65 })
+            ribbon[#ribbon + 1] = {'path', table.concat(path), stroke = if math.abs(line) > 13 then '--strand-rim' else '--strand', width = .65}
         end
     end
     if count == 0 then return ribbon end
@@ -63,9 +69,9 @@ local function orbit(count)
     for i = 1, count do
         local x, y = point(2.34 + (i - 1) * 2 * math.pi / count, 0)
         for r = 18, 6, -4 do
-            table.insert(items, { 'rect', x-r, y-r, 2*r, 2*r, radius = r, fill = '--signal-haze' })
+            items[#items + 1] = {'rect', x - r, y - r, 2 * r, 2 * r, radius = r, fill = '--signal-haze'}
         end
-        table.insert(items, { 'rect', x-4, y-4, 8, 8, radius = 4, fill = '--signal' })
+        items[#items + 1] = {'rect', x - 4, y - 4, 8, 8, radius = 4, fill = '--signal'}
     end
     return items
 end

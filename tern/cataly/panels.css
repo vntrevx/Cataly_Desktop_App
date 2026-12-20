@@ -1,0 +1,253 @@
+/* Native modal layers: the Tern trap owns Tab and restores opener focus. */
+.halo .desk-layer {
+    --desk-pad: 24px;
+    position: absolute;
+    inset: 0;
+    width: 100vw;
+    height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: light-dark(#21171e54, #0009);
+    -webkit-app-region: no-drag;
+}
+.halo .desk-dialog {
+    display: flex;
+    flex-direction: column;
+    width: min(572px, calc(100vw - 48px));
+    max-height: min(740px, calc(100vh - 52px));
+    overflow: hidden;
+    color: var(--ink);
+    background: var(--paper);
+    border: 1px solid var(--edge);
+    border-radius: 22px;
+    box-shadow: 0 24px 68px #0004, 0 4px 12px #0002;
+    animation: desk-in .18s ease-out;
+}
+.halo .desk-discard { width: min(452px, calc(100vw - 48px)); }
+.halo .desk-search { height: min(480px, calc(100vh - 52px)); }
+.halo .desk-head {
+    display: flex;
+    flex-direction: column;
+    flex: none;
+    gap: 8px;
+    padding: 18px var(--desk-pad) 16px;
+    border-bottom: 1px solid var(--edge);
+    background: radial-gradient(ellipse at 0% 0%, var(--signal-haze), transparent 66%), var(--tile);
+}
+.halo .desk-head-row { display: flex; align-items: center; gap: 12px; }
+.halo .desk-emblem {
+    display: grid;
+    place-items: center;
+    width: 32px;
+    height: 32px;
+    flex: none;
+    background: var(--signal-haze);
+    color: var(--signal);
+    border-radius: 11px;
+}
+.halo .desk-title {
+    flex: 1;
+    margin: 0;
+    font-size: clamp(19px, 3vw, 24px);
+    font-weight: 660;
+    line-height: 1.25;
+    letter-spacing: -.035em;
+}
+.halo .desk-close { flex: none; border-radius: 50%; }
+.halo .desk-description, .halo .desk-help {
+    margin: 0;
+    color: var(--quiet);
+    font-size: 13px;
+    line-height: 1.55;
+    overflow-wrap: anywhere;
+}
+.halo .desk-body {
+    display: flex;
+    min-height: 0;
+    flex: 1;
+    flex-direction: column;
+    gap: 16px;
+    padding: 18px var(--desk-pad) 20px;
+    overflow: auto;
+}
+.halo .desk-group {
+    display: flex;
+    flex: none;
+    flex-direction: column;
+    gap: 4px;
+}
+.halo .desk-group + .desk-group { padding-top: 14px; border-top: 1px solid var(--edge); }
+.halo .desk-caption {
+    display: block;
+    margin: 0 0 5px;
+    color: var(--quiet);
+    font-size: 12px;
+    font-weight: 630;
+    letter-spacing: 0;
+}
+.halo .desk-path-entry, .halo .desk-search-well { display: flex; align-items: center; gap: 7px; }
+.halo .desk-input {
+    width: 100%;
+    height: 40px;
+    flex: 1;
+    padding: 0 11px;
+    border: 1px solid var(--edge);
+    border-radius: 11px;
+    background: var(--tile);
+    color: var(--ink);
+    font-size: 14px;
+    line-height: 1.4;
+}
+.halo .desk-input::placeholder { color: var(--quiet); }
+.halo .desk-input:focus-visible, .halo .preview-text:focus-visible {
+    outline: 2px solid var(--ink);
+    outline-offset: -2px;
+}
+.halo .desk-search-well {
+    margin-top: 5px;
+    padding-left: 10px;
+    color: var(--quiet);
+    border: 1px solid var(--edge);
+    border-radius: 11px;
+    background: var(--paper);
+}
+.halo .desk-search-well:focus-within { outline: 2px solid var(--ink); outline-offset: -2px; }
+.halo .desk-search-well .desk-input { border: 0; outline: 0; padding: 0 9px 0 1px; background: transparent; }
+.halo .desk-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.halo .desk-button {
+    min-height: 36px;
+    max-width: 100%;
+    flex: none;
+    padding: 6px 11px;
+    border-radius: 10px;
+    font-size: 13px;
+}
+.halo .desk-button .btn-label { white-space: normal; text-align: left; }
+.halo .desk-path-entry .desk-button { height: 40px; }
+.halo .desk-button .glyph { width: 16px; height: 16px; }
+.halo .desk-footer {
+    flex: none;
+    justify-content: flex-end;
+    padding: 12px var(--desk-pad);
+    border-top: 1px solid var(--edge);
+    background: var(--tile);
+}
+.halo .desk-discard .desk-head { border-bottom: 0; }
+.halo .desk-danger {
+    color: var(--signal);
+    background: var(--signal-haze);
+    box-shadow: inset 0 0 0 1px var(--signal-haze);
+    font-weight: 670;
+}
+.halo .desk-danger:not(:disabled):hover { background: var(--signal); color: var(--paper); }
+.halo .desk-row, .halo .desk-setting {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-height: 40px;
+    width: 100%;
+    padding: 7px 10px;
+    border: 1px solid var(--edge);
+    border-radius: 11px;
+    background: var(--tile);
+    text-align: left;
+}
+.halo .desk-row-copy { display: flex; flex: 1; flex-direction: column; gap: 1px; }
+.halo .desk-row-icon, .halo .desk-row-next { color: var(--quiet); }
+.halo .desk-row-name { color: var(--ink); font-size: 14px; font-weight: 590; }
+.halo .desk-row-detail { color: var(--quiet); font-size: 12px; }
+.halo .desk-tag {
+    flex: none;
+    padding: 3px 7px;
+    border-radius: 12px;
+    color: var(--quiet);
+    background: var(--fill-2);
+    font-size: 11px;
+    font-weight: 620;
+}
+.halo .desk-attention-result .desk-tag, .halo .desk-project-chip[aria-current="true"] .desk-tag {
+    color: var(--signal);
+    background: var(--signal-haze);
+}
+.halo .desk-toggle-state, .halo .desk-theme-option {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex: none;
+    color: var(--quiet);
+    font-size: 12px;
+    font-weight: 620;
+}
+.halo .desk-toggle-state::before {
+    content: '';
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--wire);
+}
+.halo .desk-toggle[aria-pressed="true"] .desk-toggle-state { color: var(--positive); }
+.halo .desk-toggle[aria-pressed="true"] .desk-toggle-state::before { background: var(--positive); }
+.halo .desk-appearance { justify-content: space-between; }
+.halo .desk-theme-option.to-dark { display: light-dark(flex, none); }
+.halo .desk-theme-option.to-light { display: light-dark(none, flex); }
+.halo .desk-settings-actions { margin-top: 5px; }
+.halo .desk-shortcuts { display: flex; flex-direction: column; gap: 6px; margin: 0; }
+.halo .desk-shortcut { display: flex; align-items: center; justify-content: space-between; gap: 12px; font-size: 13px; }
+.halo .desk-shortcut dd { margin: 0; }
+.halo .desk-key {
+    display: block;
+    padding: 2px 6px;
+    background: var(--tile);
+    border: 1px solid var(--edge);
+    border-radius: 5px;
+    color: var(--quiet);
+    font: inherit;
+    font-size: 11px;
+    font-weight: 630;
+    white-space: nowrap;
+}
+.halo .desk-callout, .halo .desk-empty {
+    margin: 0;
+    padding: 11px 12px;
+    color: var(--quiet);
+    background: var(--fill-2);
+    border-radius: 10px;
+    font-size: 13px;
+    line-height: 1.5;
+    overflow-wrap: anywhere;
+}
+.halo .desk-error { color: var(--signal); background: var(--signal-haze); }
+.halo .desk-group .desk-callout { margin-top: 4px; }
+.halo .desk-empty { border: 1px dashed var(--edge); background: transparent; }
+.halo .desk-count { text-align: right; }
+.halo .preview-text {
+    flex: none;
+    margin: 0;
+    padding: 13px 14px;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    user-select: text;
+    background: var(--tile);
+    border: 1px solid var(--edge);
+    border-radius: 11px;
+    color: var(--ink);
+    font: inherit;
+    line-height: 1.6;
+}
+@keyframes desk-in { from { opacity: 0; transform: translateY(5px); } to { opacity: 1; transform: translateY(0); } }
+@media (max-width: 520px) {
+    .halo .desk-layer { --desk-pad: 16px; }
+    .halo .desk-dialog { width: calc(100vw - 28px); border-radius: 17px; }
+    .halo .desk-path-entry { flex-wrap: wrap; }
+    .halo .desk-path-entry .desk-input { flex-basis: 100%; }
+}
+@media (max-height: 570px) {
+    .halo .desk-dialog { max-height: calc(100vh - 36px); }
+    .halo .desk-head { padding-top: 13px; padding-bottom: 12px; }
+    .halo .desk-body { padding-top: 13px; padding-bottom: 14px; }
+}
+@media (prefers-reduced-motion: reduce) {
+    .halo .desk-dialog { animation: none; }
+    .halo .desk-layer button { transition: none; transform: none; }
+}

@@ -17,6 +17,11 @@ import time
 
 
 HERE = Path(__file__).resolve().parent
+ATTACH_DRAFT = '첨부 검토'
+
+
+def quoted(text):
+    return json.dumps(str(text), ensure_ascii=False)
 
 
 def stage(bundle, scratch):
@@ -41,32 +46,357 @@ def stage(bundle, scratch):
     for path in source.iterdir():
         if path.is_file() and path.name != 'chat.luau':
             shutil.copy(path, workspace)
-    for name in ('home', 'project', 'runtime'):
+    for name in ('home', 'project', 'runtime', 'tmp', '가 프로젝트', '나 프로젝트'):
         (scratch / name).mkdir(mode=0o700)
+
+    # Tern rebuilds its pane environment from passwd and probes the login
+    # shell. $HOME on the launcher alone doesn't isolate either of those
+    # shells. Keep the real PTYs and shell commands, but skip startup files.
+    shell = scratch / 'sh'
+    shell.write_text(
+        '#!/bin/sh\n'
+        f'export HOME={quoted(scratch / "home")} TMPDIR={quoted(scratch / "tmp")}\n'
+        'export ZDOTDIR="$HOME" XDG_CONFIG_HOME="$HOME/.config" XDG_DATA_HOME="$HOME/.local/share"\n'
+        'export XDG_STATE_HOME="$HOME/.local/state" XDG_CACHE_HOME="$HOME/.cache" LANG=C.UTF-8\n'
+        f'export PATH={quoted(f"{scratch}:/usr/bin:/bin")}\n'
+        'unset ENV BASH_ENV HISTFILE\n'
+        'if [ "$1" = -l ]; then shift; fi\n'
+        'exec /bin/sh "$@"\n'
+    )
+    shell.chmod(0o700)
+
+
+def check_desktop(scratch, ctl, expect, panes, deliveries):
+    project_a, project_b = scratch / '가 프로젝트', scratch / '나 프로젝트'
+    file_a, file_b = project_a / '처음 메모.txt', project_b / '검토 자료 한글.txt'
+    for file in (file_a, file_b):
+        file.write_text('Offline attachment fixture.\n', encoding='utf-8')
+
+    editor, dialog = '.chat-form .message', '.desk-dialog'
+
+    def click(selector):
+        expect(selector)
+        ctl('click ' + selector)
+
+    def enter(selector, text):
+        click(selector)
+        # The control harness uses Meta for synthetic text-editing commands.
+        ctl('key Meta+a')
+        ctl('commit ' + quoted(text))
+        expect(selector, value=str(text))
+
+    def open_project(path):
+        click('.project-open')
+        enter('.project-path', path)
+        click('.project-apply')
+        expect(dialog, absent=True)
+        expect('.chat-project-path', str(path))
+        if ctl('state')['focused']['cwd'] != str(path):
+            raise AssertionError(f'Native pane did not enter {path}')
+
+    def open_preview(payload):
+        click(editor)
+        ctl('key Control+Enter')
+        expect(dialog, '보낼 메시지 확인')
+        node = expect('.preview-text')
+        if node.get('value', node.get('text')) not in (payload, ' '.join(payload.split())):
+            raise AssertionError(f'Preview does not match the draft and exact path references: {node}')
+
+    def preview(draft, file):
+        payload = f'{draft}\n@"{file}"'
+        open_preview(payload)
+        expect('.preview-send:not([disabled])')
+        return payload
+
+    child_title = '오프라인 하위 작업'
+
+    def recap_child(badge):
+        rows = '.results-recap-row'
+        expect(rows, child_title)
+        for i, node in enumerate(ctl('tree .halo ' + rows)['nodes'], 1):
+            if child_title in node.get('text', ''):
+                row = f'{rows}:nth-child({i})'
+                expect(row + ' .results-badge', badge)
+                click(row)
+                expect('.results-title', child_title)
+                return
+        raise AssertionError('Child result disappeared before selection')
+
+    ctl('size 720 800 1')
+    open_project(project_a)
+    a_panes = panes()
+    expect(editor, value='')
+    ctl('preedit "가"')
+    ctl('commit "가 프로젝트의 초안"')
+    draft_a = '가 프로젝트의 초안'
+    expect(editor, value=draft_a)
+    click('.attach-open')
+    enter('.attach-path', file_a)
+    click('.attach-apply')
+    expect(dialog, absent=True)
+    expect('.attach-chip', file_a.name)
+
+    open_project(project_b)
+    b_panes = panes()
+    if a_panes[1] == b_panes[1]:
+        raise AssertionError('Opening a different project reused the previous shell')
+    expect(editor, value='')
+    expect('.attach-chip', absent=True)
+    enter(editor, ATTACH_DRAFT)
+    ctl('drop .chat-form file ' + quoted(file_a) + ' move', rejected='drop: rejected at ')
+    expect('.attach-chip', absent=True)
+    expect(editor, value=ATTACH_DRAFT)
+    ctl('drop .chat-form file ' + quoted(file_b))
+    expect('.attach-chip', file_b.name)
+    deliveries(folder=project_a)
+    deliveries(folder=project_b)
+
+    open_project(project_a)
+    if panes() != (b_panes[0], a_panes[1]):
+        raise AssertionError('Returning to a project created a duplicate pane')
+    expect(editor, value=draft_a)
+    expect('.attach-chip', file_a.name)
+    payload = preview(draft_a, file_a)
+    ctl('key Escape')
+    expect(dialog, absent=True)
+    expect(editor, value=draft_a)
+    expect('.attach-chip', file_a.name)
+    deliveries(folder=project_a)
+
+    suffix_bytes = len(payload[len(draft_a):].encode())
+    long_draft = 'x' * (4096 - suffix_bytes + 1)
+    enter(editor, long_draft)
+    expect('.chat-form .send[disabled]')
+    expect('.send-hint', '4 KiB')
+    ctl('key Control+Enter')
+    expect(dialog, absent=True)
+    click('.attach-remove')
+    expect('.attach-chip', absent=True)
+    expect('.chat-form .send:not([disabled])')
+    expect(editor, value=long_draft)
+    deliveries(folder=project_a)
+
+    open_project(project_b)
+    open_project(project_b)
+    if panes() != b_panes:
+        raise AssertionError('Reopening a project changed its native identity')
+    expect(editor, value=ATTACH_DRAFT)
+    expect('.attach-chip', file_b.name)
+    # Dropping the same file again must not add a second mention.
+    ctl('drop .chat-form file ' + quoted(file_b))
+    payload = preview(ATTACH_DRAFT, file_b)
+    deliveries(folder=project_b)
+    click('.preview-send')
+    expect(dialog, absent=True)
+    prompt = expect('.outgoing', file_b.name)['text']
+    if prompt != ' '.join(payload.split()):
+        raise AssertionError(f'Confirmed text was changed in transit: {prompt}')
+    expect('.answer .prose', 'turn 1: complete.')
+    expect('.attach-chip', absent=True)
+    deliveries(1, folder=project_b)
+    revision_socket, = project_b.glob('.cataly-offline-omp-*.sock')
+    if revision_socket.with_suffix('.sent').read_text(encoding='utf-8') != payload:
+        raise AssertionError('The peer received different whitespace or path bytes from the preview')
+
+    owner_draft = '함께 남길 초안'
+    enter(editor, owner_draft)
+    owner_panes = panes()
+    click('.settings-open')
+    expect(dialog, '설정')
+    expect('.notify-attention:not([disabled])', '확인이 필요한 작업')
+    expect('.notify-finished:not([disabled])', '응답 완료')
+    ctl('key Escape')
+    expect(dialog, absent=True)
+
+    ctl('key Control+k')
+    expect(dialog, '검색')
+    if not expect('.search-query').get('focused'):
+        raise AssertionError('Keyboard search did not focus its input')
+    ctl('commit "자료 한글"')
+    expect('.search-result.search-message', '자료 한글')
+    ctl('key Enter')
+    expect('.search-query', value='자료 한글')
+    click('.search-result.search-message')
+    expect(dialog, absent=True)
+    expect('.outgoing', file_b.name)
+    expect(editor, value=owner_draft)
+    if panes() != owner_panes:
+        raise AssertionError('Settings or chat search changed the conversation identity')
+    deliveries(1, folder=project_b)
+
+    ctl('key Escape')
+    recap_child('새 결과')
+    expect('.results-native')
+    plain = '.results-toolbar .results-actions button:nth-child(2)'
+    slices = '.results-toolbar .results-actions button:nth-child(3)'
+    click(plain)
+    expect('.results-body .results-plain', '첫 번째 하위 결과.')
+    click('.results-mark')
+    expect('.results-mark', '검토함')
+    ctl('key Escape')
+    expect('.home')
+    expect('.results-recap-row', child_title, absent=True)
+
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as revisions:
+        def emit(event):
+            revisions.sendto(event, str(revision_socket))
+
+        emit(b'changed')
+        recap_child('다시 확인')
+        click(plain)
+        mentions = ('@"/tmp/cataly-reference-sentinel.txt"', '@/abs', '@~/x', '@./x')
+        changed_slice = '바뀐 하위 결과. ' + ' '.join(mentions)
+        revised = f'{changed_slice}\n\n두 번째 단락입니다.'
+        expect('.results-body .results-plain', ' '.join(revised.split()))
+        click('.results-copy')
+        click(slices)
+        click('.results-slice-row')
+        expect('.results-slice-body .results-plain', changed_slice)
+        feedback = '.results-slice-body .results-actions button:nth-of-type(2)'
+        expect(feedback, '인용해 피드백 쓰기')
+        ctl('click ' + feedback)
+        neutralized = changed_slice.replace('@', '＠')
+        feedback_draft = expect(editor, value_parts=(owner_draft, 'maple', neutralized))['value']
+        if any(mention in feedback_draft for mention in mentions):
+            raise AssertionError(f'Feedback contains an active file mention: {feedback_draft}')
+        if panes() != owner_panes:
+            raise AssertionError('Feedback opened a different owner pane')
+        deliveries(1, folder=project_b)
+
+        click(editor)
+        ctl('key Meta+a')
+        ctl('key Meta+v')
+        expect(editor, value=revised)
+        open_preview(revised)
+        deliveries(1, folder=project_b)
+        ctl('key Escape')
+        expect(dialog, absent=True)
+        expect(editor, value=revised)
+        deliveries(1, folder=project_b)
+        ctl('key Escape')
+        expect('.home')
+        recap_child('다시 확인')
+        emit(b'partial')
+        expect('.results-notice', '일부 기록만 관측됐어요.')
+        expect('.results-mark', absent=True)
+        click(slices)
+        click('.results-slice-row')
+        expect(feedback, absent=True)
+        ctl('key Escape')
+        expect('.home')
+        expect('.results-recap-row', child_title, absent=True)
+        check_review_and_history(ctl, expect, panes, emit, file_b.name, revised)
+
+    deliveries(folder=project_a)
+    deliveries(1, folder=project_b)
+
+
+def check_review_and_history(ctl, expect, panes, emit, filename, draft):
+    identity = panes()
+    review = '.review'
+    inbox = '.desk-attention-result'
+    editor = '.chat-form .message'
+    expect('.attention-count', absent=True)
+    ctl('click .compact-nav button:nth-child(4)')
+    expect('.project .primary', '파일 검토')
+    ctl('click .project .primary')
+    file = f'{review} .file-row[title="{filename}"]'
+    expect(file, filename)
+    ctl('click ' + quoted(file))
+    expect(file + '.chosen')
+    expect(review + ' .file-info', filename)
+    expect(review + ' .document .preview')
+
+    emit(b'waiting')
+    badge = expect('.attention-count', '1')
+    if badge['text'] != '1':
+        raise AssertionError(f'Expected one newly waiting conversation: {badge}')
+    expect(file + '.chosen')
+    expect(review + ' .file-info', filename)
+    expect(review + ' .document .preview')
+    ctl('click .attention-open')
+    expect('.inbox-leave-review', '파일 검토를 나가고 새로고침')
+    expect(inbox, absent=True)
+    expect(file + '.chosen')
+    if panes() != identity:
+        raise AssertionError('An arriving attention notice changed the focused pane')
+
+    ctl('click .inbox-leave-review')
+    expect(review, absent=True)
+    expect('.inbox-leave-review', absent=True)
+    expect('.results-title', absent=True)
+    row = expect(inbox, ATTACH_DRAFT)
+    if '확인 필요' not in row['text'] or ctl('tree .halo ' + inbox)['count'] != 1:
+        raise AssertionError(f'Inbox did not refresh to the one waiting conversation: {row}')
+    if panes() != identity:
+        raise AssertionError('Refreshing the inbox jumped to the original pane')
+    ctl('click ' + inbox)
+    expect('.results-title', ATTACH_DRAFT)
+    expect('.results-context button', '원본에서 확인')
+    if panes() != identity:
+        raise AssertionError('Opening the inbox result jumped to the original terminal')
+
+    # Load the retained burst before asking the peer to become idle; the
+    # resulting attention clear is observed after the TSP frames are emitted.
+    emit(b'history')
+    emit(b'idle')
+    expect('.attention-count', absent=True)
+    expect('.results-title', ATTACH_DRAFT)
+    ctl('click .compact-nav button:nth-child(2)')
+    expect(editor, value=draft)
+    # Reselect through another already open chat to take a fresh transcript
+    # snapshot. History insertion intentionally leaves the last reply intact.
+    target = f'.choices .flat[title="{ATTACH_DRAFT}"]'
+    expect(target + '.chosen')
+    other = '.choices .flat:not(.chosen):not([disabled])'
+    expect(other)
+    ctl('click ' + other)
+    expect(target + ':not(.chosen)')
+    ctl('click ' + quoted(target))
+    expect(target + '.chosen')
+    expect('.older-messages:not([disabled])', '이전 메시지 불러오기')
+    expect('.outgoing', '이전 요청 07')
+    expect('.outgoing', '이전 요청 01', absent=True)
+    ctl('click .older-messages')
+    expect('.outgoing', '이전 요청 01')
+    expect('.answer .prose', '이전 응답 01')
+    expect('.outgoing', filename)
+    expect('.answer .prose', 'turn 1: complete.')
+    expect('.older-messages', absent=True)
+    expect(editor, value=draft)
+    if panes() != identity:
+        raise AssertionError('Loading older messages changed the conversation pane')
 
 
 def exercise(scratch):
     project, control = scratch / 'project', scratch / 'control.sock'
     profile = scratch / 'profile'
     env = {k: os.environ[k] for k in ('DISPLAY', 'XAUTHORITY') if k in os.environ}
-    env.update(HOME=str(scratch / 'home'), XDG_RUNTIME_DIR=str(scratch / 'runtime'),
-               DBUS_SESSION_BUS_ADDRESS=f'unix:path={scratch}/no-bus', SHELL='/bin/sh',
+    home = scratch / 'home'
+    env.update(HOME=str(home), XDG_RUNTIME_DIR=str(scratch / 'runtime'),
+               XDG_CONFIG_HOME=str(home / '.config'), XDG_DATA_HOME=str(home / '.local/share'),
+               XDG_STATE_HOME=str(home / '.local/state'), XDG_CACHE_HOME=str(home / '.cache'),
+               TMPDIR=str(scratch / 'tmp'), SHELL=str(scratch / 'sh'),
+               DBUS_SESSION_BUS_ADDRESS=f'unix:path={scratch}/no-bus',
                LANG='C.UTF-8', PATH=f'{scratch}:/usr/bin:/bin', STENCIL_GPU='cpu',
                TERN_AUTH_URL='http://127.0.0.1:1', TERN_BUILD_URL='http://127.0.0.1:1',
                CATALY_PROFILE=str(profile))
     app = scratch / 'cataly'
 
-    def ctl(line):
+    def ctl(line, *, rejected=None):
         with socket.socket(socket.AF_UNIX) as sock:
             sock.settimeout(5)
             sock.connect(str(control))
             sock.sendall((line + '\n').encode())
             result = json.loads(sock.makefile('rb').readline())
-        if not result.get('ok'):
+        if rejected is not None:
+            if result.get('ok') is not False or not result.get('error', '').startswith(rejected):
+                raise AssertionError(f'Expected {line!r} to be rejected with {rejected!r}: {result}')
+        elif not result.get('ok'):
             raise RuntimeError(f'{line}: {result}')
         return result
 
-    def expect(selector, text='', timeout=6, *, absent=False):
+    def expect(selector, text='', timeout=6, *, absent=False, value=None, value_parts=()):
         deadline = time.monotonic() + timeout
         nodes = []
         while time.monotonic() < deadline:
@@ -74,29 +404,29 @@ def exercise(scratch):
                 raise RuntimeError('Cataly closed unexpectedly')
             if control.is_socket():
                 nodes = ctl('tree .halo ' + selector)['nodes']
-                if absent:
-                    if not nodes:
-                        return
-                else:
-                    for node in nodes:
-                        if text in node.get('text', ''):
-                            return node
+                matches = [node for node in nodes if text in node.get('text', '')
+                           and (value is None or node.get('value') == value)
+                           and all(part in node.get('value', '') for part in value_parts)]
+                if absent and not matches:
+                    return
+                if not absent and matches:
+                    return matches[0]
             time.sleep(.05)
         if absent:
-            raise AssertionError(f'Still visible {selector}: {nodes}')
-        raise AssertionError(f'Missing {selector} {text}: {nodes}')
+            raise AssertionError(f'Still visible {selector} {text}: {nodes}')
+        raise AssertionError(f'Missing {selector} {text} (value={value!r}, parts={value_parts!r}): {nodes}')
 
     def panes():
         state = ctl('state')
         return [t['panes'] for t in state['tabs']], state['focused']['id']
 
-    def deliveries(*turns, config=()):
-        counts = [p.read_text().splitlines() for p in project.glob('.cataly-offline-omp-*.count')]
+    def deliveries(*turns, config=(), folder=project):
+        counts = [p.read_text().splitlines() for p in folder.glob('.cataly-offline-omp-*.count')]
         expected = [['invocation'] + ['read'] * n for n in turns]
         if config:
             expected[-1].extend(config)
         if sorted(counts) != sorted(expected):
-            raise AssertionError(f'Expected deliveries {expected}: {counts}')
+            raise AssertionError(f'Expected deliveries {expected} in {folder}: {counts}')
 
     process = subprocess.Popen([app, '--control', control, project], cwd=scratch, env=env)
     try:
@@ -223,6 +553,12 @@ def exercise(scratch):
                                  'agents-open', 'agents-toggle', 'agents-close'))
         print('PASS: draft only, Escape, multiline, single start, streaming, follow-up, interrupt, '
               'reselect, 4 KiB, compact layout, late receipt, idle without echo, model and agent pickers')
+        check_desktop(scratch, ctl, expect, panes, deliveries)
+        deliveries(2, 3, config=('models-open', 'models-select', 'models-activate',
+                                 'agents-open', 'agents-toggle', 'agents-close'))
+        print('PASS: project paths and identity, independent drafts, attachments and native drop, '
+              'settings, keyboard search, child recap and revisions, clipboard and unsent feedback, '
+              'attention during file review, and older conversation history')
     finally:
         try:
             if process.poll() is None and control.is_socket():

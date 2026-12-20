@@ -2,11 +2,31 @@
 -- into Tern's daemon, the agent's transcript or a project file.
 local activity = require("./activity")
 local chat = require("./chat")
+local desktop = require("./desktop")
 local files = require("./files")
 local picker = require("./picker_session")
+local projects = require("./projects")
 local mount = "workspace"
 local board, pending, urgent, reader, readingRoot, readingSession
 local paused = {}
+-- What the user chose in this window, kept across board refreshes: the
+-- result sheet's node, a review excerpt with the view it came from, how
+-- often the Cataly command asked to leave while unsent work was shown
+-- (`dirty`, as the UI reports it) and the last project activation seen.
+local resultTarget, excerpt, excerptScope, excerptSerial, closeRequests = nil, nil, nil, 0, 0
+local dirty, activated = false, nil
+-- A reason the last mount ended without the user's choice, shown once on
+-- the next mount in this VM. Never saved.
+local carried
+local MAX_EXCERPT = 3072
+local REVIEW_STALE = '표시된 파일이 바뀌었거나 아직 불러오는 중이에요. 다시 확인해 주세요.'
+local NOT_TEXT = '이 파일은 텍스트로 발췌할 수 없어요.'
+local PROJECT_LOCKED = '파일 검토나 모델 설정을 닫은 뒤 폴더를 열 수 있어요.'
+local LOST_DRAFT = '작업 공간이 닫히면서 보내지 않은 초안과 첨부가 사라졌어요. 저장하지 않았어요.'
+local LOST_SESSION = '세션이 바뀌어 작업 공간을 닫았어요. 보내지 않은 초안과 첨부는 저장하지 않았어요.'
+local LOST_PIN = '작업 폴더가 바뀌어 고정한 파일 비교를 해제했어요.'
+local UNRESOLVED = '보낸 요청이 아직 확인되지 않아 원본으로 이동하지 않았어요. 확인된 뒤 다시 시도해 주세요.'
+local NOT_FOCUSED = '원본 작업으로 이동하지 못했어요. 다시 선택해 주세요.'
 local mac = tern.runtime.os == 'macos'
 local shortcut = if mac then '⌘⌥Y' else 'Alt+Shift+Y'
 local sendShortcut = if mac then '⌘ Enter' else 'Ctrl + Enter'
@@ -36,7 +56,16 @@ local function hide()
     activity.clear()
     chat.hide()
     picker.hide()
+    projects.hide()
+    desktop.reset()
+    resultTarget, excerpt, excerptScope = nil, nil, nil
+    dirty, activated, closeRequests = false, nil, 0
     board = nil
+end
+
+-- Unsent work the UI reported or attachment work it may not have seen yet.
+local function unsent()
+    return dirty or desktop.staged()
 end
 
 local function close()
@@ -44,8 +73,28 @@ local function close()
     tern.ui.unmount(mount)
 end
 
-local function publish()
-    if not board then releaseUnpinned(); return end
+-- Only the active node with the same source and an observed reply backs the
+-- result sheet's rich view; never its parent or a review preview.
+local function projectResult(leaves)
+    board.resultKey = nil
+    if not resultTarget then return leaves end
+    local node
+    for _, n in board.nodes do
+        if n.key == resultTarget.key then node = n; break end
+    end
+    if not node or node.pane ~= resultTarget.pane or node.kind ~= resultTarget.kind
+        or node.source ~= resultTarget.source then
+        resultTarget = nil
+    elseif not board.reviewing and type(node.reply) == 'string' and node.reply ~= '' then
+        board.resultKey = node.key
+        leaves = leaves or {}
+        leaves.result = { kind = 'markdown', text = node.reply }
+    end
+    return leaves
+end
+
+-- Fills the model from window state only; no host or file reads.
+local function decorate()
     board.paused = next(paused) ~= nil
     board.nativeLeaves = nil
     board.chat = chat.model(board)
@@ -60,6 +109,27 @@ local function publish()
             board.nativeLeaves = { preview = { kind = if file.diff then 'diff' else 'code', text = file.text } }
         end
     end
+    -- An excerpt belongs to the exact view it was cut from.
+    if excerpt and not (board.reviewing and file and excerptScope.session == board.session
+        and excerptScope.root == readingRoot and excerptScope.source == file.text and excerpt.path == file.path
+        and excerpt.offset == file.offset and excerpt.diff == (file.diff == true)) then
+        excerpt, excerptScope = nil, nil
+    end
+    board.reviewExcerpt = excerpt
+    -- A deliberately opened folder starts at its fresh composer.
+    local changed = board.projects and board.projects.changed
+    if changed ~= activated then
+        if activated ~= nil and changed ~= nil then resultTarget = nil end
+        activated = changed
+    end
+    board.nativeLeaves = projectResult(board.nativeLeaves)
+    board.closeRequest = if closeRequests > 0 then closeRequests else nil
+    desktop.project(board)
+end
+
+local function publish()
+    if not board then releaseUnpinned(); return end
+    decorate()
     tern.ui.update(mount, board)
 end
 
@@ -158,7 +228,9 @@ local changedFolder = '세션이나 작업 폴더가 바뀌어 파일 검토를 
 
 local function snapshot(cx)
     local fresh, blocks = collect(cx, chat.pane())
+    projects.update(cx, fresh)
     chat.update(cx, fresh, blocks)
+    desktop.observeBlocks(fresh, blocks)
     if reader then
         if not fresh.localHost or fresh.session ~= readingSession or fresh.root ~= readingRoot then
             disconnect()
@@ -190,8 +262,16 @@ local function enter(cx, key)
     local chosen, original
     for _, n in board.nodes do if n.key == key then chosen = n; break end end
     if not chosen then return end
+    -- An unresolved send to this owner stays here: never a second path to it.
+    local c = board.chat
+    local unresolved = c and c.pane == chosen.pane and (c.phase == 'queued' or c.phase == 'unconfirmed')
     for _, n in board.nodes do
-        if n.kind == 'agent' and n.pane == chosen.pane then original = n; break end
+        if n.pane == chosen.pane and n.delivery then unresolved = true end
+        if n.kind == 'agent' and n.pane == chosen.pane and not original then original = n end
+    end
+    if unresolved then
+        notice(UNRESOLVED)
+        return
     end
     local fresh = collect(cx, chosen.pane)
     if fresh.localHost and fresh.session == board.session then
@@ -205,7 +285,12 @@ local function enter(cx, key)
         for _, row in fresh.nodes do
             if matched and row.key == key and row.state ~= 'exited' and not row.stale then
                 local focused = pcall(function() cx.layout:focus(row.pane) end)
-                if not focused then break end
+                local ok, now = pcall(cx.session.focused, cx.session)
+                if not focused or not ok or now ~= row.pane then
+                    refresh(cx)
+                    notice(NOT_FOCUSED)
+                    return
+                end
                 close()
                 return
             end
@@ -215,7 +300,67 @@ local function enter(cx, key)
     notice('원본 작업을 찾지 못했어요. 다시 선택해 주세요.')
 end
 
+-- The file view the user sees right now, or nil while it changes or when
+-- `value` (a path, or '' for the current one) names another file.
+local function shown(value)
+    if not (board.reviewing and reader and readingSession == board.session) then return nil end
+    local state = reader:state()
+    local view = state.view
+    if state.busy or state.disconnected or not view or view.text == '' then return nil end
+    if value ~= '' and value ~= view.path then return nil end
+    return view
+end
+
+-- Copies the exact displayed preview, or exposes its first bytes as text the
+-- user may select from. Nothing is sent to an agent.
+local function capture(cx, op, value)
+    local view = shown(value)
+    if not view then
+        board.notice = REVIEW_STALE
+    elseif op == 'copy' then
+        cx:copy(view.text)
+        cx:toast('success', '표시된 내용을 복사했어요.')
+    else
+        local text, cut = view.text, nil
+        if #text > MAX_EXCERPT then
+            local n = MAX_EXCERPT
+            while n > 0 do
+                local byte = string.byte(text, n + 1)
+                if byte < 0x80 or byte >= 0xC0 then break end
+                n -= 1
+            end
+            text, cut = string.sub(text, 1, n), true
+        end
+        if not utf8.len(text) then
+            board.notice = NOT_TEXT
+        else
+            excerptSerial += 1
+            excerpt = {
+                id = excerptSerial, path = view.path, text = text, diff = view.diff == true,
+                offset = view.offset, cut = cut,
+            }
+            excerptScope = { session = board.session, root = readingRoot, source = view.text }
+        end
+    end
+    publish()
+end
+
+local function chooseResult(key)
+    resultTarget = nil
+    if key == 'workspace' then return end
+    for _, n in board.nodes do
+        if n.key == key then
+            resultTarget = { key = key, pane = n.pane, kind = n.kind, source = n.source }
+            return
+        end
+    end
+end
+
 local function review(cx, op, value)
+    if op == 'copy' or op == 'excerpt' then
+        capture(cx, op, value)
+        return
+    end
     if op == 'open' then
         if not board.localHost or not board.root or value ~= board.root then return end
         local fresh = collect(cx)
@@ -269,6 +414,17 @@ local function handle(ev, cx)
         cx:command('toggle_appearance')
         return
     end
+    -- A native hint that shown activity may have changed: at most one
+    -- pending refresh, none during review or a paused budget. It never acts.
+    if ev.key == 'workspace' and ev.ev == 'activity-changed' then
+        if board.localHost then schedule(250) end
+        return
+    end
+    -- Only decides how the command leaves; the model and notice stay.
+    if ev.key == 'workspace' and ev.ev == 'dirty' then
+        dirty = ev.value == '1'
+        return
+    end
     board.notice = nil
     if picker.handle(cx, board, ev.key, ev.ev, ev.value) then
         if picker.active() then publish() else refresh(cx) end
@@ -276,6 +432,18 @@ local function handle(ev, cx)
     end
     if ev.ev == 'close' then close()
     elseif ev.ev == 'refresh' then refresh(cx)
+    elseif desktop.handle(ev, cx) then publish()
+    elseif ev.ev == 'result' then
+        chooseResult(ev.key)
+        publish()
+    elseif ev.key == 'projects' then
+        -- Cancelling a pending chooser is always allowed.
+        if ev.ev ~= 'cancel' and (not board.localHost or board.reviewing or picker.active() or chat.locked()) then
+            board.notice = PROJECT_LOCKED
+        else
+            projects.handle(cx, board, ev.key, ev.ev, ev.value, refresh)
+        end
+        publish()
     -- Under an open sheet nothing reaches the original panes or files.
     elseif picker.active() and (ev.ev == 'join' or ev.key == 'review') then publish()
     elseif ev.ev == 'join' then enter(cx, ev.key)
@@ -286,15 +454,24 @@ local function handle(ev, cx)
     end
 end
 
+-- While shown with unsent work, the command only asks the workspace to
+-- leave: the UI confirms and sends 'workspace' 'close'.
 local function show(cx)
-    if board then close(); return end
+    if board then
+        if not unsent() then close(); return end
+        closeRequests += 1
+        publish()
+        return
+    end
     board = snapshot(cx)
+    board.notice = carried or board.notice
+    carried = nil
     picker.resume(cx)
-    board.paused = next(paused) ~= nil
-    board.picker = if board.localHost then picker.model() else nil
+    decorate()
     tern.ui.mount(mount, {
         slot = 'overlay.modal', model = board, event = handle,
         closed = function(reason, _, current)
+            if reason == 'dismissed' and unsent() then carried = LOST_DRAFT end
             hide()
             if reason == 'failed' then
                 disconnect()
@@ -305,6 +482,7 @@ local function show(cx)
     if board.working or board.unread then schedule(900) end
 end
 
+desktop.bind(function() return board end, publish)
 picker.bind(function(cx)
     if not board then return end
     if picker.active() then publish() else refresh(cx) end
@@ -357,17 +535,23 @@ end
 for _, name in { 'agent_state', 'agent_finished', 'pane_created', 'pane_closed', 'focus',
     'session_ended', 'command_started', 'command_finished', 'cwd', 'title' } do
     local scopeEvent = name == 'focus' or name == 'cwd' or name == 'session_ended' or name == 'pane_closed'
-    tern.on(name, function(_, cx)
+    local live = name == 'agent_state' or name == 'pane_closed'
+    tern.on(name, function(ev, cx)
+        local changed = live and desktop.observe(name, ev, cx)
         if reader and scopeEvent and not inProject(cx) then
+            if not board and reader:state().pin then carried = LOST_PIN end
             disconnect()
             cx:toast('info', changedFolder)
             if board and board.reviewing then refresh(cx) end
         end
         if board and (board.session ~= cx.sessions:current().id or cx.hosts:current().kind ~= 'local') then
+            if unsent() then carried = LOST_SESSION end
             disconnect()
             close()
         elseif board and not board.reviewing then
             schedule(250)
         end
+        -- Review and paused polling keep their board; only the count moves.
+        if changed and board and (board.reviewing or next(paused)) then publish() end
     end)
 end

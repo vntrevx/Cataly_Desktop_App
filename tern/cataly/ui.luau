@@ -5,21 +5,25 @@ local el = kit.el
 local view = kit.view()
 local symbols = require('symbols')
 local map = require('canvas')
-local panel = require('picker_ui')
+local picker = require('picker_ui')
+local panels = require('panels')
+local results = require('results')
+local drafts = require('composer')
 local graph = map.new()
 local icon = symbols.icon
 local pages = { { 'home', '홈' }, { 'chat', '대화' }, { 'graph', '작업' }, { 'machine', '컴퓨터' } }
 local data, selected, page, previous = nil, nil, 1, 3
-local sidebar, search, filter = true, false, ''
-local follow, hovered, drafts = true, nil, {}
-local lostDraft = false
-local opening, sending, memoKey, focusEditor, editor
-local newRoot
-local pickerRequest, preparedDraft
+local sidebar, follow, hovered = true, true, nil
+local opening, sending, focusEditor, editor
+local pickerRequest, olderRequest
 local editorRevision = 0
-local raw, reveal, embedKey = false, nil, nil
+local fileEmbed, resultEmbed, transcript, transcriptCache
+local dialog, reviewSelection, reviewFocus, uiNotice
+local seenAttachment, attachmentAck, seenClose, seenExcerpt
+local reportedDirty = false
 local byKey = {}
-local render
+local render, showPanel, closePanel, requestExit, switchPicker
+local resultControls
 
 local function label(parent, key, class, text)
     return el(parent, key, 'span', { class = class, text = text })
@@ -28,14 +32,19 @@ local function button(parent, key, class, name, glyph, run, disabled)
     local props = { class = class }
     if disabled then props.disabled = 'true' else props.on = { click = run } end
     local compact = class:sub(1, 4) == 'icon'
-    if compact then props.title, props['aria-label'] = name, name end
+    props.title = name
+    if compact then props['aria-label'] = name end
     local b = el(parent, key, 'button', props)
     if glyph then icon(b, glyph) end
     if not compact then label(b, 'label', 'btn-label', name) end
     return b
 end
 local function status(parent, n)
-    label(parent, 'status', 'status ' .. (if n.stale then 'idle' else n.state), map.state(n))
+    if n.delivery then
+        label(parent, 'status', 'status waiting', if n.delivery == 'queued' then '전달 확인 중' else '전달 미확인')
+    else
+        label(parent, 'status', 'status ' .. (if n.stale then 'idle' else n.state), map.state(n))
+    end
 end
 local function ring(parent)
     el(parent, 'ring', 'span', { class = 'halo-ring', ['aria-hidden'] = 'true' })
@@ -44,66 +53,123 @@ local panelControls = {label=label, button=button, ring=ring, icon=icon, render=
 local function active()
     return byKey[selected]
 end
-local function count(kind, state)
-    local total = 0
-    for _, node in data.nodes do
-        if (not kind or node.kind == kind) and not node.stale and node.state == state then total += 1 end
-    end
-    return total
-end
-local function choose(ui, node)
-    if not node then return end
-    ui.focus('app')
-    if page == 2 then ui.send('chat', 'hide', '') end
-    if data.reviewing then ui.send('review', 'leave', '') end
-    if page ~= 5 then previous = page end
-    page, selected, follow, raw, reveal = 5, node.key, false, false, nil
-    search, filter = false, ''
-    render(ui)
-end
 local function agentAt(pane)
     if not pane then return end
     for _, n in data.nodes do
         if n.kind == 'agent' and n.pane == pane then return n end
     end
 end
-local function openChat(ui, op, node)
-    local owner = node and agentAt(node.pane)
-    if node and not owner then return end
+
+local function blocked()
+    return sending or opening or pickerRequest or data.picker or data.choosing
+end
+
+local function linuxExitKey(ev)
+    return data.shortcut == 'Alt+Shift+Y' and ev.alt and ev.shift and not ev.primary and not ev.secondary
+        and ev.value:lower() == 'y'
+end
+
+local function isCurrent(node)
+    return node and byKey[node.key] == node
+end
+
+local function leaveReview(ui)
+    ui.send('review', 'leave', '')
+end
+
+local function leavePage(ui, nextPage)
     ui.focus('app')
-    if data.reviewing then ui.send('review', 'leave', '') end
-    page, follow, search, filter = 2, false, false, ''
-    if op ~= 'show' then
-        selected, memoKey = owner and owner.key, node and node.key
+    if page == 2 and nextPage ~= 2 then ui.send('chat', 'hide', '') end
+    if page == 5 and nextPage ~= 5 then ui.send('workspace', 'result', '') end
+    page, uiNotice = nextPage, nil
+    if nextPage ~= 2 then focusEditor = false end
+end
+
+local function choose(ui, node)
+    if not isCurrent(node) or blocked() then return end
+    if data.reviewing then
+        -- Do not open a stale node while the file reviewer pauses snapshots.
+        uiNotice = '파일 검토를 나왔어요. 최신 목록에서 작업을 다시 선택해 주세요.'
+        leaveReview(ui)
+        return
     end
-    -- Never leave the previous thread's send button live during a switch.
-    opening, focusEditor = op, true
+    if page ~= 5 then previous = page end
+    leavePage(ui, 5)
+    selected, follow = node.key, false
+    ui.send(node.key, 'result', '')
+    render(ui)
+end
+
+local function openChat(ui, op, node, content, neutralized)
+    if blocked() or not data.localHost or data.paused or data.error then return end
+    local owner = node and isCurrent(node) and agentAt(node.pane)
+    if node and (not owner or not owner.chat or owner.stale or not drafts.memoKey(data.session, owner, node)) then return end
+    if data.reviewing then
+        if node then return end
+        -- Both requests come from the same gesture. The window refreshes on
+        -- leave before handling chat navigation; the draft still checks root.
+        leaveReview(ui)
+    end
+    leavePage(ui, 2)
+    follow = false
+    -- An old composer cannot send while the window changes its target. Drafts
+    -- themselves are never retargeted by an unrelated model update.
+    opening = {op = op, session = data.session, root = data.root, owner = owner, node = node,
+        token = data.chat and data.chat.token, memo = node and not content and drafts.memoKey(data.session, owner, node),
+        text = content, neutralized = neutralized}
+    focusEditor = true
     ui.send('chat', op, if owner then owner.key else '')
     render(ui)
 end
+
 local function newChat(ui)
     openChat(ui, 'new')
 end
+
+local function quoteInChat(ui, op, node, content)
+    -- Literal file mentions belong only to user input or confirmed attachment
+    -- paths, not to observational text copied into a draft.
+    local text, replaced = content:gsub('@', '＠')
+    openChat(ui, op, node, text, replaced > 0)
+end
+
 local function navigate(ui, nextPage)
+    if blocked() then return end
     if nextPage == 2 then openChat(ui, 'show'); return end
-    if page == 2 then ui.send('chat', 'hide', '') end
-    local leaving = data.reviewing and nextPage ~= 4
-    -- Focus outlives the control that opened the next page. Otherwise Tern
-    -- routes the next keystroke to the terminal or dismisses the modal.
-    ui.focus('app')
-    page, raw, reveal, search, filter, lostDraft = nextPage, false, nil, false, '', false
+    leavePage(ui, nextPage)
     if nextPage == 3 and follow then graph.readable(selected) end
-    if leaving then ui.send('review', 'leave', '') end
+    if data.reviewing and nextPage ~= 4 then leaveReview(ui) end
     render(ui)
 end
+
 local function join(ui, row)
-    if row then ui.send(row.key, 'join', '') end
+    if not isCurrent(row) or blocked() or data.reviewing or data.paused or row.stale or row.delivery then return end
+    local session = data.session
+    local owner = agentAt(row.pane)
+    if owner and owner.delivery then return end
+    requestExit(ui, function(u)
+        local current = byKey[row.key]
+        local original = current and agentAt(current.pane)
+        if session == data.session and current and current.source == row.source and current.pane == row.pane
+            and not current.stale and not current.delivery and not (original and original.delivery)
+            and not blocked() and not data.reviewing and not data.paused then
+            u.send(current.key, 'join', '')
+        end
+    end)
 end
+
+local function copy(ui, text)
+    ui.send('workspace', 'copy', text)
+end
+
 local function refresh(ui)
-    lostDraft = false
+    if blocked() then return end
+    uiNotice = nil
     ui.send('workspace', 'refresh', '')
 end
+
 local function reading(ui, op, value)
+    if blocked() then return end
     ui.focus('app')
     ui.send('review', op, value or '')
 end
@@ -119,40 +185,25 @@ local function rail(parent)
     local brand = el(side, 'brand', 'div', { class = 'brand' })
     ring(brand)
     label(brand, 'name', 'wordmark', 'Cataly')
-    button(brand, 'search', 'icon', '작업 검색', 'search', function(ui)
-        search, filter = not search, ''
-        render(ui)
-        if search then ui.focus('app/side/find') end
-    end)
-    if search then
-        el(side, 'find', 'input', {
-            class = 'find', value = filter, placeholder = '작업 이름 또는 내용', ['aria-label'] = '작업 검색',
-            on = { input = function(ui, ev) filter = ev.value; render(ui) end },
-        })
-    else
-        local nav = el(side, 'nav', 'nav', { class = 'navigation' })
-        for i, spec in pages do
-            local on = i == page or i == 3 and page == 5
-            local row = button(nav, spec[1], if on then 'nav-row chosen' else 'nav-row', spec[2], spec[1],
-                function(ui) navigate(ui, i) end)
-            if i == 1 and data.waiting > 0 then label(row, 'waiting', 'waiting count', tostring(data.waiting)) end
-            if i == 4 and data.files and data.files.pin then el(row, 'pin', 'span', {class = 'dot working count'}) end
-        end
+    local nav = el(side, 'nav', 'nav', { class = 'navigation' })
+    for i, spec in pages do
+        local on = i == page or (i == 3 and page == 5)
+        local row = button(nav, spec[1], if on then 'nav-row chosen' else 'nav-row', spec[2], spec[1],
+            function(ui) navigate(ui, i) end, blocked())
+        if i == 4 and data.files and data.files.pin then el(row, 'pin', 'span', {class = 'dot working count'}) end
     end
     local list = el(side, 'recent', 'section', { class = 'recents' })
-    label(list, 'title', 'section-label', if search then '검색 결과' else '작업 페이지')
-    local shown = 0
-    local query = filter:lower()
+    label(list, 'title', 'section-label', '작업 페이지')
     for _, n in data.nodes do
-        if query == '' or n.title:lower():find(query, 1, true) or n.name:lower():find(query, 1, true) then
-            local class = 'recent' .. (if n.key == selected and page ~= 1 then ' chosen' else '') .. (if n.owner then ' child' else '')
-            local row = el(list, n.key, 'button', { class = class, motion = { flip = 210 }, on = { click = function(ui) choose(ui, n) end } })
-            el(row, 'dot', 'span', { class = 'dot ' .. (if n.stale then 'idle' else n.state) })
-            label(row, 'text', 'ellipsis', if n.kind == 'agent' then n.title else n.name)
-            shown += 1
-        end
+        local class = 'recent' .. (if n.key == selected and page ~= 1 then ' chosen' else '') .. (if n.owner then ' child' else '')
+        local row = el(list, n.key, 'button', { class = class, title = n.title, motion = { flip = 210 },
+            on = { click = function(ui) choose(ui, n) end } })
+        el(row, 'dot', 'span', { class = 'dot ' .. (if n.stale then 'idle' else n.state) })
+        label(row, 'text', 'grow ellipsis', if n.kind == 'agent' then n.title else n.name)
+        local badge = results.badge(n)
+        if badge then label(row, 'badge', 'small result-tag', badge) end
     end
-    if shown == 0 then label(list, 'none', 'muted rail-note', if search then '검색 결과가 없어요.' else '아직 열린 작업이 없어요.') end
+    if #data.nodes == 0 then label(list, 'none', 'muted rail-note', '아직 열린 작업이 없어요.') end
     local bottom = el(side, 'source', 'button', { class = 'source', on = { click = function(ui) navigate(ui, 4) end } })
     icon(bottom, 'terminal', 'source-icon')
     local machine = el(bottom, 'id', 'div', { class = 'column grow' })
@@ -174,12 +225,31 @@ local function header(parent)
     label(bar, 'title', 'crumb ellipsis', title)
     local compact = el(bar, 'compact', 'div', { class = 'compact-nav' })
     for i, spec in pages do
-        button(compact, spec[1], 'icon', spec[2], spec[1], function(ui) navigate(ui, i) end)
+        button(compact, spec[1], if i == page or i == 3 and page == 5 then 'icon chosen' else 'icon',
+            spec[2], spec[1], function(ui) navigate(ui, i) end, blocked())
     end
     el(bar, 'spring', 'div', {class = 'grow'})
     if not data.reviewing then
         label(bar, 'connection', 'connection', if data.paused then '업데이트 일시 중단' elseif data.checked then '확인  ' .. data.checked else '연결 확인 필요')
-        button(bar, 'refresh', 'icon', '실제 상태 새로고침', 'refresh', refresh)
+        button(bar, 'refresh', 'icon desktop-refresh', '실제 상태 새로고침', 'refresh', refresh, blocked())
+    end
+    if data.localHost then
+        if page ~= 2 then
+            button(bar, 'search', 'icon workspace-search', '대화와 작업 검색', 'search',
+                function(ui) showPanel(ui, 'search') end, blocked() or data.reviewing)
+        end
+        button(bar, 'projects', 'icon project-open', '프로젝트 열기', 'folder',
+            function(ui) showPanel(ui, 'projects') end, blocked() or data.reviewing or data.paused)
+        local count = data.attentionCount or 0
+        local name = if count == 0 then '확인이 필요한 작업' else '확인이 필요한 작업 ' .. count .. '건'
+        local attention = button(bar, 'inbox', 'icon attention-open', name, 'bell',
+            function(ui) showPanel(ui, 'inbox') end, blocked())
+        if count > 0 then
+            el(attention, 'count', 'span', {class = 'attention-count', ['aria-hidden'] = 'true',
+                text = if count > 99 then '99+' else tostring(count)})
+        end
+        button(bar, 'settings', 'icon settings-open', 'Cataly 설정', 'settings',
+            function(ui) showPanel(ui, 'settings') end, blocked())
     end
     local theme = button(bar, 'theme', 'icon theme-toggle', '다크 모드와 라이트 모드 전환', nil, toggleTheme)
     local dark = el(theme, 'dark', 'span', {class = 'theme-option to-dark'})
@@ -189,100 +259,136 @@ local function header(parent)
     icon(light, 'sun')
     label(light, 'text', 'btn-label', '라이트 모드')
     local back = if data.shortcut then 'Tern으로 돌아가기  ·  ' .. data.shortcut else 'Tern으로 돌아가기'
-    button(bar, 'return', 'icon', back, 'terminal', function(ui) ui.send('workspace', 'close', '') end)
+    button(bar, 'return', 'icon workspace-exit', back, 'terminal', function(ui) requestExit(ui) end, blocked())
 end
 
 local function notice(parent, key, message)
-    if message then label(parent, key, 'notice', message) end
+    if message then el(parent, key, 'span', {class = 'notice', text = message, role = 'status'}) end
 end
 local function line(parent, n, uiClick)
     local row = el(parent, n.key, 'button', { class = 'task-row', motion = { flip = 240 }, on = { click = uiClick } })
     icon(row, n.kind)
     label(row, 'title', 'ellipsis row-title', n.title)
     label(row, 'name', 'ellipsis row-name', n.name)
+    local badge = results.badge(n)
+    if badge then label(row, 'badge', 'small result-tag', badge) end
     status(row, n)
     icon(el(row, 'end', 'span', {class = 'subtle'}), 'chevron', 'glyph tiny')
 end
 local function empty(parent, message)
     local body = el(parent, 'empty', 'section', { class = 'empty' })
     label(body, 'title', 'empty-title', message)
-    if data.localHost then
-        label(body, 'how', 'muted', '이곳에서 대화를 시작하고 진행 상황을 지켜보세요.')
+    if data.root then
+        label(body, 'how', 'muted', '설치된 OMP를 시작하지 않고 먼저 메시지를 작성할 수 있어요.')
         button(body, 'new', 'primary', '새 대화 열기', 'plus', newChat)
+    else
+        label(body, 'how', 'muted', '폴더를 선택하면 이곳에서 대화와 작업을 볼 수 있어요.')
+        button(body, 'new', 'primary', '프로젝트 열기', 'folder', function(ui) showPanel(ui, 'projects') end)
     end
 end
 
 local function composer(parent, n)
     if not n or n.kind == 'terminal' or n.state == 'exited' then return end
     local owner = agentAt(n.pane)
-    if not owner or not owner.chat then return end
+    if not owner or not owner.chat or owner.stale or owner.delivery or n.stale or data.paused or data.reviewing then return end
+    local key = drafts.memoKey(data.session, owner, n)
+    if not key then return end
     local dock = el(parent, 'dock', 'footer', { class = 'dock' })
-    local key = n.key
-    local draft = drafts[key] or ''
-    local form = el(dock, 'form' .. key, 'div', { class = 'composer' })
+    local draft = drafts.memo(key)
+    local form = el(dock, 'form-' .. n.key, 'div', { class = 'composer' })
     el(form, 'memo', 'textarea', {
         class = 'memo', rows = '1', value = draft, placeholder = '방향을 바꿀 메모를 작성하세요…',
         ['aria-label'] = '전송하지 않는 참여 메모',
-        on = { focus = function() follow = false end, input = function(ui, ev)
-            local old = drafts[key] or ''
-            drafts[key] = if ev.value == '' then nil else ev.value
-            follow = false
-            if (old == '') ~= (ev.value == '') or (#old <= 4096) ~= (#ev.value <= 4096) then render(ui) end
-        end },
+        on = {
+            focus = function() follow = false end,
+            keydown = function(ui, ev) if linuxExitKey(ev) then requestExit(ui) end end,
+            input = function(ui, ev)
+                local old = drafts.memo(key)
+                drafts.setMemo(key, ev.value)
+                follow = false
+                if (old == '') ~= (ev.value == '') or (#old <= 4096) ~= (#ev.value <= 4096) then render(ui) end
+            end,
+        },
     })
     ring(form)
     local action = if draft == '' then '대화 보기' else '대화에서 메모 이어 쓰기'
     button(form, 'chat', 'icon submit', action, 'chat', function(ui) openChat(ui, 'select', n) end)
     local hint = el(dock, 'hint', 'div', {class = 'row memo-hint'})
-    label(hint, 'target', 'small ellipsis', n.name .. '  ·  ' .. n.title)
+    label(hint, 'target', 'small ellipsis', if n == owner then n.title else n.name .. '  ·  담당 ' .. owner.name)
     local how = if #draft > 4096 then '4 KiB 이내로 줄여 주세요.'
         elseif draft == '' then '대화에서 이어 쓰기' else '대화에서 확인 후 전송'
     label(hint, 'how', 'small', how)
 end
 
+local function needsInput(n)
+    return n.kind == 'agent' and n.state == 'waiting' and not n.stale and not n.cached and not n.unread and not n.delivery
+end
+
+local function welcome(parent, attention)
+    local hero = el(parent, 'empty', 'section', {class = 'empty home-hero'})
+    local copy = el(hero, 'copy', 'div', {class = 'column home-welcome-copy'})
+    label(copy, 'kicker', 'home-kicker', 'Cataly 작업 공간')
+    el(copy, 'title', 'h1', {class = 'home-title', text = '무엇을 함께\n해 볼까요?'})
+    if data.root then
+        label(copy, 'how', 'muted home-intro', 'OMP를 시작하지 않고 초안을 작성할 수 있어요.')
+        button(copy, 'new', 'primary', '새 대화 열기', 'plus', newChat, blocked() or data.paused)
+    else
+        label(copy, 'how', 'muted home-intro', '작업할 폴더를 선택하고 대화를 시작하세요.')
+        button(copy, 'new', 'primary', '프로젝트 열기', 'folder',
+            function(ui) showPanel(ui, 'projects') end, blocked() or data.paused)
+    end
+    local art = el(hero, 'art', 'div', {class = 'home-orbit', ['aria-hidden'] = 'true'})
+    local accents = math.min(attention, 8)
+    if not kit.memo(art, accents) then el(art, 'orbit', 'div', {class = 'orbit', canvas = symbols.orbit(accents)}) end
+end
+
 local function home(parent)
     local scroll = el(parent, 'home', 'div', {class = 'scroll'})
     local content = el(scroll, 'content', 'section', {class = 'content home'})
-    local hero = el(content, 'hero', 'div', { class = 'hero' })
-    local waiting = data.waiting
-    local running = count(nil, 'working')
-    local total = if waiting > 0 then waiting else running
-    if total > 0 then
-        label(hero, 'count', if total > 9 then 'hero-number double' else 'hero-number', tostring(total))
+    local attention = data.attentionCount or 0
+    local blank = #data.nodes == 0
+    if blank then welcome(content, attention) end
+
+    local project = el(content, 'project', 'section', {class = 'project home-project', ['aria-label'] = '현재 프로젝트'})
+    local name = el(project, 'name', 'div', {class = 'column grow'})
+    label(name, 'heading', 'section-title', '현재 프로젝트')
+    label(name, 'root', 'path current-project-path', data.root or '아직 선택한 폴더가 없어요.')
+    if data.root or not blank then
+        button(project, 'change', 'flat project-switch', '폴더 열기', 'folder', function(ui) showPanel(ui, 'projects') end,
+            blocked() or data.paused or data.reviewing)
     end
-    local copy = el(hero, 'copy', 'div', { class = if total == 0 then 'hero-copy welcome' else 'hero-copy' })
-    label(copy, 'line1', '', if waiting > 0 then '건이 답변을' elseif running > 0 then '건의 작업이' else '무엇을 함께')
-    label(copy, 'line2', if waiting > 0 then 'waiting' else '', if waiting > 0 then '기다려요' elseif running > 0 then '진행 중이에요' else '해 볼까요?')
-    local art = el(hero, 'art', 'div', { class = 'orbit-frame', ['aria-hidden'] = 'true' })
-    if not kit.memo(art, waiting) then el(art, 'orbit', 'div', { class = 'orbit', canvas = symbols.orbit(waiting) }) end
-    if waiting > 0 then
+    if attention > 0 then
+        local title = el(content, 'attention', 'div', {class = 'section-head'})
+        label(title, 'title', 'section-title grow', '확인이 필요한 작업 · ' .. attention .. '건')
+        button(title, 'inbox', 'quiet', '모두 보기', 'bell', function(ui) showPanel(ui, 'inbox') end, blocked())
+        local shown = 0
         for _, n in data.nodes do
-            if n.kind ~= 'agent' or n.state ~= 'waiting' then continue end
+            if not needsInput(n) then continue end
             local row = el(content, n.key, 'button', {class = 'request', on = {click = function(ui) choose(ui, n) end}})
             icon(row, 'chat', 'request-icon')
             local about = el(row, 'about', 'div', {class = 'column grow'})
-            label(about, 'meta', 'small waiting', '입력 대기  ·  ' .. n.name)
+            label(about, 'meta', 'small waiting', '원본 입력 대기  ·  ' .. n.name)
             label(about, 'text', 'request-title ellipsis', n.title)
             label(row, 'action', 'pill', '확인하기')
+            shown += 1
+            if shown == 2 then break end
         end
     end
+
+    results.recap(content, resultControls)
+    if blank then return end
     local titles = el(content, 'section', 'div', { class = 'section-head' })
-    label(titles, 'title', 'section-title grow', if running > 0 then '진행 중' else '현재 작업')
-    if #data.nodes > 0 then button(titles, 'new', 'flat', '새 대화', 'plus', newChat) end
-    button(titles, 'board', 'quiet', '작업 보드', 'go', function(ui) navigate(ui, 3) end)
+    label(titles, 'title', 'section-title grow', '최근 작업')
+    if data.root then button(titles, 'new', 'flat', '새 대화', 'plus', newChat, blocked() or data.paused) end
+    button(titles, 'board', 'quiet', '작업 보드', 'go', function(ui) navigate(ui, 3) end, blocked())
     local shown = 0
     local list = el(content, 'tasks', 'div', { class = 'list' })
     for _, n in data.nodes do
-        if (n.kind ~= 'agent' or n.state ~= 'waiting') and (running == 0 or n.state == 'working' and not n.stale) then
-            line(list, n, function(ui) choose(ui, n) end)
-            shown += 1
-            if shown == 5 then break end
-        end
+        line(list, n, function(ui) choose(ui, n) end)
+        shown += 1
+        if shown == 5 then break end
     end
-    if #data.nodes == 0 then empty(content, '아직 열린 작업이 없어요')
-    elseif shown == 0 then label(content, 'none', 'muted', '입력을 기다리는 작업만 있어요.') end
     if data.truncated then label(content, 'more', 'small tail', '관측된 일부 활동만 표시합니다. 전체 내용은 원본에서 확인하세요.') end
-    composer(parent, active())
 end
 
 -- Keep captions in Tern's text layout engine. Canvas drawing runs do not
@@ -347,98 +453,27 @@ local function whiteboard(parent)
     if data.truncated then label(space, 'partial', 'small partial', '일부 기록만 표시 중') end
 end
 
-local function textMap(parent, n)
-    local text = n.reply or n.prompt
-    if not text then return end
-    local section = el(parent, 'result', 'section', {class = 'result'})
-    local top = el(section, 'top', 'div', {class = 'section-head'})
-    label(top, 'title', 'section-title', if n.reply then '최근 응답' else '요청 내용')
-    button(top, 'switch', 'quiet', if raw then '구조 보기' else '텍스트 보기', if raw then 'graph' else 'file', function(ui)
-        raw = not raw; render(ui)
-    end)
-    if raw then label(section, 'text', 'prose', text); return end
-    -- Paragraph boundaries are evidence, not a model-generated summary. The
-    -- amount of filled ink is the relative text length, never job progress.
-    local blocks, longest = {}, 1
-    for piece in text:gmatch('[^\n]+') do
-        if piece:find('%S') then
-            table.insert(blocks, piece)
-            longest = math.max(longest, utf8.len(piece))
-            if #blocks == 8 then break end
-        end
-    end
-    local rows = el(section, 'structure', 'div', {class = 'structure'})
-    for i, piece in blocks do
-        local row = el(rows, i, 'button', { class = 'paragraph', on = {click = function(ui)
-            reveal = if reveal == i then nil else i; render(ui)
-        end}})
-        label(row, 'index', 'small', string.format('%02d', i))
-        local ink = el(row, 'ink', 'div', {class = 'ink'})
-        el(ink, 'size', 'div', {class = 'bar-ink', ['--length'] = tostring(math.max(4, 100 * utf8.len(piece) / longest)) .. '%'})
-        label(row, 'text', if reveal == i then 'grow detail-text' else 'grow ellipsis', piece)
-    end
-    if #blocks == 8 then label(section, 'hint', 'small', '첫 8줄  ·  전체 발췌는 텍스트 보기에서 확인하세요.') end
-end
-
-local function detail(parent, n)
-    if not n then empty(parent, '이 작업은 더 이상 보이지 않아요'); return end
-    local scroll = el(parent, 'detail' .. n.key, 'div', {class = 'scroll'})
-    local content = el(scroll, 'content', 'article', {class = 'content detail'})
-    local headerRow = el(content, 'meta', 'div', {class = 'row meta'})
-    status(headerRow, n)
-    if n.model then label(headerRow, 'model', 'muted ellipsis', n.model) end
-    if n.tools then label(headerRow, 'tools', 'muted', '도구 ' .. n.tools .. '회') end
-    el(headerRow, 'sp', 'div', {class = 'grow'})
-    if n.state ~= 'exited' then
-        local owner = agentAt(n.pane)
-        if not owner or not owner.chat then
-            button(headerRow, 'join', 'primary', '원본 터미널 열기', 'terminal', function(ui) join(ui, n) end)
-        else
-            button(headerRow, 'chat', 'primary', if n.kind == 'task' then '담당 대화로' else '대화 보기', 'chat',
-                function(ui) openChat(ui, 'select', n) end)
-        end
-    end
-    label(content, 'title', 'page-title', n.title)
-    if n.owner and byKey[n.owner] then
-        button(content, 'owner', 'quiet', byKey[n.owner].name .. '에서 위임', 'back', function(ui) choose(ui, byKey[n.owner]) end)
-    end
-    if n.prompt and n.reply and n.prompt ~= n.title then label(content, 'request', 'prose', n.prompt) end
-    if #n.events > 0 then
-        local steps = el(content, 'trace', 'div', { class = 'trace' })
-        label(steps, 'title', 'section-title', '최근 활동')
-        for i, event in n.events do
-            local step = el(steps, i, 'div', {class = 'step', motion = { flip = 180 }})
-            el(step, 'dot', 'span', {class = 'dot ' .. event.state})
-            label(step, 'tool', 'tool ellipsis', event.tool)
-            label(step, 'target', 'step-target', event.target)
-            status(step, event)
-        end
-    end
-    local children
-    for _, row in data.nodes do
-        if row.owner == n.key then
-            if not children then
-                children = el(content, 'children', 'div', {class = 'list sub-list'})
-                label(children, 'title', 'section-title', '위임한 작업')
-            end
-            line(children, row, function(ui) choose(ui, row) end)
-        end
-    end
-    textMap(content, n)
-    if n.partial then label(content, 'partial', 'small tail', if n.stale then '이전 관측이에요. 원본에서 최신 내역을 확인하세요.'
-        else '일부 기록이에요. 원본에서 최신 대화와 도구 사용 내역을 확인하세요.') end
-    composer(parent, n)
-end
-
 local phases = {
-    queued = '전달 확인 중', working = '응답 중', waiting = '입력 또는 승인 필요',
+    queued = '전달 확인 중', working = '응답 중', waiting = '원본 입력이 필요해요',
     stopping = '중지 요청 중', unconfirmed = '전달 여부 미확인', unavailable = '연결 확인 필요',
     failed = '전송 실패', exited = '대화 종료',
 }
-local function draftState(text)
-    if #text > 4096 then return '4 KiB 이내로 줄여 주세요.' end
-    if text:find('[%z\1-\8\11-\31\127]') or text:find('\194[\128-\159]') then return '제어 문자를 제거해 주세요.' end
-    if not text:find('%S') then return '' end
+local deliveryHelp =
+    '전달 여부가 확정되지 않아 원본으로 바로 이동할 수 없어요. 같은 메시지를 다시 보내지 말고, Tern으로 돌아가 해당 대화를 직접 확인하세요.'
+
+local function sameChat(c)
+    local now = data.chat
+    return page == 2 and data.localHost and not data.reviewing and now and now.visible
+        and c.token == now.token and c.draftKey == now.draftKey and c.pane == now.pane and c.root == now.root
+end
+
+local function canSend(c)
+    return sameChat(c) and data.chat.canSend and c.draftKey and not blocked() and not data.paused and not data.error
+end
+
+local function canAttach(c)
+    return sameChat(c) and c.root and c.draftKey and data.chat.phase ~= 'exited' and not blocked()
+        and not data.paused and not data.error
 end
 
 local commands = {['/agents']='agents', ['/model']='roles', ['/switch']='switch'}
@@ -449,85 +484,187 @@ local effortNames = {
 local function menuCommand(text)
     return commands[text:match('^%s*(/%a+)%s*$')]
 end
-local function openPicker(ui, c, kind, key)
-    if pickerRequest or data.picker or opening or sending or data.paused or not c.canSend then return end
-    if key and menuCommand(drafts[key] or '') == kind then drafts[key] = nil end
-    -- The native textarea also processes Enter and Alt+P as edits. Replace
-    -- its field on a menu gesture so the command never leaks into a draft.
-    editorRevision += 1
-    preparedDraft = if not c.pane then c.root else nil
+local function sendProblem(d, text)
+    if #d.files > 0 and menuCommand(text) then return '첨부 파일과 함께 설정 명령을 실행할 수 없어요.' end
+    return drafts.problem(d, text)
+end
+
+local function openPicker(ui, c, kind, consume, shortcutGesture)
+    if not canSend(c) then return end
+    local d = drafts.draft(c.draftKey)
+    if consume and d and #d.files == 0 and menuCommand(d.text) == kind then drafts.setText(d, '') end
+    -- Prevent the underlying field from handling a menu keystroke as an edit.
+    if consume or shortcutGesture then editorRevision += 1 end
     pickerRequest = kind
     ui.focus('app')
     ui.send(c.token, 'picker-open', kind)
     render(ui)
 end
 
-local function chatComposer(parent, c, key)
-    local draft = drafts[key] or ''
-    local problem = draftState(draft)
-    local function submit(ui)
-        local text = drafts[key] or ''
-        if sending or opening or pickerRequest or data.picker or data.paused or not c.canSend or draftState(text) ~= nil then return end
-        local kind = menuCommand(text)
-        if kind then openPicker(ui, c, kind, key); return end
-        sending = {token = c.token, key = key, text = text}
-        ui.focus('app')
-        ui.send(c.token, 'send', text)
-        render(ui)
+local function dispatch(ui, c, d, text)
+    local files
+    if #d.files > 0 then
+        files = {}
+        for i, file in d.files do files[i] = file.id end
     end
+    sending = {token = c.token, session = data.session, draft = d, edit = d.edit, files = files}
+    focusEditor = true
+    ui.send(c.token, 'send', text)
+    render(ui)
+end
+
+local function submit(ui, c, d)
+    if dialog or not canSend(c) or sendProblem(d, d.text) ~= nil then return end
+    local kind = menuCommand(d.text)
+    if kind then openPicker(ui, c, kind, true); return end
+    if #d.files == 0 and not d.mayReference then dispatch(ui, c, d, d.text); return end
+    local edit, filesEdit = d.edit, d.filesEdit
+    local state = {text = drafts.message(d), token = c.token}
+    state.confirm = function(u)
+        if dialog ~= state then return end
+        if state.session == data.session and state.root == data.root and canSend(c)
+            and d.edit == edit and d.filesEdit == filesEdit then
+            dialog = nil
+            dispatch(u, c, d, state.text)
+        else
+            uiNotice = '대화나 첨부 파일이 바뀌었어요. 메시지를 다시 확인해 주세요.'
+            closePanel(u)
+        end
+    end
+    showPanel(ui, 'preview', state)
+end
+
+local function chatComposer(parent, c)
+    local d = drafts.draft(c.draftKey, true)
+    local draft = d.text
+    local problem = sendProblem(d, draft)
+    local command = menuCommand(draft)
+    local mayReference = d.mayReference
+    local preview = mayReference or #d.files > 0
     local dock = el(parent, 'dock', 'div', {class = 'column chat-dock'})
-    local form = el(dock, 'form-' .. c.token .. '-' .. editorRevision, 'div', {class = 'column chat-form'})
+    local form = el(dock, 'form-' .. c.draftKey .. '-' .. editorRevision, 'div', {class = 'column chat-form'})
     editor = el(form, 'input', 'textarea', {
         class = 'message', rows = '3', value = draft, ['aria-label'] = '메시지',
+        readonly = if sending then 'true' else nil,
         placeholder = if c.pane then '이어 할 일을 적어 주세요…' else '무엇을 도와드릴까요?',
         keys = {['ctrl+enter'] = 'send', ['cmd+enter'] = 'send', ['alt+p'] = 'models'},
         on = {
             shortcut = function(ui, ev)
-                if ev.value == 'send' then submit(ui)
-                elseif ev.value == 'models' then openPicker(ui, c, 'switch', key) end
+                if ev.value == 'send' then submit(ui, c, d)
+                elseif ev.value == 'models' and not dialog then openPicker(ui, c, 'switch', false, true) end
             end,
             keydown = function(ui, ev)
-                if ev.alt and not ev.primary and not ev.secondary and ev.value:lower() == 'p' then
-                    openPicker(ui, c, 'switch', key)
-                elseif ev.value == 'Enter' and not ev.shift and menuCommand(drafts[key] or '') then
-                    submit(ui)
+                if linuxExitKey(ev) then requestExit(ui)
+                elseif ev.alt and not ev.shift and not ev.primary and not ev.secondary and ev.value:lower() == 'p' then
+                    if not dialog then openPicker(ui, c, 'switch', false, true) end
+                elseif ev.value == 'Enter' and not ev.shift and menuCommand(d.text) then
+                    submit(ui, c, d)
                 end
             end,
             input = function(ui, ev)
-                if pickerRequest or data.picker then return end
-                drafts[key] = if ev.value == '' then nil else ev.value
-                if key == 'new' then newRoot = c.root end
-                if draftState(ev.value) ~= problem or menuCommand(draft) ~= menuCommand(ev.value) then render(ui) end
+                if sending or not sameChat(c) or pickerRequest or data.picker then return end
+                drafts.setText(d, ev.value)
+                if sendProblem(d, ev.value) ~= problem or menuCommand(ev.value) ~= command
+                    or d.mayReference ~= mayReference then render(ui) end
             end,
         },
     }).key
+    if #d.files > 0 then
+        local chips = el(form, 'attachments', 'div', {class = 'attachments', role = 'group', ['aria-label'] = '첨부 파일'})
+        for _, file in d.files do
+            local chip = el(chips, file.id, 'div', {class = 'attach-chip', title = file.path})
+            icon(chip, 'file', 'glyph tiny')
+            local basename = file.path:match('[^/]+$') or file.path
+            label(chip, 'name', 'ellipsis', basename)
+            button(chip, 'remove', 'icon attach-remove', basename .. ' 첨부 삭제', 'x', function(ui)
+                if sameChat(c) and not dialog and not sending then
+                    drafts.remove(d, file.id)
+                    ui.focus(editor)
+                    render(ui)
+                end
+            end, sending ~= nil)
+        end
+    end
+    if d.issue then
+        el(form, 'issue', 'span', {class = 'small attach-issue', role = 'status', text = d.issue})
+    end
     local actions = el(form, 'actions', 'div', {class = 'row chat-actions'})
-    icon(actions, 'folder')
-    el(actions, 'root', 'span', {class = 'small grow ellipsis', text = c.root or '작업 폴더 확인 필요', title = c.root})
-    local locked = not c.canSend or data.paused or sending or pickerRequest or data.picker
+    local locked = not canSend(c)
+    button(actions, 'attach', 'icon attach-open', '파일 첨부', 'paperclip', function(ui) showPanel(ui, 'attach') end, not canAttach(c))
+    el(actions, 'root', 'span', {class = 'small grow ellipsis chat-project-path',
+        text = c.root or '작업 폴더 확인 필요', title = c.root})
     button(actions, 'agents', 'flat agent-settings', '에이전트', 'team',
-        function(ui) openPicker(ui, c, 'agents', key) end, locked)
+        function(ui) openPicker(ui, c, 'agents') end, locked)
     button(actions, 'roles', 'icon role-settings', '모델과 역할 설정  ·  /model', 'adjust',
-        function(ui) openPicker(ui, c, 'roles', key) end, locked)
+        function(ui) openPicker(ui, c, 'roles') end, locked)
     local model = c.model or 'OMP 기본 설정'
     if c.effort then model ..= '  ·  ' .. (effortNames[c.effort] or c.effort) end
     button(actions, 'model', 'flat model-name', model, 'down',
-        function(ui) openPicker(ui, c, 'switch', key) end, locked)
+        function(ui) openPicker(ui, c, 'switch') end, locked)
     if c.canInterrupt then
         button(actions, 'stop', 'icon submit stop', '응답 중지', 'stop', function(ui)
-            ui.focus(editor)
-            ui.send(c.token, 'interrupt', '')
-        end, data.paused)
+            if sameChat(c) and not blocked() and not data.paused then
+                ui.focus(editor)
+                ui.send(c.token, 'interrupt', '')
+            end
+        end, data.paused or blocked())
     else
-        button(actions, 'send', 'icon submit send', if menuCommand(draft) then '설정 열기' else '전송', 'up', submit,
-            locked or problem ~= nil)
+        local name = if command then '설정 열기' elseif preview then '파일 참조가 있는 메시지 미리보기' else '전송'
+        button(actions, 'send', 'icon submit send', name, 'up', function(ui) submit(ui, c, d) end, locked or problem ~= nil)
     end
     local hint = el(dock, 'hint', 'div', {class = 'row send-hint'})
-    if menuCommand(draft) then label(hint, 'cmd', 'small working', 'Enter로 설정 열기  ·  메시지로 전송하지 않아요.')
-    elseif problem and problem ~= '' then label(hint, 'limit', 'small waiting', problem)
-    elseif not c.pane then label(hint, 'policy', 'small', '설정이나 전송을 누르면 이 폴더에서 설치된 OMP를 시작합니다.')
-    elseif key ~= selected and byKey[key] then label(hint, 'task', 'small ellipsis', byKey[key].name .. '  ·  담당 대화로 전송') end
-    if data.sendShortcut and not menuCommand(draft) then label(hint, 'keys', 'small send-keys', data.sendShortcut .. '로 전송') end
+    if problem and problem ~= '' then label(hint, 'limit', 'small waiting', problem)
+    elseif command then label(hint, 'cmd', 'small working', 'Enter로 설정 열기  ·  메시지로 전송하지 않아요.')
+    elseif mayReference then label(hint, 'policy', 'small', 'OMP가 본문의 @ 경로에서 파일을 읽을 수 있어요. 보내기 전에 메시지를 확인하세요.')
+    elseif #d.files > 0 then label(hint, 'policy', 'small', '첨부 경로와 최종 메시지를 확인한 후에만 전송해요.')
+    elseif not c.pane then label(hint, 'policy', 'small', '설정이나 전송을 누르면 이 폴더에서 설치된 OMP를 시작합니다.') end
+    if data.sendShortcut and not command then
+        label(hint, 'keys', 'small send-keys', data.sendShortcut .. (if preview then '로 미리보기' else '로 전송'))
+    end
+end
+
+local function messageKey(c, i)
+    return tostring(c.messages[i].id)
+end
+
+local function messageStamp(c)
+    local cache = transcriptCache
+    if cache and cache.key == c.draftKey and cache.pane == c.pane
+        and cache.root == c.root and cache.session == data.session then
+        local old = cache.messages
+        if old == c.messages then return cache end
+        if #old == #c.messages then
+            local same = true
+            for i, msg in c.messages do
+                local prior = old[i]
+                if prior.id ~= msg.id or prior.role ~= msg.role or prior.text ~= msg.text or prior.cut ~= msg.cut then
+                    same = false
+                    break
+                end
+            end
+            if same then return cache end
+        end
+    end
+    transcriptCache = {key = c.draftKey, pane = c.pane, root = c.root, session = data.session, messages = c.messages}
+    return transcriptCache
+end
+
+local function jump(ui, index)
+    local c = data.chat
+    if not c or not transcript or not sameChat(c) or not c.messages[index] then return end
+    local key = kit.key(transcript, messageKey(c, index))
+    if not view.has(key) then return end
+    ui.focus(key)
+    ui.scroll_into_view(key, 'center')
+end
+
+local function loadOlder(ui, c, scroll)
+    if not sameChat(c) or not c.more or (olderRequest and olderRequest.busy) or blocked() or data.paused then return end
+    olderRequest = {token = c.token, key = c.draftKey, busy = true,
+        first = if #c.messages > 0 then c.messages[1].id else nil}
+    ui.focus(scroll)
+    ui.send(c.token, 'older', '')
+    render(ui)
 end
 
 local function chat(parent)
@@ -544,50 +681,140 @@ local function chat(parent)
         if n.chat then
             local title = if not n.prompt and not n.reply then '새 대화  ·  ' .. (n.model or n.name) else n.title
             button(choices, n.key, if current == n then 'flat chosen' else 'flat', title, 'chat',
-                function(ui) openChat(ui, 'select', n) end)
+                function(ui) openChat(ui, 'select', n) end, blocked())
         end
     end
-    if c.pane or not blank or c.error then button(top, 'new', 'flat', '새 대화', 'plus', newChat) end
+    button(top, 'search', 'icon chat-search', '대화와 작업 검색', 'search', function(ui) showPanel(ui, 'search') end, blocked())
+    if c.pane or not blank or c.error then button(top, 'new', 'flat', '새 대화', 'plus', newChat, blocked() or data.paused) end
     local body = el(parent, 'chat', 'section', {class = if blank then 'column chat-page compose' else 'column chat-page'})
     if blank then
         local intro = el(body, 'intro', 'div', {class = 'column chat-intro'})
         ring(intro)
         label(intro, 'title', 'page-title', '무엇을 함께 할까요?')
     else
-        local scroll = el(body, 'log-' .. tostring(c.pane), 'div', {class = 'scroll transcript', follow = true})
-        if c.partial then label(scroll, 'partial', 'small', '최근 대화 일부만 표시합니다.') end
-        local function outgoing(id, text, pending)
-            local row = el(scroll, id, 'div', {class = if pending then 'row outgoing unconfirmed' else 'row outgoing'})
-            label(row, 'body', 'question', text)
+        local scroll = el(body, 'log-' .. (c.draftKey or 'unavailable'), 'div', {class = 'scroll transcript', follow = true,
+            tabindex = '-1', ['aria-label'] = '대화 기록'})
+        if c.more then
+            local loading = olderRequest and olderRequest.busy
+            button(scroll, 'older', 'flat older-messages', if loading then '이전 메시지를 읽는 중' else '이전 메시지 불러오기',
+                'up', function(ui) loadOlder(ui, c, scroll.key) end, blocked() or loading or data.paused)
         end
-        for i, msg in c.messages do
-            if msg.role == 'user' then outgoing(i, msg.text)
-            elseif msg.role == 'assistant' then
-                local answer = el(scroll, i, 'div', {class = 'answer'})
-                local name = el(answer, 'from', 'div', {class = 'row'})
-                ring(name)
-                label(name, 'name', 'bold', 'Cataly')
-                label(answer, 'text', 'prose', msg.text)
+        if c.partial then label(scroll, 'partial', 'small', '보이는 일부 대화만 표시합니다.') end
+        local messages = el(scroll, 'messages', 'div', {})
+        transcript = messages
+        if not kit.memo(messages, messageStamp(c)) then
+            local listKey, draftKey, pane, root, session = messages.key, c.draftKey, c.pane, c.root, data.session
+            local function copyMessage(parentRow, index, msg)
+                button(parentRow, 'copy', 'icon copy-message', '표시된 메시지 복사', 'copy', function(ui)
+                    local now = data.chat
+                    local visible = now and now.messages[index]
+                    if transcript and transcript.key == listKey and now and now.visible and now.draftKey == draftKey
+                        and now.pane == pane and now.root == root and data.session == session
+                        and visible and visible.id == msg.id and visible.text == msg.text then
+                        copy(ui, visible.text)
+                    end
+                end)
+            end
+            for i, msg in c.messages do
+                local key = messageKey(c, i)
+                local row = el(messages, key, 'div', {class = if msg.role == 'user' then 'row outgoing' else 'answer',
+                    tabindex = '-1'})
+                if msg.role == 'user' then
+                    local words = el(row, 'body', 'div', {class = 'column question-wrap'})
+                    label(words, 'text', 'question', msg.text)
+                    if msg.cut then label(words, 'cut', 'small message-cut', '표시 길이 제한 · 일부 메시지') end
+                    copyMessage(row, i, msg)
+                elseif msg.role == 'assistant' then
+                    local name = el(row, 'from', 'div', {class = 'row'})
+                    ring(name)
+                    label(name, 'name', 'bold grow', 'Cataly')
+                    copyMessage(name, i, msg)
+                    label(row, 'text', 'prose', msg.text)
+                    if msg.cut then label(row, 'cut', 'small message-cut', '표시 길이 제한 · 일부 메시지') end
+                end
             end
         end
-        if c.pending then outgoing('pending', c.pending, true) end
+        if c.pending then
+            local row = el(scroll, 'pending', 'div', {class = 'row outgoing unconfirmed'})
+            label(row, 'text', 'question question-wrap', c.pending)
+        end
         if #c.messages == 0 and not c.pending then label(scroll, 'none', 'muted', '아직 표시할 메시지가 없어요.') end
-    end
-    if c.pane and not current and c.phase == 'queued' then
-        focusEditor = true
     end
     if phases[c.phase] or sending then
         local state = el(body, 'phase', 'div', {class = 'row chat-state'})
         el(state, 'dot', 'span', {class = 'dot ' .. c.phase})
         label(state, 'status', 'small grow', if sending then '요청 확인 중' else phases[c.phase])
-        if current and (c.phase == 'waiting' or c.phase == 'unconfirmed' or c.phase == 'unavailable' or c.phase == 'failed') then
-            button(state, 'original', 'quiet', if c.phase == 'waiting' then '원본에서 확인' else '원본 터미널 열기',
-                'terminal', function(ui) join(ui, current) end)
+        if current and not sending and not c.pending and not current.delivery
+            and (c.phase == 'waiting' or c.phase == 'unavailable' or c.phase == 'failed') then
+            if c.phase == 'waiting' then
+                local original = el(state, 'original', 'button', {class = 'quiet', keys = {enter = 'stay'},
+                    ['aria-keyshortcuts'] = 'Space', title = 'Space 키로 원본에서 확인',
+                    disabled = if blocked() or data.paused then 'true' else nil,
+                    on = {click = function(ui) join(ui, current) end, shortcut = function() end}})
+                icon(original, 'terminal')
+                label(original, 'label', 'btn-label', '원본에서 확인')
+            else
+                button(state, 'original', 'quiet', '원본 터미널 열기', 'terminal', function(ui) join(ui, current) end,
+                    blocked() or data.paused)
+            end
         end
     end
     notice(body, 'error', c.error)
-    local key = if current then memoKey or current.key elseif blank then 'new' else nil
-    if key and c.phase ~= 'exited' then chatComposer(body, c, key) end
+    if sending or c.phase == 'queued' or c.phase == 'unconfirmed' or (current and current.delivery) then
+        notice(body, 'delivery', deliveryHelp)
+    end
+    if c.draftKey and c.phase ~= 'exited' then chatComposer(body, c) end
+end
+
+local function pathInProject(path)
+    return (if data.root == '/' then '' else data.root) .. '/' .. path
+end
+
+local function reviewIsCurrent(selection)
+    local e = data.reviewExcerpt
+    local f = data.files
+    return page == 4 and data.localHost and data.reviewing and f and f.view and not f.busy and not f.disconnected
+        and e and e.id == selection.id and f.view.path == e.path and (f.view.diff == true) == e.diff and f.view.offset == e.offset
+        and data.session == selection.session and data.root == selection.root
+end
+
+local function reviewFeedback(ui, selection)
+    if not reviewIsCurrent(selection) or blocked() or not selection.first or not selection.last then return end
+    local e = data.reviewExcerpt
+    local base = if e.diff then 0 else e.offset
+    local source = if e.diff then '표시된 변경 비교' else '표시된 파일'
+    local provenance = ('%s에서 인용 · %s\n바이트 범위: %d–%d (끝 제외%s)'):format(source,
+        pathInProject(e.path), base + selection.first, base + selection.last, if e.diff then ', 비교 표시본 기준' else '')
+    quoteInChat(ui, 'new', nil, provenance .. '\n\n' .. e.text:sub(selection.first + 1, selection.last))
+end
+
+local function reviewExcerpt(parent, selection)
+    local e = data.reviewExcerpt
+    local body = el(parent, 'excerpt', 'div', {class = 'column review-selection'})
+    local function selectText(ui, ev)
+        if not reviewIsCurrent(selection) or not ev.anchor or not ev.caret then return end
+        local first, last = math.min(ev.anchor, ev.caret), math.max(ev.anchor, ev.caret)
+        if first == last or first < 0 or last > #e.text then first, last = nil, nil end
+        if selection.first ~= first or selection.last ~= last then
+            selection.first, selection.last = first, last
+            render(ui)
+        end
+    end
+    label(body, 'instructions', 'small', if e.cut then '표시본 앞부분이에요. 인용할 부분을 선택하세요.'
+        else '인용할 부분을 선택하세요. 작성창으로만 옮기고 자동으로 보내지 않아요.')
+    local field = el(body, 'text-' .. e.id, 'textarea', {class = 'review-excerpt-text', value = e.text, readonly = 'true',
+        ['aria-label'] = '표시된 파일에서 인용할 텍스트', on = {pointerup = selectText, click = selectText, keyup = selectText}})
+    if reviewFocus == true then reviewFocus = field.key end
+    local foot = el(body, 'actions', 'div', {class = 'row review-actions'})
+    label(foot, 'range', 'small grow', if selection.first
+        then (selection.last - selection.first) .. '바이트 선택됨' else '선택된 텍스트 없음')
+    button(foot, 'cancel', 'quiet', '검토 보기로', 'back', function(ui)
+        ui.focus('app')
+        reviewSelection = nil
+        render(ui)
+    end)
+    button(foot, 'feedback', 'primary review-feedback', '인용해 피드백 쓰기', 'chat',
+        function(ui) reviewFeedback(ui, selection) end, not selection.first or blocked() or data.paused)
 end
 
 local function computer(parent)
@@ -641,16 +868,28 @@ local function computer(parent)
         return
     end
     local info = el(doc, 'meta', 'div', {class = 'row file-info'})
-    label(info, 'path', 'ellipsis grow bold', (if file.diff then '변경  /  ' else '') .. file.path)
+    el(info, 'path', 'span', {class = 'ellipsis grow bold', text = (if file.diff then '변경  /  ' else '') .. file.path, title = file.path})
+    if not blocked and file.bytes > 0 then
+        button(info, 'copy', 'icon review-copy', '파일 검토의 표시본 전체 복사', 'copy', function(ui) reading(ui, 'copy', file.path) end)
+        button(info, 'excerpt', 'icon review-excerpt', '표시된 내용에서 인용할 부분 선택', 'chat',
+            function(ui) reading(ui, 'excerpt', file.path) end)
+    end
     if not blocked and not file.diff then
         if file.offset > 0 then button(info, 'prev', 'icon', '이전 쪽', 'back', function(ui) reading(ui, 'prev') end) end
         if file.offset + file.bytes < file.total then button(info, 'next', 'icon', '다음 쪽', 'chevron', function(ui) reading(ui, 'next') end) end
         if not f.pin then button(info, 'baseline', 'primary', '현재 파일을 기준으로', nil, function(ui) reading(ui, 'pin', file.path) end) end
     end
     if file.bytes == 0 then
-        label(doc, 'empty', 'muted doc-empty', if file.diff then '기준과 같은 내용이에요.' else '빈 파일이에요.')
+        local message = if f.busy then '내용을 확인하고 있어요.'
+            elseif f.disconnected or f.error then '표시할 내용을 확인하지 못했어요.'
+            elseif not file.diff then '빈 파일이에요.'
+            elseif f.pin == file.path and file.offset == 0 and file.total == 0 then '기준과 같은 내용이에요.'
+            else '비교 결과를 확인하지 못했어요.'
+        label(doc, 'empty', 'muted doc-empty', message)
+    elseif reviewSelection and reviewIsCurrent(reviewSelection) then
+        reviewExcerpt(doc, reviewSelection)
     else
-        embedKey = el(doc, 'preview', 'div', { class = 'preview' }).key
+        fileEmbed = el(doc, 'preview', 'div', { class = 'preview' }).key
     end
 end
 
@@ -664,109 +903,348 @@ local function step(ui, delta)
     render(ui)
     ui.scroll_into_view('app/main/board/sheets/' .. selected, 'nearest')
 end
-local function shortcut(ui, ev)
-    if data.picker then
-        if ev.value == 'back' then panel.back(ui, data.picker, panelControls) end
+local function clearDialog(ui)
+    if not dialog then return true end
+    if dialog.kind == 'projects' and data.projects and data.projects.busy then
+        -- Leave the modal trap in place until the window acknowledges cancel.
+        if not dialog.cancelling then
+            dialog.cancelling = true
+            ui.send('projects', 'cancel', '')
+        end
+        return false
+    end
+    dialog = nil
+    return true
+end
+
+closePanel = function(ui)
+    clearDialog(ui)
+    render(ui)
+end
+
+showPanel = function(ui, kind, state)
+    if blocked() then return end
+    if (kind == 'projects' or kind == 'attach' or kind == 'preview') and
+        (not data.localHost or data.reviewing or data.paused) then return end
+    if kind == 'attach' and (not data.chat or not canAttach(data.chat)) then return end
+    if not clearDialog(ui) then render(ui); return end
+    state = state or {}
+    state.kind, state.first, state.session, state.root = kind, true, data.session, data.root
+    if kind == 'attach' then state.token = data.chat.token end
+    dialog = state
+    if kind == 'settings' then ui.send('workspace', 'preferences', '') end
+    render(ui)
+end
+
+local function exitOverlay(ui)
+    ui.send('workspace', 'close', '')
+end
+
+local function exitConfirmation(leave, clean)
+    local state = {kind = 'discard', first = true, clean = clean}
+    state.confirm = function(u)
+        if dialog ~= state or blocked() then return end
+        closePanel(u)
+        leave(u)
+    end
+    return state
+end
+
+requestExit = function(ui, action)
+    if blocked() or (dialog and dialog.kind == 'discard') then return end
+    local leave = action or exitOverlay
+    if not drafts.dirty() then
+        if clearDialog(ui) then leave(ui) else render(ui) end
         return
     end
-    if pickerRequest then return end
-    if ev.value == 'back' then
-        if search then ui.focus('app'); search, filter = false, ''; render(ui)
-        elseif page == 2 then navigate(ui, 1)
+    showPanel(ui, 'discard', exitConfirmation(leave, false))
+end
+
+switchPicker = function(ui, kind)
+    if blocked() or data.reviewing or data.paused then return end
+    local c = data.chat
+    if c and canSend(c) then
+        closePanel(ui)
+        openPicker(ui, c, kind)
+    elseif page ~= 2 then
+        closePanel(ui)
+        openChat(ui, if c and c.root == data.root then 'show' else 'new')
+        uiNotice = '대화 작성창에서 선택한 설정을 열 수 있어요.'
+    end
+end
+
+local function currentNode(prior)
+    local n = prior and byKey[prior.key]
+    if n and n.pane == prior.pane and n.source == prior.source and n.kind == prior.kind then return n end
+end
+
+local function resultFeedback(ui, n, quote)
+    if not isCurrent(n) or not n.source or not quote then return end
+    local content = ('응답에서 인용 · %s\n작업: %s\n\n%s'):format(n.name, n.title, quote)
+    quoteInChat(ui, 'select', n, content)
+end
+
+resultControls = {
+    label = label, button = button, icon = icon, line = line, status = status, composer = composer,
+    choose = choose, agentAt = agentAt, join = join, openChat = openChat, empty = empty,
+    render = function(ui) render(ui) end, copy = copy, feedback = resultFeedback,
+    embed = function(key) resultEmbed = key end,
+}
+local dialogControls = {
+    label = label, button = button, icon = icon, render = function(ui) render(ui) end, close = closePanel,
+    choose = choose, openChat = openChat, navigate = navigate, copy = copy, theme = toggleTheme,
+    show = showPanel, jump = jump, switchPicker = switchPicker, leaveReview = leaveReview,
+}
+
+local function shortcut(ui, ev)
+    local action = ev.value
+    if data.picker then
+        if action == 'back' then picker.back(ui, data.picker, panelControls) end
+        return
+    end
+    if dialog then
+        if action == 'back' then closePanel(ui)
+        elseif action == 'exit' then requestExit(ui) end
+        return
+    end
+    if blocked() then return end
+    if action == 'back' then
+        if page == 2 then navigate(ui, 1)
         elseif page == 5 then navigate(ui, previous)
+        elseif reviewSelection then reviewSelection = nil; ui.focus('app'); render(ui)
         elseif data.reviewing then reading(ui, 'leave')
-        else ui.send('workspace', 'close', '') end
-    elseif ev.value == 'next' then step(ui, 1)
-    elseif ev.value == 'prev' then step(ui, -1)
-    elseif ev.value == 'board' then navigate(ui, 3)
-    elseif ev.value == 'side' then sidebar = not sidebar; render(ui)
-    elseif ev.value == 'focus' then focusBoard(ui)
-    elseif ev.value == 'fit' then graph.fit(); render(ui) end
+        else requestExit(ui) end
+    elseif action == 'exit' then requestExit(ui)
+    elseif action == 'search' then showPanel(ui, 'search')
+    elseif action == 'next' then step(ui, 1)
+    elseif action == 'prev' then step(ui, -1)
+    elseif action == 'board' then navigate(ui, 3)
+    elseif action == 'side' then sidebar = not sidebar; render(ui)
+    elseif action == 'focus' then focusBoard(ui)
+    elseif action == 'fit' then graph.fit(); render(ui) end
 end
 
 render = function(ui)
-    local priorEmbed, pickerFocus = embedKey, nil
-    embedKey, editor = nil, nil
+    local priorFile, priorResult, modalFocus = fileEmbed, resultEmbed, nil
+    fileEmbed, resultEmbed, editor, transcript = nil, nil, nil, nil
     view.render(ui, '', nil, function(root)
-        local keys = { escape = 'back', ['ctrl+b'] = 'side', ['cmd+b'] = 'side', ['ctrl+3'] = 'board', ['cmd+3'] = 'board' }
+        local keys = {escape = 'back', ['ctrl+b'] = 'side', ['cmd+b'] = 'side', ['ctrl+3'] = 'board', ['cmd+3'] = 'board',
+            ['ctrl+k'] = 'search', ['cmd+k'] = 'search'}
+        if data.shortcut then keys[if data.shortcut == '⌘⌥Y' then 'cmd+alt+y' else 'alt+shift+y'] = 'exit' end
         if page == 3 then keys.down = 'next'; keys.up = 'prev'; keys.f = 'focus'; keys['0'] = 'fit' end
-        local app = el(root, 'app', 'div', { class = if sidebar then 'halo' else 'halo collapsed',
-            tabindex = '0', keys = keys, on = { shortcut = shortcut }, ['aria-label'] = 'Cataly' })
+        local app = el(root, 'app', 'div', {class = if sidebar then 'halo' else 'halo collapsed',
+            tabindex = '0', keys = keys, on = {shortcut = shortcut}, ['aria-label'] = 'Cataly'})
         if sidebar then rail(app) end
         local main = el(app, 'main', 'div', {class = 'main'})
         header(main)
         notice(main, 'paused', if data.paused then '업데이트 일시 중단  ·  마지막 확인 ' .. (data.checked or '불가') .. '  ·  이전 상태를 표시합니다.' else nil)
         notice(main, 'notice', data.notice)
-        notice(main, 'draft', if lostDraft then '작업이나 폴더가 바뀌어 해당 초안을 지웠어요. 다른 대화에 전달하지 않았습니다.' else nil)
+        notice(main, 'ui-notice', uiNotice)
         if data.error or not data.localHost then
             notice(main, 'error', data.error or '이 화면은 로컬 Tern 세션에서만 사용할 수 있어요.')
         elseif page == 1 then home(main)
         elseif page == 2 then chat(main)
         elseif page == 3 then whiteboard(main)
         elseif page == 4 then computer(main)
-        else detail(main, active()) end
-        if data.picker then pickerFocus = panel.render(app, ui, data.picker, panelControls) end
+        else
+            local node = active()
+            local owner = node and agentAt(node.pane)
+            if (node and node.delivery) or (owner and owner.delivery) then notice(main, 'delivery', deliveryHelp) end
+            results.detail(main, node, resultControls)
+            composer(main, node)
+        end
+        if data.picker then
+            modalFocus = picker.render(app, ui, data.picker, panelControls)
+        elseif dialog then
+            dialog.blocked = (dialog.cancelling or blocked()) and true or false
+            local c = data.chat
+            dialog.chatLocked = not data.root or (page == 2 and (not c or not canSend(c)))
+                or (page ~= 2 and c and c.root == data.root and not c.canSend)
+            modalFocus = panels.render(app, ui, data, dialog, dialogControls)
+            dialog.first = false
+        end
     end)
-    if embedKey and embedKey ~= priorEmbed then ui.embed(embedKey, 'native', 'preview') end
-    if pickerFocus then ui.focus(pickerFocus)
-    elseif not data.picker and not pickerRequest and page == 2 and focusEditor and editor then
+    if fileEmbed and fileEmbed ~= priorFile then ui.embed(fileEmbed, 'native', 'preview') end
+    if resultEmbed and resultEmbed ~= priorResult then ui.embed(resultEmbed, 'native', 'result') end
+    if modalFocus then ui.focus(modalFocus)
+    elseif not data.picker and not pickerRequest and not dialog and page == 2 and focusEditor and editor then
         ui.focus(editor)
         focusEditor = false
+    elseif type(reviewFocus) == 'string' then ui.focus(reviewFocus) end
+    reviewFocus = nil
+end
+
+local function receiveAttachments(c, receipts)
+    if attachmentAck and (not c or c.token ~= attachmentAck.token) then attachmentAck = nil end
+    if not c or not c.draftKey or not c.visible or data.reviewing or not receipts then return end
+    local last = seenAttachment or 0
+    for _, receipt in receipts do
+        if receipt.token == c.token and receipt.id > last then
+            drafts.attachment(drafts.draft(c.draftKey, true), receipt)
+            last = receipt.id
+        end
+    end
+    if last > (seenAttachment or 0) then
+        seenAttachment = last
+        -- Replica permits ui.send only from its event hook. Coalesce until
+        -- the next real interaction; never generate an event from a render.
+        attachmentAck = {token = c.token, id = last}
     end
 end
 
+local function finishOpening(c)
+    local op = opening
+    if not op then return end
+    if not c or op.session ~= data.session or data.error then opening = nil; return end
+    if not c.visible or (op.token == c.token and (op.op == 'new' or (op.owner and op.owner.pane ~= c.pane))) then
+        if c.error then opening = nil end
+        return
+    end
+    opening = nil
+    if not c.draftKey then return end
+    local owner, node = currentNode(op.owner), currentNode(op.node)
+    local matched = if op.op == 'new' then not c.pane and c.root == op.root
+        elseif op.op == 'select' then owner and node and node.source == owner.surface
+            and c.origin == owner.key and c.pane == owner.pane
+        else true
+    if matched then
+        if op.memo then
+            local text = drafts.memo(op.memo)
+            if text ~= '' then
+                local d = drafts.draft(c.draftKey)
+                if not d or (d.text == '' and #d.files == 0) then
+                    drafts.append(c.draftKey, text)
+                    drafts.setMemo(op.memo, '')
+                else
+                    uiNotice = '담당 대화에 기존 초안이 있어 메모는 작업 페이지에 남겨 두었어요.'
+                end
+            end
+        end
+        if op.text then
+            drafts.append(c.draftKey, op.text)
+            if op.neutralized then uiNotice = '@가 파일 참조로 처리되지 않도록 인용문과 출처에서는 ＠로 바꿨어요.' end
+        end
+    elseif op.text then uiNotice = '대화가 바뀌어 인용을 적어 넣지 않았어요.' end
+end
+
 local function update(ui, model)
-    local oldSession, oldPicker = data and data.session, data and data.picker
-    data, byKey = model, {}
-    for _, n in model.nodes do byKey[n.key] = n end
+    local old = data
+    local oldPicker = old and old.picker
+    local activated = old and model.projects and model.projects.changed > (old.projects and old.projects.changed or 0)
+    data = model
+    table.clear(byKey)
+    local waiting = 0
+    for _, n in model.nodes do
+        byKey[n.key] = n
+        if needsInput(n) then waiting += 1 end
+    end
+    data.waiting = waiting
+    resultControls.byKey = byKey
+    results.sync(model)
+
     local c = model.chat
     if model.picker then pickerRequest = nil
     elseif oldPicker or (pickerRequest and (not c or c.error or model.notice)) then
-        panel.reset()
-        pickerRequest, focusEditor = nil, true
+        picker.reset()
+        pickerRequest, focusEditor = nil, page == 2
     end
-    if preparedDraft and c and c.prepared and c.origin and byKey[c.origin] and byKey[c.origin].source then
-        -- A deliberate settings click prepares the first pane, not a turn.
-        -- Transfer only the blank draft that requested this exact root.
-        if oldSession == model.session and c.root == preparedDraft and not drafts[c.origin] then
-            drafts[c.origin], drafts.new = drafts.new, nil
-        end
-        preparedDraft = nil
-    elseif not model.picker and not pickerRequest then preparedDraft = nil end
-    if c and sending then
-        -- A previous error can still be in flight. Only the receipt for
-        -- this attempt can clear its draft; acceptance isn't delivery.
-        if c.accepted == sending.token or c.rejected == sending.token then
-            if c.accepted == sending.token and drafts[sending.key] == sending.text then drafts[sending.key] = nil end
+    if sending then
+        if c and model.session == sending.session and (c.accepted == sending.token or c.rejected == sending.token) then
+            -- Acceptance is not delivery. Remount the field before allowing
+            -- edits again so queued input from the old field cannot apply.
+            if c.accepted == sending.token then drafts.accepted(sending) end
             sending, focusEditor = nil, page == 2
-        elseif not c.visible or opening then
-            -- A navigation acknowledgement also releases a lost UI event.
+            editorRevision += 1
+        elseif not c or model.session ~= sending.session or c.token ~= sending.token then
             sending = nil
+            editorRevision += 1
+            uiNotice = '이전 요청의 접수 여부를 확인할 수 없어요. 같은 메시지를 다시 보내지 말고 원본 대화를 확인하세요.'
         end
     end
-    if oldSession ~= model.session then newRoot, memoKey, sending = nil, nil, nil end
-    if page == 2 and c and c.visible then
-        opening = nil
-        selected = c.origin
-        if not byKey[memoKey] or byKey[memoKey].pane ~= c.pane then memoKey = nil end
+    if activated then
+        dialog, selected, opening, uiNotice = nil, nil, nil, nil
+        page, focusEditor, follow = 2, true, false
+    elseif dialog and dialog.cancelling then
+        if not model.projects or not model.projects.busy then dialog = nil end
+    elseif dialog and dialog.kind ~= 'discard' and (model.picker or not model.localHost
+        or dialog.session ~= model.session or dialog.root ~= model.root
+        or (dialog.token and (not c or dialog.token ~= c.token))) then
+        dialog = nil
     end
-    for key in drafts do
-        if key == 'new' then
-            if not newRoot or (c and c.phase == 'draft' and c.root ~= newRoot) then drafts[key], lostDraft = nil, true end
-        elseif not byKey[key] then drafts[key], lostDraft = nil, true end
+    receiveAttachments(c, model.attachments)
+    finishOpening(c)
+    if old and old.choosing and not model.choosing and old.session == model.session and old.chat
+        and c and sameChat(old.chat) and not blocked() then
+        focusEditor = true
     end
-    data.waiting = count('agent', 'waiting')
+    if dialog and dialog.kind == 'projects' and old and old.projects and old.projects.busy
+        and model.projects and not model.projects.busy then
+        dialog.first = true
+    end
+    if dialog and dialog.kind == 'discard' and dialog.clean and drafts.dirty() then
+        -- An in-flight file check can finish after a formerly clean exit was
+        -- requested. The confirmation must now disclose the staged draft.
+        dialog.clean, dialog.first = false, true
+    end
+    if page == 2 and c and c.visible then selected = c.origin end
+
+    local e = model.reviewExcerpt
+    if e and e.id ~= seenExcerpt then
+        seenExcerpt = e.id
+        if page == 4 and model.reviewing then
+            reviewSelection, reviewFocus = {id = e.id, session = model.session, root = model.root}, true
+        end
+    elseif reviewSelection and not reviewIsCurrent(reviewSelection) then reviewSelection = nil end
+
     graph.sync(model.nodes)
     if follow and model.focus ~= selected then
         selected = model.focus
         if page == 3 then graph.aim(selected) end
     end
+    if model.closeRequest and model.closeRequest ~= seenClose then
+        seenClose = model.closeRequest
+        if not blocked() and not dialog then
+            dialog = exitConfirmation(exitOverlay, not drafts.dirty())
+        elseif not (dialog and dialog.kind == 'discard') then
+            uiNotice = '열린 창을 닫거나 확인이 끝난 뒤 다시 시도해 주세요.'
+        end
+    end
+
+    local older = olderRequest
+    local prepended = older and older.first and c and #c.messages > 0 and c.messages[1].id < older.first
+    if older then
+        older.busy = false
+        if not c or c.token ~= older.token or c.draftKey ~= older.key or c.error or not c.more or prepended then
+            olderRequest = nil
+        end
+    end
     render(ui)
+    if prepended and transcript and sameChat(c) and c.token == older.token and c.draftKey == older.key then
+        local key = kit.key(transcript, older.first)
+        if view.has(key) then ui.scroll_into_view(key, 'start') end
+    end
 end
+local function reportDirty(ui)
+    -- Feedback can arrive as a draft in the next receipt. Report conservatively
+    -- during that gap so a window-level command cannot silently close it.
+    local dirty = drafts.dirty() or (opening ~= nil and opening.text ~= nil)
+    if dirty ~= reportedDirty then
+        reportedDirty = dirty
+        ui.send('workspace', 'dirty', if dirty then '1' else '0')
+    end
+end
+
 return {
     mount = function(ui, model) update(ui, model); ui.focus('app') end,
     update = update,
     event = function(ui, ev)
+        if attachmentAck and (ev.ev == 'click' or ev.ev == 'input' or ev.ev == 'shortcut'
+            or ev.ev == 'keydown' or ev.ev == 'pointerdown' or ev.ev == 'hit') then
+            reportDirty(ui)
+            local ack = attachmentAck
+            attachmentAck = nil
+            ui.send(ack.token, 'attachments-seen', tostring(ack.id))
+        end
         if ev.ev == 'hit' and ev.key == 'app/main/board/plane/map' and graph.accept(ev.value) then
             choose(ui, byKey[ev.value])
         elseif ev.ev == 'hover' then
@@ -775,5 +1253,6 @@ return {
                 render(ui)
             end
         else view.event(ui, ev) end
+        reportDirty(ui)
     end,
 }

@@ -8,9 +8,10 @@
 local COMMAND = "omp"
 local MAX_PROMPT = 4096
 local MAX_REPLY = 3000
-local MAX_MESSAGES = 16
 local MAX_HELD = 8
-local HISTORY, ECHO = 12, 4
+-- The first read shows HISTORY messages; each explicit `older` adds as many,
+-- up to MAX_HISTORY. A streamed reply may briefly add STREAM more.
+local HISTORY, MAX_HISTORY, STREAM, ECHO = 12, 48, 4, 4
 -- Past this without an echo, a queued prompt's delivery is unknown.
 local QUEUE_MS = 120000
 local PROBE = { depth = 1, nodes = 1, max_chars = 64 }
@@ -27,7 +28,7 @@ local START_FAILED = "OMP 대화를 시작하지 못했어요. 보내지 않았�
 local ASK_FAILED = "요청을 전달하지 못했어요. 보내지 않았어요."
 local NO_HISTORY = "대화 내용을 확인할 수 없어 보내지 않았어요."
 local UNDELIVERED = "요청이 아직 전달되지 않았어요. Tern이 보관 중이며 다시 보내지 않아요."
-local UNKNOWN = "전달 여부를 확인할 수 없어요. 다시 보내지 않았어요. 원본 대화에서 확인해 주세요."
+local UNKNOWN = "요청의 전달 여부를 확인할 수 없어요. 다시 보내지 말고 상단 터미널 버튼을 눌러 Tern의 원래 탭에서 확인하세요."
 local NO_STOP = "이 대화에서 보낸 요청이 진행 중일 때만 중지할 수 있어요."
 local STOP_FAILED = "중지 요청을 보내지 못했어요."
 local LOCKED = "모델 설정 창을 닫은 뒤 이용할 수 있어요."
@@ -43,6 +44,7 @@ local NOT_SENDABLE = "OMP 입력창이 아직 준비되지 않았어요."
 local PANE_DRAFT = "원본 대화 입력창에 작성 중인 내용이 있어요. 원본 대화에서 먼저 정리해 주세요."
 local MODEL_CHANGED = "모델이 예상과 다르게 바뀌어 연결을 끊었어요. 대화를 다시 선택해 주세요."
 local PREPARED_FULL = "아직 보내지 않은 빈 OMP 대화가 이미 3개 있어요. 이전 대화를 선택해 이어 쓰거나 쓰지 않는 탭을 닫은 뒤 다시 시도해 주세요."
+local NO_OLDER = "이전 대화를 불러올 수 없어요. 대화를 다시 선택해 주세요."
 -- Live empty blocks this window started for settings and nothing was sent to.
 local MAX_PREPARED = 3
 -- A launch whose block is not found yet is adopted, never repeated, within this.
@@ -59,10 +61,15 @@ local EMPTY = {}
 -- the pane whose OMP may show its own settings screens meanwhile. `launch`
 -- is an agent block started for the sheet but not bound yet, for `draft`:
 -- the conversation shown, renumbered by every new draft or selection.
+-- `newPane` is the focused pane a new draft started from; `keys` maps a new
+-- draft's session, pane and folder, or a thread's pane, surface and folder,
+-- to its opaque draft key. `first` is the id of the first message shown,
+-- `limit` how many recent messages are read and `more` whether older exist.
 local S = {
     serial = 0, token = nil, accepted = nil, rejected = nil, consumed = {}, session = nil, root = nil,
     target = nil, held = {}, visible = false, messages = {}, partial = false, error = nil,
     locked = false, hold = nil, launch = nil, draft = 0, prepared = {}, orphan = nil,
+    newPane = nil, keys = {}, keySerial = 0, first = 1, limit = HISTORY, more = false,
 }
 
 -- AgentBlock leaves unknown optional fields as tern.json.null, which is truthy.
@@ -77,10 +84,11 @@ end
 
 local function clearView()
     S.token, S.messages, S.partial = newToken(), {}, false
+    S.first, S.limit, S.more = 1, HISTORY, false
 end
 
-local function reset(session, root)
-    S.session, S.root, S.target, S.held = session, root, nil, {}
+local function reset(session, root, pane)
+    S.session, S.root, S.newPane, S.target, S.held = session, root, pane, nil, {}
     S.locked, S.hold, S.launch, S.prepared, S.orphan = false, nil, nil, {}, nil
     clearView()
 end
@@ -89,6 +97,48 @@ end
 -- one change after a confirmed, persistent roles apply), open until `grace`.
 local function settleModel(t)
     t.expect, t.allowOne, t.grace = nil, nil, nil
+end
+
+-- Opaque, stable draft keys: the same new draft for the same session, pane
+-- and folder; one per thread pane, surface and folder.
+local function keyFor(combo, prefix)
+    local key = S.keys[combo]
+    if not key then
+        S.keySerial += 1
+        key = prefix .. S.keySerial
+        S.keys[combo] = key
+    end
+    return key
+end
+
+local function newCombo()
+    return string.format("n\0%s\0%s\0%s", tostring(S.session), tostring(S.newPane), S.root or "")
+end
+
+-- A target bound from the new draft takes its key along; the next new
+-- draft for the same pane and folder starts with a key of its own.
+local function takeNewKey()
+    local combo = newCombo()
+    local key = keyFor(combo, "d")
+    S.keys[combo] = nil
+    return key
+end
+
+-- A thread started or prepared from a new draft keeps that draft's key for
+-- life. Once its surface is bound, the key is also recorded under the
+-- thread's session, pane, surface and folder, so a later selection of the
+-- same thread finds it, but never over another thread's key. Other threads
+-- get their own key under that identity.
+local function draftKey(t)
+    if not t then return keyFor(newCombo(), "d") end
+    local combo = if t.surface and t.cwd and t.session
+        then string.format("t\0%s\0%s\0%s\0%s", tostring(t.session), tostring(t.pane), t.surface, t.cwd)
+        else nil
+    if t.inherit then
+        if combo and not t.lost and S.keys[combo] == nil then S.keys[combo] = t.inherit end
+        return t.inherit
+    end
+    return combo and keyFor(combo, "t")
 end
 
 -- Keep the current conversation for an explicit return to the same pane.
@@ -221,10 +271,11 @@ local function sendable(cx, pane, id)
     return c
 end
 
--- Last messages, oldest first, as raw role/text pairs; nil when unreadable.
+-- Last messages, oldest first, as raw role/text pairs, and how many entries
+-- the transcript gave; nil when unreadable.
 local function read(cx, pane, last)
     local ok, list = pcall(cx.agents.transcript, cx.agents, pane, { last = last })
-    if not ok or type(list) ~= "table" then return nil end
+    if not ok or type(list) ~= "table" then return nil, 0 end
     local out = {}
     for i = math.max(1, #list - last + 1), #list do
         local m = list[i]
@@ -232,18 +283,44 @@ local function read(cx, pane, last)
             out[#out + 1] = { role = m.role, text = m.text }
         end
     end
-    return out
+    return out, #list
 end
 
+-- A message as shown: bounded plain text, `cut` when clipped; nil if empty.
+local function shown(role, text)
+    local body, cut = clip(text, if role == "user" then MAX_PROMPT else MAX_REPLY)
+    if body == "" then return nil end
+    return { role = role, text = body, cut = cut or nil }
+end
+
+-- Every message keeps one id while shown: ids run consecutively from
+-- S.first. Dropping the oldest advances S.first.
 local function push(role, text)
-    local shown, cut = clip(text, if role == "user" then MAX_PROMPT else MAX_REPLY)
-    if cut then S.partial = true end
-    if shown == "" then return end
-    S.messages[#S.messages + 1] = { role = role, text = shown }
-    if #S.messages > MAX_MESSAGES then
+    local m = shown(role, text)
+    if not m then return end
+    if m.cut then S.partial = true end
+    m.id = S.first + #S.messages
+    S.messages[#S.messages + 1] = m
+    if #S.messages > S.limit + STREAM then
         table.remove(S.messages, 1)
+        S.first += 1
         S.partial = true
     end
+end
+
+-- The id of `list[1]` keeping each message still shown at its old id: the
+-- offset with the longest consistent overlap wins. No overlap: fresh ids.
+local function align(old, list)
+    local best, at = 0, nil
+    for d = 1 - #list, #old - 1 do
+        local overlap = 0
+        for i = math.max(1, 1 - d), math.min(#list, #old - d) do
+            if not same(list[i], old[i + d]) then overlap = 0; break end
+            overlap += 1
+        end
+        if overlap > best then best, at = overlap, d end
+    end
+    return S.first + (at or #old)
 end
 
 local function tailIsReply()
@@ -345,16 +422,28 @@ local function ownsTurn(t, window)
     return false
 end
 
--- Replace the view with the agent's own last messages; settles an echo too.
+-- Replace the view with the agent's own last S.limit messages, keeping the
+-- ids of those still shown; settles an echo too.
 local function reload(cx, t, block)
-    local window = read(cx, t.pane, HISTORY)
+    local window, total = read(cx, t.pane, S.limit)
     t.stale = nil
     if not window then
         S.partial = true
         return nil
     end
-    S.messages, S.partial = {}, #window >= HISTORY
-    for _, m in window do push(m.role, m.text) end
+    local full = total >= S.limit
+    local list, partial = {}, full
+    for _, m in window do
+        local item = shown(m.role, m.text)
+        if item then
+            list[#list + 1] = item
+            if item.cut then partial = true end
+        end
+    end
+    local first = align(S.messages, list)
+    for i, item in list do item.id = first + i - 1 end
+    S.messages, S.first, S.partial = list, first, partial
+    S.more = full and S.limit < MAX_HISTORY
     if t.pending and findEcho(t, window) then settle(t) end
     if block then t.lastSeen = str(block.last_message) end
     -- Only a running turn's trailing reply is the one the list streams.
@@ -389,18 +478,25 @@ local function observe(t, block, node)
     t.failed = node and node.state == "failed" or nil
 end
 
-local function update(cx, board, blocks)
-    if not board.localHost then return end
-    if S.session ~= board.session then reset(board.session, board.root) end
-    if not S.target and not S.root then S.root = board.root end
-    blocks = blocks or {}
+-- An unresolved send, shown or held: queued until its echo, unconfirmed
+-- once its delivery is unknown. Never an approval, never resent.
+local function deliveryOf(t, n, now)
+    if not t or t.lost or not t.pending then return nil end
+    if t.surface and n.surface and not n.cached and n.surface ~= t.surface then return nil end
+    if t.delivery or t.unknown or n.state == "exited" or now - t.sentAt > QUEUE_MS then return "unconfirmed" end
+    return "queued"
+end
+
+local function mark(board)
+    local now, t = tern.now(), S.target
     for _, n in board.nodes do
-        local b = n.kind == "agent" and blocks[n.pane]
-        if b and b.command == COMMAND and n.surface and not n.stale
-            and n.state ~= "exited" and n.state ~= "failed" then
-            n.chat = true
+        if n.kind == "agent" then
+            n.delivery = deliveryOf(if t and t.pane == n.pane then t else S.held[n.pane], n, now)
         end
     end
+end
+
+local function track(cx, board, blocks)
     local t = S.target
     if not t or t.lost then return end
     local b, node = blocks[t.pane], nil
@@ -466,7 +562,10 @@ local function update(cx, board, blocks)
     if state == "working" and last and last ~= t.lastSeen then
         t.lastSeen = last
         if t.replied and tailIsReply() then
-            S.messages[#S.messages].text = (clip(last, MAX_REPLY))
+            local tail = S.messages[#S.messages]
+            local text, cut = clip(last, MAX_REPLY)
+            tail.text, tail.cut = text, cut or nil
+            if cut then S.partial = true end
         else
             push("assistant", last)
             t.replied = true
@@ -478,6 +577,22 @@ local function update(cx, board, blocks)
     end
 end
 
+local function update(cx, board, blocks)
+    if not board.localHost then return end
+    if S.session ~= board.session then reset(board.session, board.root, board.focused) end
+    if not S.target and not S.root then S.root, S.newPane = board.root, board.focused end
+    blocks = blocks or {}
+    for _, n in board.nodes do
+        local b = n.kind == "agent" and blocks[n.pane]
+        if b and b.command == COMMAND and n.surface and not n.stale
+            and n.state ~= "exited" and n.state ~= "failed" then
+            n.chat = true
+        end
+    end
+    track(cx, board, blocks)
+    mark(board)
+end
+
 local function originKey(board, t)
     if not t or t.lost then return nil end
     for _, n in board.nodes do
@@ -487,7 +602,7 @@ end
 
 local function model(board)
     if not board.localHost then return nil end
-    if S.session ~= board.session then reset(board.session, board.root) end
+    if S.session ~= board.session then reset(board.session, board.root, board.focused) end
     local t = S.target
     local phase, err, canSend, canInterrupt = "draft", nil, false, false
     if not t then
@@ -519,7 +634,10 @@ local function model(board)
         phase = "unavailable"
     end
     if S.locked then canSend, canInterrupt = false, false end
+    local key = draftKey(t)
     return {
+        draftKey = key,
+        more = S.more and t ~= nil and not t.lost, first = S.first,
         token = S.token, visible = S.visible, pane = t and t.pane, root = if t then t.cwd else S.root,
         model = t and t.model and (clip(t.model, 100)), phase = phase, messages = S.messages,
         partial = S.partial or nil, error = S.error or err, canSend = canSend,
@@ -711,7 +829,7 @@ local function adopt(cx)
         pcall(cx.layout.move_to_new_tab, cx.layout, found.pane, current.id)
     end
     -- Unobserved: the board may list a new block only a few refreshes later.
-    local t = { pane = found.pane, session = current.id, cwd = l.root, prepared = true }
+    local t = { pane = found.pane, session = current.id, cwd = l.root, prepared = true, inherit = takeNewKey() }
     t.model = str(block.model)
     observe(t, block, nil)
     S.target = t
@@ -792,7 +910,7 @@ local function send(cx, board, value)
         -- Bound at once: another click asks this pane, never starts a second agent.
         S.target = {
             pane = pane, session = current.id, cwd = S.root, pending = text, want = trim(text),
-            before = {}, sentAt = tern.now(),
+            before = {}, sentAt = tern.now(), inherit = takeNewKey(),
         }
         return true
     end
@@ -837,12 +955,22 @@ local function interrupt(cx)
     t.stopping = true
 end
 
+-- One explicit step back in the shown thread's own chat, re-read only while
+-- its exact binding holds. Ids of the messages already shown are kept.
+local function older(cx)
+    local t = S.target
+    if not t or t.lost or not S.more then return end
+    if not fresh(cx, t) then S.error = NO_OLDER; return end
+    S.limit = math.min(S.limit + HISTORY, MAX_HISTORY)
+    if not reload(cx, t, nil) then S.error = NO_OLDER end
+end
+
 -- Returns true for a chat event; the caller publishes once afterwards.
 local function handle(cx, board, key, ev, value)
     local own = key == "chat" and (ev == "new" or ev == "select" or ev == "show" or ev == "hide")
-    if not own and ev ~= "send" and ev ~= "interrupt" then return false end
+    if not own and ev ~= "send" and ev ~= "interrupt" and ev ~= "older" then return false end
     if not board.localHost then return true end
-    if S.session ~= board.session then reset(board.session, board.root) end
+    if S.session ~= board.session then reset(board.session, board.root, board.focused) end
     S.error = nil
     if ev == "hide" then
         S.visible = false
@@ -851,7 +979,7 @@ local function handle(cx, board, key, ev, value)
     -- Nothing reaches or replaces the agent while the settings sheet is open.
     if S.locked and ev ~= "show" then
         S.error = LOCKED
-        if not own and key == S.token then reject() end
+        if ev == "send" and key == S.token then reject() end
         return true
     end
     if not own then
@@ -861,7 +989,9 @@ local function handle(cx, board, key, ev, value)
             return true
         end
         S.visible = true
-        if ev == "interrupt" then
+        if ev == "older" then
+            older(cx)
+        elseif ev == "interrupt" then
             interrupt(cx)
         elseif send(cx, board, value) then
             accept()
@@ -880,7 +1010,7 @@ local function handle(cx, board, key, ev, value)
     elseif ev == "new" then
         stash()
         clearView()
-        S.root, S.draft = board.root, S.draft + 1
+        S.root, S.newPane, S.draft = board.root, board.focused, S.draft + 1
     else
         select(cx, board, value)
     end
@@ -962,8 +1092,26 @@ local function notice(message)
     S.error = message
 end
 
+local function locked()
+    return S.locked
+end
+
+-- A folder the user just activated: a new draft for it from `pane`, the
+-- same as an explicit new conversation there, shown at once: the UI moves to
+-- it on the publication. Nothing is started or sent. Refused while the
+-- settings sheet holds the chat.
+local function project(path, pane, session)
+    if S.locked then return false end
+    if S.session ~= session then reset(session, path, pane) end
+    stash()
+    clearView()
+    S.root, S.newPane, S.draft, S.error = path, pane, S.draft + 1, nil
+    S.visible = true
+    return true
+end
+
 return {
     update = update, model = model, handle = handle, pane = pane, busy = busy, hide = hide,
     owns = owns, base = base, guard = guard, prepare = prepare, adopt = adopt, lock = lock, expect = expect,
-    release = release, notice = notice,
+    release = release, notice = notice, locked = locked, project = project,
 }
