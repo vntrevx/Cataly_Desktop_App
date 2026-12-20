@@ -10,6 +10,26 @@ OMP에 코딩 작업을 맡기고 변경 사항을 검토하는 네이티브 데
 2. **가볍고 빠르게.** 여러 작업을 동시에 진행해도 입력과 스크롤이 부드럽도록 불필요한 연산과 메모리 사용부터 줄입니다.
 3. **결정은 사용자에게.** 승인 전에 무엇이 바뀌는지 보여 주고, 연결이 끊겨 결과를 모르는 작업은 임의로 다시 실행하지 않습니다.
 
+## Tern 데스크톱 실행
+
+[PR #1](https://github.com/vntrevx/Cataly_Desktop_App/pull/1)의 Halo 화면은 디자인 시안입니다. 실제 데스크톱은 Electron이 아니라 [Tern](https://github.com/stencil-hq/tern) 전체 창과 [Tern SDK](https://github.com/stencil-hq/tern-sdk)의 네이티브 플러그인 API를 사용합니다.
+
+Git, `patch`, Rust, Tern의 [빌드 환경](https://github.com/stencil-hq/tern#readme)을 준비하고 저장소 루트에서 실행하세요. 첫 빌드는 [고정된 두 소스](tern/sources.lock)와 Cargo 의존성을 내려받습니다. 출력 경로는 새 폴더여야 합니다. 개발 빌드는 출력 경로 앞에 `--dev`를 붙이세요.
+
+```sh
+./scripts/build-tern.sh target/Cataly
+./target/Cataly/cataly "$PWD"
+```
+
+- **홈과 대화**: 현재 로컬 Tern 세션의 작업을 보여 줍니다. `새 대화`는 설치된 기본 에이전트(기본값 `omp`)를 엽니다. 모델·인증·승인은 원본에서 관리합니다. 메모는 작업별로 창을 닫기 전까지만 보관하며, 복사 버튼으로 원본에 돌아간 뒤 직접 붙여넣고 전송합니다.
+- **작업**: 실제로 관측된 위임만 선으로 연결합니다. 카드를 끌어 배치하거나 클릭해 도구 활동과 문단별 분량을 봅니다. `↑`·`↓`로 선택, `F`로 활동 따라가기, `0`으로 전체 보기, `Esc`로 돌아갑니다. 최신 작업과 발췌를 최대 32개 노드까지 표시합니다. 이전 관측이나 일부 기록은 원본에서 확인하세요.
+- **컴퓨터**: 표시된 폴더에서 `파일 검토`를 누르면 번들 호스트가 읽기 전용으로 연결됩니다. 파일을 기준으로 잡고 원본 대화에서 작업한 뒤 `검토 계속` → `비교`를 누르세요. 기준은 같은 창·세션·폴더 안에서만 유지하며 `해제`하거나 창을 닫으면 사라집니다. 원본을 변경하거나 모델로 보내지 않습니다. 파일 검토 화면에서는 보드 갱신을 멈춥니다.
+- **OMP 업데이트**: Cataly는 시작할 때 OMP 설치나 업데이트 관리를 제안하지 않습니다. 설치된 `omp`는 그대로 두며, Tern의 도구 관리 기능은 사용자가 직접 선택할 수 있습니다.
+- **창 조절**: 상단의 빈 곳을 끌면 창이 이동하고, 가장자리나 모서리를 끌면 크기가 바뀝니다. 상단의 터미널 아이콘은 작업 공간만 숨기고, 창 닫기 버튼은 창을 닫습니다.
+- **다시 열기**: Tern 명령 팔레트의 `Cataly 작업 공간` 또는 `Alt+Shift+Y`(macOS `⌘⌥Y`). 개인 Tern과 분리된 설정·데몬을 사용합니다. 기본 폴더는 `${XDG_CONFIG_HOME:-$HOME/.config}/cataly-desktop`입니다. 다른 설치본은 `CATALY_PROFILE`에 새 절대 경로를 지정하세요.
+
+창을 닫아도 진행 중인 에이전트는 전용 Tern 데몬에 남을 수 있습니다. 작업을 끝내려면 원본 대화에서 중지하세요. 로그인 셸에서 `tern`이 다른 설치본을 가리키면 Cataly 터미널에서 `"$TERN_EXE" ls`로 번들 버전을 지정하세요.
+
 ## 저장소 구조
 
 | 경로 | 역할 |
@@ -18,6 +38,8 @@ OMP에 코딩 작업을 맡기고 변경 사항을 검토하는 네이티브 데
 | [crates/cataly-host](crates/cataly-host) | 파일 검토, 대화 기록, 복구 및 Linux·macOS에서의 OMP 실행 |
 | [crates/cataly-core](crates/cataly-core) | 호스트가 사용하는 공통 처리 로직 |
 | [crates/cataly-desktop](crates/cataly-desktop) | Linux용 GTK 데스크톱 앱 |
+| [tern/cataly](tern/cataly) | Tern 네이티브 홈·대화·작업 보드·파일 검토 |
+| [crates/cataly-tern](crates/cataly-tern) | Tern 화면과 파일 검토 호스트 사이의 읽기 전용 연결 |
 | [scripts](scripts) | 워크스페이스 의존성 검사, macOS 검증, Linux 설치 |
 
 ## 백엔드만으로 시작하기 (macOS · Linux)

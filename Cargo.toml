@@ -1,5 +1,11 @@
 [workspace]
-members = ["crates/cataly-core", "crates/cataly-protocol", "crates/cataly-host", "crates/cataly-desktop"]
+members = [
+    "crates/cataly-core",
+    "crates/cataly-protocol",
+    "crates/cataly-host",
+    "crates/cataly-desktop",
+    "crates/cataly-tern",
+]
 resolver = "3"
 
 [workspace.package]

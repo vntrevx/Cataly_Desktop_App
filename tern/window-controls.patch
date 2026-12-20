@@ -1,0 +1,56 @@
+--- a/app/tern/src/view/csd.rs
++++ b/app/tern/src/view/csd.rs
+@@ -88,6 +88,30 @@ fn style_controls(app: &mut Tern) {
+ 	}
+ 	app.ui.set_state(html, Styled);
++	// The compositor can first request client controls after window_start.
++	if app.ui.modal_root().is_some_and(|root| app.ui.has_class(root, "tn-cataly-workspace")) {
++		workspace_controls(&mut app.ui, true);
++	}
++}
++
++/// Paint the actual window controls above the workspace without making
++/// them the Escape target. Later system dialogs keep their own modal band.
++pub(super) fn workspace_controls(doc: &mut stencil_ui::Document, visible: bool) {
++	use stencil_ui::top_layer::{InputTrap, KeyScope, LayerTier};
++
++	let Some(controls) = doc.children(doc.body()).iter().copied()
++		.find(|&node| doc.has_class(node, "csd-ctl"))
++	else {
++		return;
++	};
++	if visible {
++		doc.set_attr(controls, "data-preserve-focus", "");
++		doc.show_top_layer(controls, LayerTier::Modal, InputTrap::None);
++		doc.set_layer_key_scope(controls, KeyScope::Passive);
++	} else {
++		doc.hide_top_layer(controls);
++		doc.remove_attr(controls, "data-preserve-focus");
++	}
+ }
+ 
+ /// `decorations system|lights|buttons`: shows these controls regardless
+ /// of the host.
+--- a/app/tern/src/view/replica/mount.rs
++++ b/app/tern/src/view/replica/mount.rs
+@@ -188,6 +188,10 @@ impl Mount {
+ 			};
+ 			doc.show_top_layer(parent, tier, trap);
++			if slot == Slot::Modal && plugin == "cataly" && id == "workspace" {
++				doc.add_class(parent, "tn-cataly-workspace");
++				crate::view::csd::workspace_controls(doc, true);
++			}
+ 			if slot != Slot::Modal {
+ 				doc.set_layer_light_dismiss(parent, None);
+ 			}
+ 			app.ui
+@@ -281,6 +285,9 @@ impl Mount {
+ 		self.lease.revoke();
+ 		self.leaves.clear(doc);
+ 		if doc.contains(self.parent) {
++			if doc.has_class(self.parent, "tn-cataly-workspace") {
++				crate::view::csd::workspace_controls(doc, false);
++			}
+ 			doc.hide_top_layer(self.parent);
+ 		}
+ 		if let Err(error) = self.instance.unmount(doc) {

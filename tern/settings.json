@@ -1,0 +1,12 @@
+{
+  "auto_update": false,
+  "update_tools": false,
+  "desktop_integration": false,
+  "reconnect_hosts": false,
+  "share_sessions": false,
+  "tray_icon": false,
+  "crash_reports": false,
+  "whats_new": false,
+  "ask_to_move": false,
+  "plugins": true
+}

@@ -1,0 +1,13 @@
+--- a/app/tern/src/managed.rs
++++ b/app/tern/src/managed.rs
+@@ -1934,6 +1934,9 @@ fn run(
+ 	// seconds, off the window's thread).
+ 	let mut other = survey(&root, outside);
+-	if root.tool.command().is_some()
++	// Cataly uses the user's OMP. Do not claim an unsolicited offer or
++	// record a decision. Explicit palette actions still reach the job loop.
++	if root.tool.command().is_some_and(|command| command.offered)
++		&& std::env::var_os("CATALY_DESKTOP").is_none_or(|v| v != "1")
+ 		&& let Some(kind) = claim_offer(&root, (outside.on_path)(&root), other.as_ref())
+ 	{
+ 		tracing::info!(tool = root.tool.name, ?kind, "offering tool");

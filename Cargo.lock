@@ -104,6 +104,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cataly-tern"
+version = "0.1.0"
+dependencies = [
+ "cataly-protocol",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "cfg-expr"
 version = "0.20.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
