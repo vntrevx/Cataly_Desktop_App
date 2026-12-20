@@ -119,13 +119,16 @@ mod tests {
         reader.set_nonblocking(true).unwrap();
         #[cfg(target_os = "macos")]
         rustix::net::sockopt::set_socket_nosigpipe(&writer, true).unwrap();
-        let changes = Changes::new(Some(writer));
+        let changes = Changes::new(Some(writer.try_clone().unwrap()));
         changes.arm().unwrap();
         changes.changed();
         assert!(!between_frames(&changes, || true, |_| Ok(false)).unwrap());
         assert_eq!(reader.read(&mut [0; 2]).unwrap(), 1);
-        reader.shutdown(std::net::Shutdown::Both).unwrap();
+        // Darwin can accept a send after the peer shuts down its read half.
+        // Disable writes on the shared endpoint so the next send must fail.
+        writer.shutdown(std::net::Shutdown::Write).unwrap();
         changes.arm().unwrap();
         assert!(between_frames(&changes, || true, |_| Ok(false)).unwrap());
+        assert!(!changes.subscribed());
     }
 }
