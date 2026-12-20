@@ -160,6 +160,10 @@ local function rail(parent)
     label(machine, 'hint', 'small', if data.localHost then 'Tern  ·  이 컴퓨터' else '로컬 연결 필요')
 end
 
+local function toggleTheme(ui)
+    ui.send('workspace', 'toggle-theme', '')
+end
+
 local function header(parent)
     local bar = el(parent, 'header', 'header', { class = 'bar' })
     button(bar, 'side', 'icon', '사이드바 전환', 'panel', function(ui) sidebar = not sidebar; render(ui) end)
@@ -177,6 +181,13 @@ local function header(parent)
         label(bar, 'connection', 'connection', if data.paused then '업데이트 일시 중단' elseif data.checked then '확인  ' .. data.checked else '연결 확인 필요')
         button(bar, 'refresh', 'icon', '실제 상태 새로고침', 'refresh', refresh)
     end
+    local theme = button(bar, 'theme', 'icon theme-toggle', '다크 모드와 라이트 모드 전환', nil, toggleTheme)
+    local dark = el(theme, 'dark', 'span', {class = 'theme-option to-dark'})
+    icon(dark, 'moon')
+    label(dark, 'text', 'btn-label', '다크 모드')
+    local light = el(theme, 'light', 'span', {class = 'theme-option to-light'})
+    icon(light, 'sun')
+    label(light, 'text', 'btn-label', '라이트 모드')
     local back = if data.shortcut then 'Tern으로 돌아가기  ·  ' .. data.shortcut else 'Tern으로 돌아가기'
     button(bar, 'return', 'icon', back, 'terminal', function(ui) ui.send('workspace', 'close', '') end)
 end

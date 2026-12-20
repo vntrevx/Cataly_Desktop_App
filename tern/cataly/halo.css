@@ -118,6 +118,12 @@
 .halo .bar button, .halo .brand button { -webkit-app-region: no-drag; }
 .halo .crumb { font-size: 14px; font-weight: 550; color: var(--ink); }
 .halo .connection { margin-right: 4px; }
+.halo .theme-toggle { width: 116px; border-radius: 17px; background: var(--tile); color: var(--ink); box-shadow: inset 0 0 0 1px var(--edge); }
+.halo .theme-toggle:hover { background: var(--signal-haze); color: var(--signal); }
+.halo .theme-option { align-items: center; gap: 7px; font-size: 13px; font-weight: 550; }
+.halo .theme-option .glyph { color: var(--signal); animation: halo-in .27s var(--out); }
+.halo .to-dark { display: light-dark(flex, none); }
+.halo .to-light { display: light-dark(none, flex); }
 .halo .compact-nav { display: none; }
 .halo .notice { display: block; flex: none; padding: 10px 22px; color: var(--signal); background: var(--signal-haze); font-size: 13px; }
 .halo .scroll { flex: 1; min-height: 0; overflow: auto; }
@@ -303,6 +309,8 @@
     .halo .file-bar .pin-path { max-width: 30%; }
     .halo .bar { gap: 4px; padding: 0 8px; }
     .halo .compact-nav { gap: 0; }
+    .halo .theme-toggle { width: 40px; border-radius: 50%; }
+    .halo .theme-toggle .btn-label { display: none; }
     .halo .icon, .halo .flat, .halo .primary { min-height: 40px; }
     .halo .step { gap: 10px; }
     .halo .tool { width: 20%; }

@@ -265,6 +265,10 @@ end
 
 local function handle(ev, cx)
     if not board then return end
+    if ev.key == 'workspace' and ev.ev == 'toggle-theme' then
+        cx:command('toggle_appearance')
+        return
+    end
     board.notice = nil
     if picker.handle(cx, board, ev.key, ev.ev, ev.value) then
         if picker.active() then publish() else refresh(cx) end
