@@ -753,7 +753,7 @@ local function chat(parent)
     local choices = el(top, 'choices', 'nav', {class = 'choices grow', ['aria-label'] = '열린 대화'})
     for _, n in data.nodes do
         if n.chat then
-            local title = if not n.prompt and not n.reply then '새 대화  ·  ' .. (n.model or n.name) else n.title
+            local title = if n.gap or n.prompt or n.reply then n.title else '새 대화  ·  ' .. (n.model or n.name)
             button(choices, n.key, if current == n then 'flat chosen' else 'flat', title, 'chat',
                 function(ui) openChat(ui, 'select', n) end, blocked())
         end

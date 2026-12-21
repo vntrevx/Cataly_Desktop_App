@@ -586,6 +586,89 @@ def check_live_board(ctl, expect, panes, emit, child_title):
     if panes() != identity:
         raise AssertionError('Using the board inspector changed the native panes or focused project')
 
+    # Pin the parent before changing its history so a generic title cannot
+    # accidentally select a different task after the projection is clipped.
+    ctl('size 1100 760 1')
+    parent = '.sheet[title="교체된 원본 대화"]'
+    ctl('a11y scroll-into-view ' + quoted(parent))
+    click(parent)
+    pinned('교체된 원본 대화')
+    emit(b'stale-prefix')
+    fallback = '대화가 길어 최근 내용을 읽지 못함'
+    old_prompt, old_answer = '오래된 요청 표식', '오래된 응답 표식'
+    pinned(fallback)
+    expect('.inspector-observation', '일부 기록')
+    expect(board + ' .caption-title', old_prompt, absent=True)
+    expect(title, old_prompt, absent=True)
+    expect(reply, old_answer, absent=True)
+    expect('.inspector-badge', absent=True)
+
+    click('.inspector-details:not([disabled])')
+    expect('.results-title', fallback)
+    expect('.results-notice', '일부 기록')
+    expect('.results-request .results-plain', old_prompt, absent=True)
+    expect('.results-body .results-plain', old_answer, absent=True)
+    expect('.results-mark', absent=True)
+    expect('.results-badge', '새 결과', absent=True)
+    # No response toolbar means there's no slice to open and quote.
+    expect('.results-toolbar', absent=True)
+    ctl('size 720 600 1')
+    click('.compact-nav button:nth-child(1)')
+    expect('.home')
+    expect('.results-recap-row', fallback, absent=True)
+    expect('.results-recap-row', old_prompt, absent=True)
+    if panes() != identity:
+        raise AssertionError('Reviewing a truncated observation changed the native panes or focused project')
+
+
+def check_late_idle(project, ctl, expect, deliveries, draft):
+    editor = '.chat-form .message'
+    prompt, answer = 'late-at-idle', 'Cataly-Offline turn 4: complete.'
+    expect('.model-name:not([disabled])', 'Cataly-Offline')
+    expect(editor, value='')
+    ctl('click ' + editor)
+    ctl('commit ' + quoted(prompt))
+    expect(editor, value=prompt)
+    ctl('key Control+Enter')
+    expect('.chat-state', '전달 여부 미확인')
+    expect('.unconfirmed', prompt)
+    expect(editor, value='')
+    ctl('click ' + editor)
+    ctl('commit ' + quoted(draft))
+    expect(editor, value=draft)
+    expect('.unconfirmed', prompt)
+
+    # The fixture binds this socket only after it receives the prompt. Keep
+    # the echo withheld until the next draft is visibly independent of it.
+    deadline = time.monotonic() + 6
+    while not (sockets := [p for p in project.glob('.cataly-offline-omp-*.sock') if p.is_socket()]):
+        if time.monotonic() >= deadline:
+            raise AssertionError('The peer did not receive the late-at-idle prompt')
+        time.sleep(.05)
+    peer, = sockets
+    deliveries(2, 4)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as revisions:
+        revisions.sendto(b'late-at-idle', str(peer))
+
+    def settled():
+        expect('.answer .prose', answer)
+        expect('.chat-form .send:not([disabled])')
+        expect(editor, value=draft)
+        expect('.unconfirmed', absent=True)
+        expect('.chat-page .notice', '전달 여부', absent=True)
+        for selector, text in (('.outgoing', prompt), ('.answer .prose', answer)):
+            nodes = ctl('tree .halo ' + selector)['nodes']
+            matches = [node.get('text', '') for node in nodes if text in node.get('text', '')]
+            if matches != [text]:
+                raise AssertionError(f'Expected one settled {selector} for {prompt!r}: {matches}')
+        deliveries(2, 4)
+
+    settled()
+    ctl('key Escape')
+    expect('.home .task-row')
+    ctl('click .compact-nav button:nth-child(2)')
+    settled()
+
 
 def exercise(scratch):
     project, control = scratch / 'project', scratch / 'control.sock'
@@ -735,12 +818,12 @@ def exercise(scratch):
         expect('.answer .prose', 'turn 3: cancelled.')
         deliveries(2, 3)
 
+        draft = '설정을 열어도 남는 초안'
+        check_late_idle(project, ctl, expect, deliveries, draft)
+
         # Highlighting and dismissing a confirmation must not commit a model
         # or send the draft to the fixture's provider path.
         expect('.model-name:not([disabled])', 'Cataly-Offline')
-        draft = '설정을 열어도 남는 초안'
-        ctl('click .chat-form .message')
-        ctl('commit ' + json.dumps(draft, ensure_ascii=False))
         ctl('click .model-name')
         expect('.picker-row:nth-child(1) .picker-row-name', 'Cataly-Offline')
         expect('.picker-row:nth-child(2) .picker-row-name', 'Cataly-Oak')
@@ -777,18 +860,18 @@ def exercise(scratch):
         expect('.model-name', 'Cataly-Oak')
         if expect('.chat-form .message')['value'] != draft:
             raise AssertionError('Agent settings changed the draft')
-        deliveries(2, 3, config=('models-open', 'models-select', 'models-activate',
+        deliveries(2, 4, config=('models-open', 'models-select', 'models-activate',
                                  'agents-open', 'agents-toggle', 'agents-close'))
         print('PASS: draft only, Escape, multiline, single start, streaming, follow-up, interrupt, '
-              'reselect, 4 KiB, compact layout, late receipt, idle without echo, model and agent pickers')
+              'reselect, 4 KiB, compact layout, late receipt with idle, idle without echo, model and agent pickers')
         check_desktop(scratch, ctl, expect, panes, deliveries)
-        deliveries(2, 3, config=('models-open', 'models-select', 'models-activate',
+        deliveries(2, 4, config=('models-open', 'models-select', 'models-activate',
                                  'agents-open', 'agents-toggle', 'agents-close'))
         print('PASS: project paths and identity, independent drafts, attachments and native drop, '
               'settings, keyboard search, child recap and revisions, clipboard and unsent feedback, '
               'attention during file review, and older conversation history')
         print('PASS: live board map, sheet and sidebar pins, keyboard and IME, '
-              'fresh state cues, changed and partial evidence, bounded tools, '
+              'fresh state cues, changed and partial evidence, bounded tools and stale turn suppression, '
               'camera return, source replacement and task removal')
     finally:
         try:

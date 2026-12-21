@@ -7,9 +7,8 @@
 -- for the current session plus the folders of its open local panes; nothing
 -- is saved.
 local chat = require("./chat")
+local chooser = require("./chooser")
 local scope = require("./scope")
-
-local mac = tern.runtime.os == "macos"
 local MAX_PATH = 4096
 local MAX_RECENT = 8
 local CHECK_MS = 4000
@@ -29,7 +28,7 @@ local MISMATCH = "탭의 작업 폴더가 선택한 폴더와 달라요. 탭은 
 local UNCONFIRMED = "탭의 작업 폴더를 확인하지 못했어요. 탭은 그대로 두었어요."
 local LOCKED = "모델 설정 창을 닫은 뒤 이용할 수 있어요."
 
--- `job` is the one operation in flight: the chooser (`child`), the folder
+-- `job` is the one operation in flight: the chooser (`dialog`), the folder
 -- check, or a tab waiting to report its folder (`pane`, `timer`). `board`
 -- and `refresh` are the shown board and the window's refresh; both are
 -- cleared on hide, so no late callback touches a hidden workspace.
@@ -56,18 +55,25 @@ local function stop()
     P.job = nil
     if not job then return end
     if job.timer then job.timer:cancel() end
-    if job.child then pcall(job.child.kill, job.child) end
+    if job.dialog then chooser.cancel(job.dialog) end
 end
 
--- The shown board, still the current local session, with no file review,
--- paused updates, settings sheet or chat lock in the way. `here` is a
--- scope.view read in the same handler; without it Tern is read now.
-local function live(cx, session, here)
-    local b = P.board
-    if not b or not b.localHost or b.reviewing or b.paused or b.picker or chat.locked() then return false end
-    if session and b.session ~= session then return false end
-    if here then return here.localHost and here.session == b.session end
-    return scope.session(cx) == b.session
+-- The shown board, with no file review, paused updates, settings sheet
+-- or chat lock. A native chooser also belongs to the root it opened from.
+local function owns(board, session, origin)
+    return board and board.localHost and not (board.reviewing or board.paused or board.picker or chat.locked())
+        and (not session or board.session == session) and (not origin or board.root == origin.root)
+end
+
+-- The actual local session must still match. `here` is a scope.view read
+-- in the same handler; without it Tern is read now.
+local function live(cx, session, here, origin)
+    local board = P.board
+    if not owns(board, session, origin) then return false end
+    if here then
+        return here.localHost and here.session == board.session and (not origin or here.root == origin.root)
+    end
+    return scope.session(cx) == board.session
 end
 
 local function remember(path)
@@ -146,9 +152,7 @@ end
 
 -- Focus a local pane already in one of the wanted folders (the focused one
 -- first), else open one plain shell tab in the checked folder.
-local function activate(cx, path, typed, session)
-    local here = scope.view(cx)
-    if not live(cx, session, here) then P.error = SCOPE; return end
+local function activate(cx, here, path, typed, session)
     local want = { [path] = true, [typed] = true }
     local focused, match = here.focused, nil
     for _, p in here.panes do
@@ -171,12 +175,11 @@ local function activate(cx, path, typed, session)
     if not settle(cx) then arm(job) end
 end
 
--- Resolve the folder on disk (symbolic links included) before any tab
--- opens: it must exist and be enterable and readable by this user.
-local function check(cx, value, session)
+-- After the owner's scope has been checked, resolve the folder on disk
+-- (symbolic links included): it must be enterable and readable.
+local function check(value, session, origin)
     local typed = normalize(value)
     if not typed then P.error = BAD_PATH; return end
-    if not live(cx, session) then P.error = SCOPE; return end
     local job = { kind = "check", session = session }
     P.job = job
     local ok = pcall(tern.process.run,
@@ -185,9 +188,13 @@ local function check(cx, value, session)
             if P.job ~= job then return end
             P.job = nil
             if not cx2 then return end
-            local path = result.status == 0 and normalize((string.gsub(result.stdout, "\n$", "")))
-            if not path then P.error = NOT_FOLDER
-            else activate(cx2, path, typed, session) end
+            local out = result.stdout
+            local path = result.status == 0 and #out <= MAX_PATH + 1 and out:sub(-1) == "\n"
+                and normalize(out:sub(1, -2))
+            local here = (path or origin) and scope.view(cx2)
+            if here and not live(cx2, session, here, origin) then P.error = SCOPE
+            elseif not path then P.error = NOT_FOLDER
+            else activate(cx2, here, path, typed, session) end
             again(cx2)
         end)
     if not ok then
@@ -196,39 +203,31 @@ local function check(cx, value, session)
     end
 end
 
--- The OS folder chooser: zenity on Linux, AppleScript on macOS. Cancelling
--- it is not an error; only a chosen folder goes on to the same check.
-local function browse(session)
-    local args = if mac
-        then { "/usr/bin/osascript", "-e", 'POSIX path of (choose folder with prompt "열 프로젝트 폴더 선택")' }
-        else { "/usr/bin/zenity", "--file-selection", "--directory", "--title=Cataly · 프로젝트 폴더 선택" }
-    local job = { kind = "browse", session = session, out = {}, size = 0 }
-    P.job = job
-    local ok, child = pcall(tern.process.spawn, args, {
-        split = "chunks",
-        stdout = function(data)
-            if P.job ~= job then return end
-            job.size += #data
-            if job.size <= MAX_PATH + 2 then job.out[#job.out + 1] = data end
-        end,
-        exit = function(result, cx)
-            if P.job ~= job then return end
-            P.job = nil
-            if not cx then return end
-            if result.status == 0 and job.size <= MAX_PATH + 2 then
-                check(cx, (string.gsub(table.concat(job.out), "\r?\n$", "")), session)
-            elseif result.status ~= 1 then
-                P.error = NO_CHOOSER
-            end
-            again(cx)
-        end,
-    })
-    if not ok then
-        P.job = nil
+-- Cancelling is not an error; only a chosen folder goes on to the same check.
+local function browse(session, root)
+    local job = { kind = "browse", session = session, root = root }
+    local dialog, reason = chooser.open("folder", MAX_PATH, function(board)
+        return owns(board, session, job)
+    end, function(outcome, path, cx, board)
+        if P.job ~= job then return end
+        P.job, job.dialog = nil, nil
+        if outcome == "scope" then
+            P.error = SCOPE
+            board.projects = view(board.projects.items)
+            return
+        end
+        if not cx then return end
+        if outcome == "cancelled" then P.error = nil
+        elseif not live(cx, session, scope.view(cx), job) then P.error = SCOPE
+        elseif outcome == "selected" then check(path, session, job)
+        else P.error = NO_CHOOSER end
+        again(cx)
+    end)
+    if dialog then
+        job.dialog, P.job = dialog, job
+    elseif reason ~= "busy" then
         P.error = NO_CHOOSER
-        return
     end
-    job.child = child
 end
 
 -- On every fresh snapshot, before the chat's update: a tab waiting for its
@@ -279,7 +278,7 @@ local function handle(cx, board, key, ev, value, refresh)
             P.error = UNAVAILABLE
         else
             P.error = nil
-            if ev == "browse" then browse(board.session) else check(cx, value, board.session) end
+            if ev == "browse" then browse(board.session, board.root) else check(value, board.session) end
         end
     end
     board.projects = view(if board.projects then board.projects.items else {})

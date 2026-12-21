@@ -83,6 +83,14 @@ local function view(cx)
     return v
 end
 
+-- The agent block Tern lists for pane `id`, read now; nil when none.
+local function agent(cx, id)
+    for _, b in ipairs(cx.agents:list()) do
+        if b.pane == id then return b end
+    end
+    return nil
+end
+
 -- Pane `id`, read now, while `session` is the current local session and the
 -- pane is on this computer in one of that session's tabs. With `parked`, an
 -- agent pane parked in that session's deck counts too. Returns its PaneInfo,
@@ -94,10 +102,8 @@ local function member(cx, session, id, parked)
     if not p then return nil end
     if not p.parked then return if inTab(cx, p, session) then p else nil end
     if not parked then return nil end
-    for _, b in ipairs(cx.agents:list()) do
-        if b.pane == id then return if b.session == session then p else nil end
-    end
-    return nil
+    local b = agent(cx, id)
+    return if b and b.session == session then p else nil
 end
 
 -- The longest prefix of `text` within `limit` bytes that ends on a UTF-8
@@ -111,5 +117,5 @@ end
 
 return {
     current = current, session = session, hosts = hosts, inTab = inTab, focused = focused, view = view,
-    member = member, prefix = prefix,
+    member = member, agent = agent, prefix = prefix,
 }

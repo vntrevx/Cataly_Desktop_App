@@ -334,10 +334,7 @@ end
 local function fresh(cx, t, surface)
     local pane = scope.member(cx, t.session, t.pane)
     if not pane or pane.kind ~= "agent" or (t.cwd and str(pane.cwd) ~= t.cwd) then return nil end
-    local block
-    for _, b in ipairs(cx.agents:list()) do
-        if b.pane == t.pane then block = b; break end
-    end
+    local block = scope.agent(cx, t.pane)
     if not block or block.command ~= COMMAND or not str(block.cwd)
         or (t.cwd and block.cwd ~= t.cwd)
         or not modelOk(t, str(block.model))
@@ -439,9 +436,11 @@ end
 -- Tern reports `working` while it holds a prompt. An unknown prompt still
 -- unmatched after a successful read of a freshly idle, unchanged binding
 -- without a delivery error is retired, never counted as delivered or resent;
--- UNKNOWN is shown once. Returns whether it re-read the chat.
-local function retire(cx, t)
-    local block = fresh(cx, t)
+-- UNKNOWN is shown once. `block` is the binding the caller just checked with
+-- `fresh`, else it is checked here. Returns whether it re-read the chat and,
+-- when that read succeeded, the window read.
+local function retire(cx, t, block)
+    block = block or fresh(cx, t)
     if not block or block.state ~= "idle" or str(block.delivery_error) then return false end
     t.state, t.delivery = "idle", nil
     local window = reload(cx, t, block)
@@ -450,7 +449,7 @@ local function retire(cx, t)
         endTurn(t)
         S.error = UNKNOWN
     end
-    return true
+    return true, window
 end
 
 local function observe(t, block, node)
@@ -467,6 +466,14 @@ local function deliveryOf(t, n, now)
     return "queued"
 end
 
+-- The board's agent node for `pane`; nil when it lists none.
+local function agentNode(board, pane)
+    for _, n in board.nodes do
+        if n.kind == "agent" and n.pane == pane then return n end
+    end
+    return nil
+end
+
 local function mark(board)
     local now, t = tern.now(), S.target
     for _, n in board.nodes do
@@ -479,10 +486,7 @@ end
 local function track(cx, board, blocks)
     local t = S.target
     if not t or t.lost then return end
-    local b, node = blocks[t.pane], nil
-    for _, n in board.nodes do
-        if n.kind == "agent" and n.pane == t.pane then node = n; break end
-    end
+    local b, node = blocks[t.pane], agentNode(board, t.pane)
     if not b or not node then
         -- A just-started block may not be listed yet.
         t.misses = (t.misses or 0) + 1
@@ -512,27 +516,36 @@ local function track(cx, board, blocks)
     observe(t, b, node)
     local state = b.state
     if state ~= "working" then t.stopping = nil end
+    -- This refresh's successful full read of the chat. A rebuild settles an
+    -- echo in that window too, so a later step of the same refresh reuses it;
+    -- a failed read is never reused and leaves the reads that follow as they were.
+    local window
     if t.pending then
         local wasUnknown = t.unknown
         if state == "working" then t.sawWorking = true end
+        local ended = t.sawWorking and state ~= "working"
         -- `working` alone is no evidence: only the echo settles a prompt.
         if S.visible and not t.delivery then
-            local window = read(cx, t.pane, ECHO)
-            if window and findEcho(t, window) then
-                -- One rebuild from the agent's chat, never an appended copy.
-                settle(t)
-                reload(cx, t, b)
-            elseif t.sawWorking and state ~= "working" then
-                reload(cx, t, b)
+            -- Retired only on a later visible refresh, never on the one that labelled it.
+            if wasUnknown and state == "idle" then
+                local _retired
+                _retired, window = retire(cx, t)
+            end
+            -- A finished turn is rebuilt in full anyway.
+            if not window and ended then window = reload(cx, t, b) end
+            if not window then
+                local tail = read(cx, t.pane, ECHO)
+                if tail and findEcho(t, tail) then
+                    -- One rebuild from the agent's chat, never an appended copy;
+                    -- a finished turn's follows below.
+                    settle(t)
+                    if not ended then window = reload(cx, t, b) end
+                end
             end
         end
         if t.pending and (state == "exited" or tern.now() - t.sentAt > QUEUE_MS
-            or (t.sawWorking and state ~= "working" and S.visible)) then
+            or (ended and S.visible)) then
             t.unknown = true
-        end
-        -- Only on a later visible refresh, never on the one that labelled it.
-        if t.pending and wasUnknown and S.visible and state == "idle" and not t.delivery then
-            retire(cx, t)
         end
         if t.pending then return end
     end
@@ -553,7 +566,7 @@ local function track(cx, board, blocks)
     end
     if t.sawWorking and state ~= "working" then
         endTurn(t)
-        if S.visible then reload(cx, t, b) else t.stale = true end
+        if not S.visible then t.stale = true elseif not window then reload(cx, t, b) end
     end
 end
 
@@ -575,9 +588,8 @@ end
 
 local function originKey(board, t)
     if not t or t.lost then return nil end
-    for _, n in board.nodes do
-        if n.kind == "agent" and n.pane == t.pane then return n.key end
-    end
+    local n = agentNode(board, t.pane)
+    return n and n.key
 end
 
 local function model(board)
@@ -651,7 +663,7 @@ local function restore(cx, t, node)
     if block.state == "working" then t.sawWorking = true else endTurn(t) end
     S.target = t
     local window
-    if not (t.pending and t.unknown and retire(cx, t)) then window = reload(cx, t, block) end
+    if not (t.pending and t.unknown and retire(cx, t, block)) then window = reload(cx, t, block) end
     -- A turn someone else started meanwhile is not this chat's to stop.
     if t.echoed and not (window and ownsTurn(t, window)) then t.echoed, t.stopping = nil, nil end
     return true
@@ -775,10 +787,7 @@ local function adopt(cx)
         S.launch, S.orphan = nil, l.at
         return nil, LAUNCH_MISMATCH
     end
-    local block
-    for _, b in ipairs(cx.agents:list()) do
-        if b.pane == found.pane then block = b; break end
-    end
+    local block = scope.agent(cx, found.pane)
     if not block then
         if early then return "wait" end
         return nil, LAUNCH_UNKNOWN
@@ -1031,10 +1040,8 @@ local function release(cx)
         if t then settleModel(t) end
         return
     end
-    local model
-    for _, b in ipairs(cx.agents:list()) do
-        if b.pane == t.pane then model = str(b.model); break end
-    end
+    local listed = scope.agent(cx, t.pane)
+    local model = listed and str(listed.model)
     if t.expect or t.allowOne or model == nil then t.grace = tern.now() + MODEL_GRACE_MS end
     if model == nil then return end
     if not modelOk(t, model) then

@@ -6,6 +6,8 @@ local SURFACE = { nodes = 128, depth = 12, max_chars = 4800 }
 local DOCK = { root = "dock", nodes = 48, depth = 8, max_chars = 1200 }
 local EMPTY = {}
 local NO_SUMMARY = "작업 요약 없음"
+-- The board read only the start of a long chat: its latest part is unknown.
+local GAP = "대화가 길어 최근 내용을 읽지 못함"
 
 -- Tern gives each window its own VM. Retain only projected fields, never a TSP
 -- tree or an unscoped agent record, and drop the cache when its scope changes.
@@ -172,6 +174,23 @@ local function walk(root, owner, visit, inTool)
     for _, child in ipairs(root.c or EMPTY) do walk(child, owner, visit, inTool or root.k == "tool") end
 end
 
+-- Whether the read of `main` stopped before its end. A capped node keeps its
+-- first children, so only a cap on the path of last children can hide a later
+-- prompt, reply or tool of the agent itself. Nodes `readAgent` reads no further
+-- for those (private ones, child agents, tools and prompts) end that path.
+local function tailCut(n)
+    while n do
+        if n.more then return true end
+        local c = n.c or EMPTY
+        n = c[#c]
+        if n then
+            local p = n.p or EMPTY
+            if private(n, p) or n.k == "agent" or n.k == "tool" or part(p) == "prompt" then return false end
+        end
+    end
+    return false
+end
+
 local function taskNode(row, ref, parent, pane, prefix)
     local p = row.p
     local node = {
@@ -245,7 +264,7 @@ local function readAgent(cx, root, taskLimit, allowDock)
             else node.partial = true end
         end
     end
-    local refs, rows, usedDock = {}, {}, false
+    local refs, rows, usedDock, cut = {}, {}, false, false
     local function remember(ref, row, replace)
         if type(ref) ~= "string" then return end
         if #ref > 256 or ref:find("[%c]") then node.partial = true; return end
@@ -275,14 +294,22 @@ local function readAgent(cx, root, taskLimit, allowDock)
                 reply = n
             end
         end)
-        if prompt then node.prompt = body(prompt, 1200, node) end
-        if reply then node.reply = body(reply, 3000, node) end
-        -- The agent's own record: `refreshAgents` marks its root.
-        if count > MAX_EVENTS then node.trimmed = true end
-        if count > 0 then node.tools = count end
-        for i = math.max(1, count - MAX_EVENTS + 1), count do
-            local p = tools[(i - 1) % MAX_EVENTS + 1]
-            event(node, p.name, target(p.name, p.target, p.targetKind or "text", node), state(p.status))
+        -- The last prompt, reply and tools of a capped read may be stale, never
+        -- shown as the latest. Child agents read there are kept: each is
+        -- identified by its own row.
+        cut = tailCut(tree.main)
+        if cut then
+            node.gap, node.partial = true, true
+        else
+            if prompt then node.prompt = body(prompt, 1200, node) end
+            if reply then node.reply = body(reply, 3000, node) end
+            -- The agent's own record: `refreshAgents` marks its root.
+            if count > MAX_EVENTS then node.trimmed = true end
+            if count > 0 then node.tools = count end
+            for i = math.max(1, count - MAX_EVENTS + 1), count do
+                local p = tools[(i - 1) % MAX_EVENTS + 1]
+                event(node, p.name, target(p.name, p.target, p.targetKind or "text", node), state(p.status))
+            end
         end
         local dock = tree.dock
         if not dock and tree.more and allowDock then
@@ -302,8 +329,8 @@ local function readAgent(cx, root, taskLimit, allowDock)
             end
         end)
     end
-    node.title = (node.prompt and not tree.main.more and excerpt(node.prompt:match("^[^\r\n]+"), 160, node))
-        or NO_SUMMARY
+    node.title = if cut then GAP
+        else (node.prompt and excerpt(node.prompt:match("^[^\r\n]+"), 160, node)) or NO_SUMMARY
     local prefix, emitted = string.format("task:%.0f:", root.pane), {}
     local function emit(ref)
         if emitted[ref] then return emitted[ref] end
@@ -394,7 +421,7 @@ local function refreshAgents(cx, result, entries, visible, paneToPrioritize)
             root.cached = cached or nil
             root.name, root.surface = detail.name or root.name, detail.surface
             root.title, root.prompt, root.reply = detail.title, detail.prompt, detail.reply
-            root.events, root.tools = detail.events, detail.tools
+            root.events, root.tools, root.gap = detail.events, detail.tools, detail.gap
             root.partial = root.partial or detail.partial
             markTrimmed(root, detail.trimmed)
             for _, task in ipairs(detail.tasks) do

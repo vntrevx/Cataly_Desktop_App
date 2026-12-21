@@ -74,8 +74,8 @@ fn open(
     Ok(())
 }
 
-// Both entrypoints use one Files dispatcher. The desktop binary reaches it
-// directly, without linking the standalone launcher's engine role selection.
+// The standalone `files` role, negotiated or not. The Tern plugin's private
+// helper reads its project in process instead (see `tern`).
 pub(super) fn serve_files(connect: bool) -> io::Result<()> {
     let channel = private_stream(io::stdin())?;
     open(&channel, connect, HostRole::Files, false, false)?;

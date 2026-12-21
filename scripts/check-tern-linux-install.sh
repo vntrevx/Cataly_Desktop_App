@@ -77,7 +77,11 @@ make_bundle() (
     done
     if [ "$kind" != legacy ]; then
         live=
-        if [ "$kind" = current ]; then live='inspector.luau inspector.css scope.luau'; host=cataly-files; fi
+        if [ "$kind" = current ] || [ "$kind" = single ]; then
+            live='inspector.luau inspector.css scope.luau'
+            host=cataly-files
+            if [ "$kind" = single ]; then live="$live chooser.luau"; host=; fi
+        fi
         for name in activity.luau canvas.luau chat.luau composer.luau desktop.luau \
             files.luau panels.luau picker.luau picker_session.luau picker_ui.luau \
             projects.luau results.luau symbols.luau halo.css panels.css picker.css results.css $live; do
@@ -85,7 +89,7 @@ make_bundle() (
         done
     fi
     printf 'version = "%s"\n' "$version" > "$bundle/workspace/plugin.toml"
-    for path in cataly lib/tern workspace/bin/cataly-tern "workspace/bin/$host"; do
+    for path in cataly lib/tern workspace/bin/cataly-tern ${host:+workspace/bin/$host}; do
         cat > "$bundle/$path" <<EOF
 #!/bin/sh
 # Synthetic $path for $version; this must never be launched.
@@ -172,6 +176,19 @@ for module in results.luau inspector.luau inspector.css scope.luau bin/cataly-fi
     mv -- "$HOME/withheld" "$update/workspace/$module"
 done
 seal_bundle "$update"
+single=$sources/single
+make_bundle "$single" 0.3.1 single
+for name in cataly-files cataly-host; do
+    cp -p -- "$update/workspace/bin/cataly-files" "$single/workspace/bin/$name"
+    if seal_bundle "$single"; then fail "Sealing accepted obsolete $name."; fi
+    rm -- "$single/workspace/bin/$name"
+done
+for module in bin/cataly-tern chooser.luau; do
+    mv -- "$single/workspace/$module" "$HOME/withheld"
+    if seal_bundle "$single"; then fail "Sealing accepted a bundle without $module."; fi
+    mv -- "$HOME/withheld" "$single/workspace/$module"
+done
+seal_bundle "$single"
 cp -pR -- "$update" "$mixed"
 cp -- "$reference/workspace/ui.luau" "$mixed/workspace/ui.luau"
 printf 'Fake saved session\n' > "$profile/sessions/kept"
@@ -211,6 +228,9 @@ expect_output 'Cataly 0.2.0' installer --version
 expect_output 'Updated Cataly to 0.3.0.' installer --update "$update"
 expect_output 'Cataly 0.3.0' installer --version
 diff -r --exclude="${receipt##*/}" -- "$update" "$app"
+expect_output 'Updated Cataly to 0.3.1.' installer --update "$single"
+expect_output 'Cataly 0.3.1' installer --version
+diff -r --exclude="${receipt##*/}" -- "$single" "$app"
 check_launchers
 check_kept
 
@@ -225,7 +245,7 @@ rm -- "$wrapper"
 mv -- "$saved_wrapper" "$wrapper"
 cp -- "$reference/workspace/window.luau" "$app/workspace/window.luau"
 reject_unchanged 'Installed bundle files differ' --uninstall
-cp -- "$update/workspace/window.luau" "$app/workspace/window.luau"
+cp -- "$single/workspace/window.luau" "$app/workspace/window.luau"
 
 expect_output 'Removed Cataly desktop. Profiles, sessions and CLI were kept.' installer --uninstall
 for path in "$app" "$wrapper" "$menu" "$shortcut"; do

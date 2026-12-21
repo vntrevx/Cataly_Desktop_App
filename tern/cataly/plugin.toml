@@ -1,7 +1,7 @@
 schema = 1
 id = "cataly"
 name = "Cataly"
-version = "0.3.0"
+version = "0.3.1"
 description = "이 컴퓨터에서 진행 중인 작업과 에이전트를 한눈에 봅니다."
 icon = "layers"
 window = "window.luau"

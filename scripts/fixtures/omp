@@ -43,13 +43,21 @@ def output(data):
     sys.stdout.buffer.flush()
 
 
+def packet(verb, value):
+    return APC + verb + b";" + json.dumps(value, separators=(",", ":")).encode("ascii") + ST
+
+
 def wire(verb, value):
-    output(APC + verb + b";" + json.dumps(value, separators=(",", ":")).encode("ascii") + ST)
+    output(packet(verb, value))
+
+
+def status_bytes(working):
+    progress, state = (b"3", b"working") if working else (b"0", b"idle")
+    return b"\x1b]9;4;" + progress + ST + b"\x1b]7501;state=" + state + b":app=omp" + ST
 
 
 def status(working):
-    progress, state = (b"3", b"working") if working else (b"0", b"idle")
-    output(b"\x1b]9;4;" + progress + ST + b"\x1b]7501;state=" + state + b":app=omp" + ST)
+    output(status_bytes(working))
 
 
 def incoming(buffer, chunk):
@@ -131,13 +139,21 @@ class Fixture:
         self.flush()
 
     def flush(self):
+        chunk = b""
         if self.pending and self.sequence - self.ack < self.credits:
             self.sequence += 1
-            wire(b"f", {"sf": self.surface, "s": self.sequence, "ops": self.pending})
+            chunk = packet(b"f", {"sf": self.surface, "s": self.sequence, "ops": self.pending})
             self.pending.clear()
         if self.report_idle and not self.pending:
             self.report_idle = False
-            status(False)
+            # Publish final transcript changes together with the idle edge.
+            chunk += status_bytes(False)
+        if chunk:
+            output(chunk)
+
+    def bind_revisions(self):
+        self.revisions.bind(str(self.revision_path))
+        self.revisions_bound = True
 
     def open(self, hello):
         credits = hello.get("credits")
@@ -247,31 +263,37 @@ class Fixture:
         self.running = True
         status(True)
         disable_editor = ["set", EDITOR, {"sendable": False}]
-        if text == "noecho" or (self.turn == 1 and text == "delayed"):
+        if text == "late-at-idle":
+            self.stage = "late-at-idle"
+            if not self.revisions_bound:
+                self.bind_revisions()
+            self.frame(disable_editor)
+        elif text == "noecho" or (self.turn == 1 and text == "delayed"):
             self.stage, delay = ("noecho", 1.4) if text == "noecho" else ("delaying", 1.6)
             self.deadline = time.monotonic() + delay
             self.frame(disable_editor)
         else:
             self.echo(text, disable_editor)
 
-    def echo(self, text, *before):
-        self.stage = "started"
+    def echo(self, text, *before, settled=None):
         hold = text == "hold"
-        self.deadline = None if hold else time.monotonic() + 1
+        if settled is None:
+            self.stage = "started"
+            self.deadline = None if hold else time.monotonic() + 1
+        suffix = settled or ("holding" if hold else "started")
         prompt_id, reply_id = f"u{self.turn}", f"a{self.turn}"
         prompt = node(prompt_id, "card", {"role": "omp.user", "chatPart": "prompt", "tone": "user"}, [
             node(prompt_id + ".text", "text", {"text": text, "wrap": "word"}),
         ])
         reply = node(reply_id, "col", {"role": "omp.assistant", "chatPart": "reply"}, [
-            node(reply_id + ".text", "md", {"text": self.reply_text("holding" if hold else "started"), "stream": True}),
+            node(reply_id + ".text", "md", {"text": self.reply_text(suffix), "stream": settled is None}),
         ])
         self.frame(*before, add("main", prompt), add("main", reply))
         if not self.revisions_bound and text.startswith("첨부 검토\n"):
             # Regular TSP task data, with revisions released by the test rather
             # than a wall-clock race against the user's read/mark actions.
             self.revision_path.with_suffix(".sent").write_text(text, encoding="utf-8")
-            self.revisions.bind(str(self.revision_path))
-            self.revisions_bound = True
+            self.bind_revisions()
             self.frame(add("main", self.child_node("첫 번째 하위 결과.")))
 
     def child_node(self, reply):
@@ -294,9 +316,13 @@ class Fixture:
         if self.stage == "noecho":
             self.frame(enable_editor)
             return
+        suffix = "cancelled" if interrupted else "complete"
+        if self.stage == "late-at-idle":
+            self.echo("late-at-idle", enable_editor, settled=suffix)
+            return
         reply_id = f"a{self.turn}"
         self.frame(
-            ["text", reply_id + ".text", "append", "\n\n" + self.reply_text("cancelled" if interrupted else "complete")],
+            ["text", reply_id + ".text", "append", "\n\n" + self.reply_text(suffix)],
             ["set", reply_id + ".text", {"stream": False}],
             ["set", reply_id, {"interrupted": interrupted}],
             enable_editor,
@@ -337,6 +363,9 @@ class Fixture:
                     self.flush()
 
     def peer_event(self, event):
+        if event == b"late-at-idle" and self.running and self.stage == "late-at-idle":
+            self.finish(False)
+            return
         if event == b"replace" and not (self.running or self.picker):
             # Start a new source in the same pane with the same child ID/name.
             # Do not simulate a new delivery or leave the old source live.
@@ -393,6 +422,23 @@ class Fixture:
                     })
                     ops.append(add("main", message, before="u1"))
             self.frame(*ops)
+        elif event == b"stale-prefix":
+            # The bounded prefix sees a complete-looking old turn but cannot
+            # reach the replacement prompt or its answer. Filler has no text
+            # or chat role so it cannot mask either stale sentinel.
+            before = "replacement.prompt"
+            self.frame(
+                add("main", node("prefix.prompt", "text", {
+                    "role": "omp.user", "chatPart": "prompt", "text": "오래된 요청 표식",
+                }), before=before),
+                add("main", node("prefix.reply", "md", {
+                    "role": "omp.assistant", "chatPart": "reply", "text": "오래된 응답 표식",
+                }), before=before),
+                *(add("main", node(f"prefix/{i}", "row"), before=before) for i in range(128)),
+                add("main", node("replacement.reply", "md", {
+                    "role": "omp.assistant", "chatPart": "reply", "text": "교체된 원본 대화의 최신 응답.",
+                })),
+            )
         else:
             raise SystemExit("offline fixture: unexpected peer event")
 

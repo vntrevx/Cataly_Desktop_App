@@ -1,9 +1,8 @@
--- Read-only Files client for one window overlay. All file access goes through the
--- packaged <plugin>/bin/cataly-tern helper, which talks to its sibling
--- cataly-files (HostLaunch::Files). The project root travels over stdin, never argv.
--- One request at a time; each answer is one native-decoded JSON state line.
-
+-- One read-only worker per open project view. The root travels over stdin,
+-- never argv. Each command gets exactly one JSON state line; never replay.
 local MAX_PATH = 4096
+local DEADLINE_MS = 5000
+local START_FAILED = "파일 도우미를 시작할 수 없습니다"
 
 local CLOSED = "파일 보기가 닫혔습니다"
 local DISCONNECTED = "파일 호스트 연결이 끊겼습니다 · 다시 열어 주세요"
@@ -25,112 +24,79 @@ local function validPath(value, allowEmpty)
 		and utf8.len(value) ~= nil
 end
 
--- A lost helper never leaves a comparison next to the error.
-function Client:_lose()
-	local snap = self.snap
-	self.busy = false
-	snap.disconnected = true
-	snap.error = DISCONNECTED
-	if snap.view and snap.view.diff then
-		snap.view = nil
+-- The window owns the deadline. A stopped worker cannot process EOF or
+-- SIGTERM; killing this private, read-only process never interrupts a write.
+function Client:close()
+	if self.pending then
+		self.pending:cancel()
+		self.pending = nil
 	end
 	local child = self.child
 	self.child = nil
-	if child then
-		child:kill()
-	end
+	if child then child:kill("kill") end
+end
+
+function Client:_lose(reason)
+	self:close()
+	local snap = self.snap
+	snap.busy = false
+	snap.disconnected = true
+	snap.error = reason
+	if snap.view and snap.view.diff then snap.view = nil end
 end
 
 function Client:_reply(line)
-	if self.closed then
-		return
-	end
+	if not self.child then return end
 	local ok, snap = pcall(tern.json.decode, line)
-	if self.busy and ok and type(snap) == "table" then
+	if self.pending and ok and type(snap) == "table" then
+		self.pending:cancel()
+		self.pending = nil
 		self.snap = snap
-		self.busy = false
 	else
-		self:_lose()
+		self:_lose(DISCONNECTED)
 	end
 	self.changed()
 end
 
-function Client:_exit()
-	if self.closed or not self.child then
-		return
+function Client:_write(line)
+	local child = self.child
+	if not pcall(child.write, child, line .. "\n") then
+		self:_lose(DISCONNECTED)
+		return false, DISCONNECTED
 	end
-	-- The helper ends itself after reporting a lost host; anything else is a loss.
-	if self.busy or not self.snap.disconnected then
-		self:_lose()
+	local timer
+	timer = tern.timer(DEADLINE_MS, function()
+		if self.pending ~= timer then return end
+		self:_lose(DISCONNECTED)
 		self.changed()
-	end
-	self.child = nil
+	end)
+	self.pending = timer
+	self.snap.busy = true
+	return true
 end
 
 -- Returns true once sent; operation refusals arrive in the next state.
 function Client:request(op, value)
-	if self.closed then
-		return false, CLOSED
+	if not self.child then
+		return false, if self.snap.disconnected then DISCONNECTED else CLOSED
 	end
-	if self.snap.disconnected or not self.child then
-		return false, DISCONNECTED
-	end
-	if self.busy then
+	if self.pending then
 		return false, BUSY
 	end
-	local line
 	if BARE[op] and value == nil then
-		line = '"' .. op .. '"\n'
+		return self:_write('"' .. op .. '"')
 	elseif WITH_PATH[op] then
 		if not validPath(value, op == "list") then
 			return false, BAD_PATH
 		end
-		line = tern.json.encode({ [op] = value }) .. "\n"
-	else
-		return false, BAD_REQUEST
+		return self:_write(tern.json.encode({ [op] = value }))
 	end
-	if not pcall(self.child.write, self.child, line) then
-		self:_lose()
-		return false, DISCONNECTED
-	end
-	self.busy = true
-	return true
-end
-
-function Client:state()
-	local snap = self.snap
-	return {
-		busy = self.busy,
-		error = snap.error,
-		disconnected = snap.disconnected,
-		dir = snap.dir,
-		entries = snap.entries,
-		more = snap.more,
-		page = snap.page,
-		skipped = snap.skipped,
-		pin = snap.pin,
-		view = snap.view,
-	}
-end
-
--- Closing stdin ends the helper, which shuts its host down before exiting.
-function Client:close()
-	if self.closed then
-		return
-	end
-	self.closed = true
-	local child = self.child
-	self.child = nil
-	if child then
-		pcall(child.close_stdin, child)
-	end
+	return false, BAD_REQUEST
 end
 
 local function open(root, changed)
 	local self = setmetatable({
 		changed = changed,
-		busy = false,
-		closed = false,
 		snap = { dir = "", entries = {}, more = false, page = 0, skipped = false },
 	}, Client)
 	if not validPath(root, false) or root:sub(1, 1) ~= "/" then
@@ -138,26 +104,25 @@ local function open(root, changed)
 		self.snap.error = BAD_PATH
 		return self
 	end
-	local ok, child = pcall(tern.process.spawn, { tern.plugin.dir .. "/bin/cataly-tern", "files" }, {
+	-- Tern adds to the inherited environment. exec through env -i so the
+	-- reader gets neither shell variables nor the window's control key.
+	local argv = { "/usr/bin/env", "-i", tern.plugin.dir .. "/bin/cataly-tern", "files" }
+	local ok, child = pcall(tern.process.spawn, argv, {
 		cwd = "/",
-		stdout = function(line)
-			self:_reply(line)
-		end,
-		exit = function()
-			self:_exit()
+		stdout = function(line) self:_reply(line) end,
+		exit = function(result)
+			if not self.child then return end
+			self.child = nil
+			self:_lose(if result.status == 126 or result.status == 127 then START_FAILED else DISCONNECTED)
+			self.changed()
 		end,
 	})
 	if not ok then
-		self.snap.disconnected = true
-		self.snap.error = "파일 도우미를 시작할 수 없습니다"
+		self:_lose(START_FAILED)
 		return self
 	end
 	self.child = child
-	if not pcall(child.write, child, tern.json.encode({ open = root }) .. "\n") then
-		self:_lose()
-		return self
-	end
-	self.busy = true
+	self:_write(tern.json.encode({ open = root }))
 	return self
 end
 

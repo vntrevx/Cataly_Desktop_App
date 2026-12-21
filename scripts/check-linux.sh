@@ -165,6 +165,7 @@ require_passed \
     probe::local::journal::snapshot::tests::nested_busy_or_unlisted_sources_leave_no_destination \
     probe::local::journal::snapshot::stage::tests::late_dangling_link_at_the_target_is_never_replaced \
     project::review::failed_final_root_check_keeps_only_the_original_baseline \
+    desktop_reader_serves_files_but_rejects_engine_launches \
     files_v2_native_client files_v2_native_client_backpressure \
     seek_v2_native_client review_v2_native_client edit_input_v2_native_client \
     file_comparison_v2_native_client branches_v2_native_client viewport_v2_native_client \

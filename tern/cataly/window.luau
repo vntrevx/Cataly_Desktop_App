@@ -45,7 +45,7 @@ end
 -- just that host connection while the user works in the original agent pane.
 local function releaseUnpinned()
     if not reader then return end
-    local state = reader:state()
+    local state = reader.snap
     if not state.pin or state.disconnected then disconnect() end
 end
 
@@ -100,11 +100,13 @@ local function decorate()
     board.nativeLeaves = nil
     board.chat = chat.model(board)
     board.picker = if board.localHost then picker.model() else nil
-    board.files = if reader then reader:state() else nil
+    board.files = if reader then reader.snap else nil
     local file = board.files and board.files.view
     if board.files and not board.reviewing then
         board.files = { pin = board.files.pin }
     elseif file then
+        -- Keep the worker's text private; only the native leaf receives it.
+        board.files = table.clone(board.files)
         board.files.view = { path = file.path, bytes = #file.text, offset = file.offset, total = file.total, diff = file.diff }
         if file.text ~= '' then
             board.nativeLeaves = { preview = { kind = if file.diff then 'diff' else 'code', text = file.text } }
@@ -150,6 +152,8 @@ local function keepHeld(data, old)
     if not prev then return end
     agent.name, agent.title, agent.prompt, agent.reply = prev.name, prev.title, prev.prompt, prev.reply
     agent.events, agent.tools, agent.model = prev.events, prev.tools, agent.model or prev.model
+    agent.gap = prev.gap
+    if agent.gap then agent.partial = true end
     local nodes, placed = {}, false
     local function place()
         placed = true
@@ -235,13 +239,9 @@ local function snapshot(cx)
     projects.update(cx, fresh, here)
     chat.update(cx, fresh, blocks)
     desktop.observeBlocks(fresh, blocks)
-    if reader then
-        if not fresh.localHost or fresh.session ~= readingSession or fresh.root ~= readingRoot then
-            disconnect()
-            fresh.notice = changedFolder
-        else
-            fresh.files = { pin = reader:state().pin }
-        end
+    if reader and (not fresh.localHost or fresh.session ~= readingSession or fresh.root ~= readingRoot) then
+        disconnect()
+        fresh.notice = changedFolder
     end
     return fresh, here
 end
@@ -308,7 +308,7 @@ end
 -- `value` (a path, or '' for the current one) names another file.
 local function shown(value)
     if not (board.reviewing and reader and readingSession == board.session) then return nil end
-    local state = reader:state()
+    local state = reader.snap
     local view = state.view
     if state.busy or state.disconnected or not view or view.text == '' then return nil end
     if value ~= '' and value ~= view.path then return nil end
@@ -368,7 +368,7 @@ local function review(cx, op, value)
         end
         stopTimer()
         board.reviewing = true
-        if not reader or reader:state().disconnected or readingRoot ~= value then
+        if not reader or reader.snap.disconnected or readingRoot ~= value then
             disconnect()
             readingRoot, readingSession = value, here.session
             reader = files.open(value, publish)
@@ -377,8 +377,8 @@ local function review(cx, op, value)
         releaseUnpinned()
         refresh(cx)
         return
-    elseif reader and board.reviewing and not reader:state().busy then
-        local state = reader:state()
+    elseif reader and board.reviewing and not reader.snap.busy then
+        local state = reader.snap
         local arg
         if op == 'up' then
             op, arg = 'list', string.match(state.dir, '^(.*)/[^/]+$') or ''
@@ -537,7 +537,7 @@ for _, name in { 'agent_state', 'agent_finished', 'pane_created', 'pane_closed',
         if not (reader or board) then return end
         local session = scope.session(cx)
         if reader and scopeEvent and not inProject(cx, session) then
-            if not board and reader:state().pin then carried = LOST_PIN end
+            if not board and reader.snap.pin then carried = LOST_PIN end
             disconnect()
             cx:toast('info', changedFolder)
             if board and board.reviewing then refresh(cx) end

@@ -1,8 +1,8 @@
 -- Window-only operations. Files stay where the user selected them: OMP
 -- resolves its own quoted file mentions only after explicit submission.
 -- Nothing here reads file contents, saves state or reaches an agent.
+local chooser = require('./chooser')
 local scope = require('./scope')
-local mac = tern.runtime.os == 'macos'
 local preferences = {
     attention = 'agents.notify_needs_attention',
     finished = 'agents.notify_turn_finished',
@@ -21,10 +21,10 @@ local NOT_NOW = '대화 입력창이 열려 있을 때만 파일을 첨부할 �
 local NOTIFY_FAILED = '알림 설정을 변경하지 못했어요.'
 
 local settings = {}
--- `chooser` is the open native file chooser; `queue` holds requests in the
--- order the user made them until their checks finish; `receipts` are the
--- finished ones the UI has not acknowledged yet, in delivery order.
-local chooser, queue, receipts, receiptScope, serial = nil, {}, {}, nil, 0
+-- `fileDialog` is the open native file chooser; `queue` holds requests in
+-- user order until their checks finish; `receipts` are the finished ones
+-- the UI has not acknowledged yet, in delivery order.
+local fileDialog, queue, receipts, receiptScope, serial = nil, {}, {}, nil, 0
 -- Tern agent state by pane, for panes of the current local session only.
 local attention, foreign, attentionSession = {}, {}, nil
 local current, publish
@@ -56,9 +56,9 @@ local function eligible(token)
 end
 
 local function dropAll()
-    if chooser then chooser.dropped = true end
+    if fileDialog then chooser.cancel(fileDialog) end
     for _, job in queue do job.dropped = true end
-    chooser, receiptScope = nil, nil
+    fileDialog, receiptScope = nil, nil
     table.clear(queue)
     table.clear(receipts)
 end
@@ -110,8 +110,7 @@ local function enqueue(scope, path, issue)
     return job
 end
 
-local function attach(token, path)
-    local owner = eligible(token)
+local function attach(owner, path)
     if not owner then return false end
     if not validPath(path) then
         enqueue(owner, nil, BAD_PATH)
@@ -137,24 +136,25 @@ local function attach(token, path)
     return true
 end
 
-local function browse(token)
-    local scope = eligible(token)
-    if chooser or not scope then return end
-    local job = { scope = scope }
-    local args = if mac then { '/usr/bin/osascript', '-e', 'POSIX path of (choose file with prompt "첨부할 파일 선택")' }
-        else { '/usr/bin/zenity', '--file-selection', '--title=Cataly · 첨부할 파일 선택' }
-    local ok = pcall(tern.process.run, args, function(result)
-        if job.dropped or chooser ~= job then return end
-        chooser = nil
-        if not same(eligible(token), scope) then publish(); return end
-        if result.status == 0 and #result.stdout > 1 then
-            attach(token, (result.stdout:gsub('\r?\n$', '')))
-        elseif result.status ~= 1 then
-            enqueue(scope, nil, NO_CHOOSER)
+local function browse(owner, cx)
+    if not owner or scope.session(cx) ~= owner.session then return false end
+    if fileDialog then return true end
+    local function owns(board)
+        return same(owner, scopeOf(board))
+    end
+    local dialog, reason = chooser.open('file', MAX_PATH, owns, function(outcome, path, cx2)
+        fileDialog = nil
+        if outcome == 'scope' then return end
+        if cx2 and owns(current()) and scope.session(cx2) == owner.session then
+            if outcome == 'selected' then attach(owner, path)
+            elseif outcome == 'overflow' then enqueue(owner, nil, BAD_PATH)
+            elseif outcome == 'failed' then enqueue(owner, nil, NO_CHOOSER) end
         end
         publish()
     end)
-    if ok then chooser = job else enqueue(scope, nil, NO_CHOOSER) end
+    fileDialog = dialog
+    if not dialog and reason ~= 'busy' then enqueue(owner, nil, NO_CHOOSER) end
+    return true
 end
 
 local function acknowledge(token, value)
@@ -211,11 +211,8 @@ local function observe(name, ev, cx)
 end
 
 local function project(board)
+    chooser.reconcile(board)
     local scope = scopeOf(board)
-    if chooser and not same(chooser.scope, scope) then
-        chooser.dropped = true
-        chooser = nil
-    end
     -- Late picker answers or file checks cannot jump to another composer.
     if receipts[1] and not same(receiptScope, scope) then
         table.clear(receipts)
@@ -242,14 +239,14 @@ local function project(board)
             if state == 'waiting_input' then count += 1 end
         end
     end
-    board.attachments, board.choosing, board.preferences = receipts, chooser ~= nil, settings
+    board.attachments, board.choosing, board.preferences = receipts, fileDialog ~= nil, settings
     board.attentionCount = count
 end
 
 -- Attachment work the UI may not have reported yet: an open chooser, a check
 -- in flight or an unacknowledged accepted path.
 local function staged()
-    if chooser or queue[1] then return true end
+    if fileDialog or queue[1] then return true end
     for _, receipt in receipts do
         if receipt.path then return true end
     end
@@ -267,14 +264,14 @@ end
 local function handle(ev, cx)
     local board = current()
     if ev.ev == 'attach' then
-        if not attach(ev.key, ev.value) then board.notice = NOT_NOW end
+        if not attach(eligible(ev.key), ev.value) then board.notice = NOT_NOW end
     elseif ev.ev == 'browse-file' then
-        if eligible(ev.key) then browse(ev.key) else board.notice = NOT_NOW end
+        if not browse(eligible(ev.key), cx) then board.notice = NOT_NOW end
     elseif ev.ev == 'attachments-seen' then
         acknowledge(ev.key, ev.value)
     elseif ev.key == 'workspace' and ev.ev == 'file-drop' then
         local c = board.chat
-        if not (c and attach(c.token, ev.value)) then board.notice = NOT_NOW end
+        if not (c and attach(eligible(c.token), ev.value)) then board.notice = NOT_NOW end
     elseif ev.key == 'workspace' and ev.ev == 'copy' then
         if type(ev.value) == 'string' and ev.value ~= '' then
             cx:copy(ev.value)

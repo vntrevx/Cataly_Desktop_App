@@ -1,17 +1,18 @@
-//! One Files view over one read-only host connection. Commands run strictly
-//! in order, one host call at a time, with no retries. Only opening with a
-//! partial listing needs a second call. The host owns every path check, bound
-//! and file read; this state keeps only what the view shows plus the host's
-//! cursor and baseline ids.
+//! `cataly-tern files`: one window's read-only Files view. Commands arrive as
+//! JSON lines, the first one carrying the project root; one state snapshot
+//! line answers each command. Commands run strictly in order against the one
+//! `Project` this process opened, with no retries and no other host. The
+//! project owns every path check, bound and file read; this state keeps only
+//! what the view shows plus the project's cursor and baseline ids.
 
-use cataly_protocol::{Entry, Fault, Reply, Request, SpawnedHost};
+use crate::project::Project;
+use cataly_protocol::{Entry, Fault, Reply};
 use serde::{Deserialize, Serialize, Serializer};
 use std::io::{self, BufRead, ErrorKind, Read, Write};
 
-/// One command line: a host-bounded 4 KiB path even if fully JSON-escaped.
+/// One command line: a 4 KiB project path even if fully JSON-escaped.
 const MAX_COMMAND: usize = 32 * 1024;
 
-const NO_HOST: &str = "파일 호스트를 시작할 수 없습니다";
 const DISCONNECTED: &str = "파일 호스트 연결이 끊겼습니다 · 다시 열어 주세요";
 const CHANGED: &str = "경로 또는 내용이 바뀌었습니다 · 다시 열어 주세요";
 const PIN_CHANGED: &str = "고정 이후 경로가 바뀌어 비교할 수 없습니다 · 고정을 해제해 주세요";
@@ -19,23 +20,6 @@ const NO_MORE: &str = "더 볼 항목이 없습니다";
 const NO_PAGE: &str = "넘길 페이지가 없습니다";
 const PINNED: &str = "이미 고정한 파일이 있습니다 · 먼저 해제해 주세요";
 const NO_PIN: &str = "고정한 파일이 없습니다";
-
-pub(crate) trait Host {
-    fn call(&mut self, request: Request) -> io::Result<Reply>;
-    /// Closes the connection and reaps the host.
-    fn close(self);
-}
-
-impl Host for SpawnedHost {
-    fn call(&mut self, request: Request) -> io::Result<Reply> {
-        self.connection.call(request)
-    }
-
-    fn close(self) {
-        // The exit status is not an operation result; nothing is left to report.
-        let _ = self.shutdown();
-    }
-}
 
 /// `{"open":"/abs"}` first and once, then `{"list":"rel"}`, `"more"`,
 /// `{"preview":"rel"}`, `"next"`, `"prev"`, `{"pin":"rel"}`, `"compare"`
@@ -89,7 +73,7 @@ impl Serialize for Pin {
     }
 }
 
-/// One host page of at most `MAX_TEXT` bytes, already validated as UTF-8.
+/// One page of at most `MAX_TEXT` bytes, already validated as UTF-8.
 #[derive(Serialize)]
 struct View {
     path: String,
@@ -101,25 +85,26 @@ struct View {
     cursor: u64,
 }
 
-struct Session<H> {
-    host: Option<H>,
+/// The file views a command reads.
+enum ViewRead {
+    Preview(String),
+    Turn { cursor: u64, forward: bool },
+    Compare(u64),
+}
+
+struct Session {
+    /// Set only by a successful open, and dropped for good once the view
+    /// broke: nothing can open or read another path afterwards.
+    project: Option<Project>,
+    opened: bool,
+    /// The id of the next project call. Never reused, even after a failure,
+    /// so no stale cursor or baseline can match a later one.
+    next: u64,
     state: State,
 }
 
-pub(crate) fn serve<H: Host>(
-    mut input: impl BufRead,
-    mut output: impl Write,
-    launch: impl FnOnce() -> io::Result<H>,
-) -> io::Result<()> {
-    let mut session = Session {
-        host: None,
-        state: State::default(),
-    };
-    let result = session.run(&mut input, &mut output, launch);
-    if let Some(host) = session.host.take() {
-        host.close();
-    }
-    result
+pub(crate) fn serve(mut input: impl BufRead, mut output: impl Write) -> io::Result<()> {
+    Session::new().run(&mut input, &mut output)
 }
 
 /// `false` at EOF. An oversized or unterminated line is not a command.
@@ -136,23 +121,26 @@ fn read_command(input: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<bool
     }
 }
 
-impl<H: Host> Session<H> {
-    fn run(
-        &mut self,
-        input: &mut impl BufRead,
-        output: &mut impl Write,
-        launch: impl FnOnce() -> io::Result<H>,
-    ) -> io::Result<()> {
-        let mut launch = Some(launch);
+impl Session {
+    fn new() -> Self {
+        Self {
+            project: None,
+            opened: false,
+            next: 1,
+            state: State::default(),
+        }
+    }
+
+    fn run(&mut self, input: &mut impl BufRead, output: &mut impl Write) -> io::Result<()> {
         let mut line = Vec::new();
         while !self.state.disconnected && read_command(input, &mut line)? {
-            match serde_json::from_slice(&line)? {
-                Command::Open(root) => {
-                    let launch = launch.take().ok_or(ErrorKind::InvalidData)?;
-                    self.open(launch(), root);
+            match (serde_json::from_slice(&line)?, self.opened) {
+                (Command::Open(root), false) => {
+                    self.opened = true;
+                    self.open(&root);
                 }
-                _ if self.host.is_none() => return Err(ErrorKind::InvalidData.into()),
-                command => self.apply(command),
+                (Command::Open(_), true) | (_, false) => return Err(ErrorKind::InvalidData.into()),
+                (command, true) => self.apply(command),
             }
             serde_json::to_writer(&mut *output, &self.state)?;
             output.write_all(b"\n")?;
@@ -161,34 +149,26 @@ impl<H: Host> Session<H> {
         Ok(())
     }
 
-    fn open(&mut self, host: io::Result<H>, root: String) {
-        let Ok(host) = host else {
-            self.state.disconnected = true;
-            self.state.error = Some(NO_HOST);
-            return;
-        };
-        self.host = Some(host);
-        match self.call(Request::Open { path: root }) {
-            Ok(Reply::Listing {
-                dir,
-                entries,
-                partial: false,
-                ..
-            }) => self.show(dir, entries, None, false, 1),
-            // Only DirectoryPage can report skipped rows and a continuation.
-            Ok(Reply::Listing { partial: true, .. }) => self.list(String::new()),
-            Ok(_) => self.protocol(),
-            Err(fault) => self.fault(fault, CHANGED),
+    /// One scan shows the first page. A project whose first page failed is
+    /// never browsed: every later command is denied.
+    fn open(&mut self, root: &str) {
+        match Project::open(root) {
+            Ok(project) => self.project = Some(project),
+            Err(fault) => return self.fault(fault, CHANGED),
+        }
+        self.directory_page(String::new(), None, 1);
+        if self.state.error.is_some() {
+            self.project = None;
         }
     }
 
     fn apply(&mut self, command: Command) {
         self.state.error = None;
         match command {
-            Command::Open(_) => unreachable!("serve opens the project"),
+            Command::Open(_) => unreachable!("run opens the project"),
             Command::List(dir) => self.list(dir),
             Command::More => self.more(),
-            Command::Preview(path) => self.read_view(Request::Preview { path }),
+            Command::Preview(path) => self.read_view(ViewRead::Preview(path)),
             Command::Next => self.turn(true),
             Command::Prev => self.turn(false),
             Command::Pin(path) => self.pin(path),
@@ -197,22 +177,19 @@ impl<H: Host> Session<H> {
         }
     }
 
-    /// A host-reported fault keeps the stream; any failed exchange ends it.
-    fn call(&mut self, request: Request) -> Result<Reply, Fault> {
-        let host = self.host.as_mut().ok_or(Fault::Exited)?;
-        match host.call(request) {
-            Ok(Reply::Error(fault)) => Err(fault),
-            Ok(reply) => Ok(reply),
-            Err(_) => {
-                self.state.disconnected = true;
-                Err(Fault::Exited)
-            }
-        }
+    fn call(
+        &mut self,
+        op: impl FnOnce(&mut Project, u64) -> Result<Reply, Fault>,
+    ) -> Result<Reply, Fault> {
+        let id = self.next;
+        self.next += 1;
+        op(self.project.as_mut().ok_or(Fault::Denied)?, id)
     }
 
-    /// A reply the protocol accepted but this request never asks for. Nothing
-    /// from a host that broke the exchange stays on screen.
+    /// A reply this request never asks for, or a page of another file.
+    /// Nothing from a broken view stays on screen or remains readable.
     fn protocol(&mut self) {
+        self.project = None;
         self.state.disconnected = true;
         self.state.view = None;
         self.fault(Fault::Protocol, CHANGED);
@@ -259,12 +236,12 @@ impl<H: Host> Session<H> {
     }
 
     fn list(&mut self, dir: String) {
-        // Starting a stream ends the host's previous one, even on failure.
+        // Starting a stream ends the previous one, even on failure.
         self.state.next = None;
         self.directory_page(dir, None, 1);
     }
 
-    /// Replaces the visible page; the host keeps no earlier one either.
+    /// Replaces the visible page; the project keeps no earlier one either.
     fn more(&mut self) {
         let Some(cursor) = self.state.next.take() else {
             self.state.error = Some(NO_MORE);
@@ -278,7 +255,7 @@ impl<H: Host> Session<H> {
     }
 
     fn directory_page(&mut self, dir: String, cursor: Option<u64>, page: u32) {
-        match self.call(Request::DirectoryPage { dir, cursor }) {
+        match self.call(|project, id| project.browse_page(dir, cursor, id)) {
             Ok(Reply::DirectoryPage {
                 dir,
                 entries,
@@ -309,17 +286,18 @@ impl<H: Host> Session<H> {
             self.state.error = Some(NO_PAGE);
             return;
         };
-        self.read_view(Request::Page { cursor, forward });
+        self.read_view(ViewRead::Turn { cursor, forward });
     }
 
-    fn read_view(&mut self, request: Request) {
-        let (turn, diff) = match &request {
-            Request::Preview { .. } => (false, false),
-            Request::Page { .. } => (true, false),
-            Request::CompareFile { .. } => (false, true),
-            _ => unreachable!("reads a file view"),
-        };
-        match self.call(request) {
+    fn read_view(&mut self, read: ViewRead) {
+        let turn = matches!(read, ViewRead::Turn { .. });
+        let diff = matches!(read, ViewRead::Compare(_));
+        let result = self.call(|project, id| match read {
+            ViewRead::Preview(path) => project.preview(&path, id),
+            ViewRead::Turn { cursor, forward } => project.turn(cursor, forward, id),
+            ViewRead::Compare(baseline) => project.compare_file(baseline, id),
+        });
+        match result {
             Ok(Reply::Preview {
                 path,
                 text,
@@ -364,7 +342,7 @@ impl<H: Host> Session<H> {
             self.state.error = Some(PINNED);
             return;
         }
-        match self.call(Request::BaselineFile { path }) {
+        match self.call(|project, id| project.baseline_file(path, id)) {
             Ok(Reply::FileBaseline { baseline, path, .. }) => {
                 self.state.pin = Some(Pin { path, baseline });
             }
@@ -379,7 +357,7 @@ impl<H: Host> Session<H> {
             self.state.error = Some(NO_PIN);
             return;
         };
-        self.read_view(Request::CompareFile { baseline });
+        self.read_view(ViewRead::Compare(baseline));
     }
 
     fn release(&mut self) {
@@ -387,8 +365,8 @@ impl<H: Host> Session<H> {
             self.state.error = Some(NO_PIN);
             return;
         };
-        match self.call(Request::ReleaseFile { baseline }) {
-            // `Changed`: the host holds no such baseline, so nothing is pinned.
+        match self.call(|project, _| project.release_file(baseline)) {
+            // `Changed`: the project holds no such baseline, so nothing is pinned.
             Ok(Reply::Released) | Err(Fault::Changed) => {
                 self.state.pin = None;
                 if self.state.view.as_ref().is_some_and(|view| view.diff) {

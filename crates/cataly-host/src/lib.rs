@@ -9,6 +9,8 @@ mod probe;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod project;
 mod rpc;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod tern;
 
 use std::env;
 use std::io::{self, BufRead, Read, Write};
@@ -65,10 +67,11 @@ fn replay(mut input: impl BufRead, session: &str, request: &str) -> Snapshot {
     state.snapshot()
 }
 
-/// The private desktop reader accepts only a negotiated Files connection.
+/// `cataly-tern files`: one window's read-only Files view over stdin and
+/// stdout, reading the project in this process without any other host.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub fn connect_files() -> io::Result<()> {
-    ipc::serve_files(true)
+pub fn tern_files() -> io::Result<()> {
+    tern::serve(io::stdin().lock(), io::BufWriter::new(io::stdout().lock()))
 }
 
 /// Run the standalone CLI, including diagnostics and isolated local workers.

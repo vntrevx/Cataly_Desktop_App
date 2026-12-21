@@ -58,11 +58,14 @@ cataly_bundle_inventory() (
     case $version in ''|*'
 '*) exit 1 ;; esac
     case $version in
-        0.1.0|0.1.0[-+]*|0.2.0|0.2.0[-+]*) host=cataly-host; other=cataly-files ;;
-        *) host=cataly-files; other=cataly-host ;;
+        0.1.0|0.1.0[-+]*|0.2.0|0.2.0[-+]*) companion=cataly-host ;;
+        0.3.0|0.3.0[-+]*) companion=cataly-files ;;
+        *) companion= ;;
     esac
-    [ ! -e "workspace/bin/$other" ] || exit 1
-    for file in cataly lib/tern workspace/bin/cataly-tern "workspace/bin/$host"; do
+    for name in cataly-host cataly-files; do
+        [ "$name" = "$companion" ] || [ ! -e "workspace/bin/$name" ] || exit 1
+    done
+    for file in cataly lib/tern workspace/bin/cataly-tern ${companion:+workspace/bin/$companion}; do
         [ -f "$file" ] && [ -s "$file" ] && [ -x "$file" ] || exit 1
     done
     # Release modules include both UI manifest assets and window-side imports.
@@ -72,7 +75,8 @@ cataly_bundle_inventory() (
         *)
             case $version in
                 0.2.0|0.2.0[-+]*) live= ;;
-                *) live='inspector.luau inspector.css scope.luau' ;;
+                0.3.0|0.3.0[-+]*) live='inspector.luau inspector.css scope.luau' ;;
+                *) live='inspector.luau inspector.css scope.luau chooser.luau' ;;
             esac
             for file in activity.luau canvas.luau chat.luau composer.luau desktop.luau \
                 files.luau panels.luau picker.luau picker_session.luau picker_ui.luau \

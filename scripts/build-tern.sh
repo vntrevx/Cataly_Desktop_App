@@ -44,7 +44,7 @@ tar -xf "$work/source.tar" -C "$work"
         -p tern --bin tern --no-default-features --features workplane,devtools)
 rm -rf -- "$work"
 trap - EXIT HUP INT TERM
-cargo build --locked --profile "$profile" -p cataly-host -p cataly-tern --bin cataly-files --bin cataly-tern
+cargo build --locked --profile "$profile" -p cataly-host --bin cataly-tern
 out=$profile
 if [ "$profile" = dev ]; then out=debug; fi
 umask 022
@@ -59,7 +59,7 @@ cmp "$stage/sdk/tern.d.luau" "$dir/app/tern-plugins/types/tern.d.luau" || fail '
 cp "$dir/sdk/LICENSE" "$stage/lib/TERN-SDK-LICENSE"
 cp tern/sources.lock tern/settings.json build/icon.png "$stage/lib/"
 cp tern/cataly/*.luau tern/cataly/*.css tern/cataly/plugin.toml "$stage/workspace/"
-cp "target/$out/cataly-tern" "target/$out/cataly-files" "$stage/workspace/bin/"
+cp "target/$out/cataly-tern" "$stage/workspace/bin/"
 if command -v strip >/dev/null; then strip -S "$stage/lib/tern" "$stage/workspace/bin/"*; fi
 cp tern/launch.sh "$stage/cataly"
 chmod 755 "$stage/cataly"

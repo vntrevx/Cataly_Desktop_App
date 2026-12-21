@@ -81,27 +81,68 @@ fn files_windows_share_one_host_but_not_a_project() {
 #[cfg(target_os = "linux")]
 #[test]
 fn desktop_reader_serves_files_but_rejects_engine_launches() {
-    let reader = Path::new(env!("CARGO_BIN_EXE_cataly-files"));
-    let mut host = HostLaunch::Files.spawn(reader).unwrap();
-    assert_eq!(host.connection.negotiate().unwrap().role, HostRole::Files);
-    let root = tempdir().unwrap();
-    fs::write(root.path().join("note.txt"), "검토").unwrap();
-    assert!(matches!(
-        host.connection.call(Request::Open {
-            path: root.path().to_str().unwrap().into(),
-        }),
-        Ok(Reply::Listing { entries, .. }) if entries.len() == 1 && entries[0].name == "note.txt"
-    ));
-    assert!(host.shutdown().unwrap().success());
+    use std::io::Write;
+    use std::process::{Command, Stdio};
 
+    let reader = Path::new(env!("CARGO_BIN_EXE_cataly-tern"));
+    let root = tempdir().unwrap();
+    let dir = root.path().canonicalize().unwrap();
+    fs::write(dir.join("note.txt"), "검토\r\n").unwrap();
+    let mut child = Command::new(reader)
+        .arg("files")
+        .env_clear()
+        .current_dir("/")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut input = child.stdin.take().unwrap();
+        writeln!(input, "{}", serde_json::json!({"open": dir})).unwrap();
+        writeln!(input, r#"{{"preview":"note.txt"}}"#).unwrap();
+    }
+    let result = child.wait_with_output().unwrap();
+    assert!(result.status.success());
+    let output = String::from_utf8(result.stdout).unwrap();
+    let mut lines = output
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap());
+    assert_eq!(
+        lines.next().unwrap()["entries"],
+        serde_json::json!([{"name": "note.txt", "directory": false}])
+    );
+    assert_eq!(lines.next().unwrap()["view"]["text"], "검토\r\n");
+    assert!(lines.next().is_none());
+
+    // Private JSON lines are not another endpoint for any public socket role.
     let engine = Path::new(FALSE);
     for launch in [
+        HostLaunch::Files,
+        HostLaunch::Recovery { records: &dir },
         HostLaunch::Engine {
             engine,
             receipt: None,
         },
         HostLaunch::Workspace { engine },
         HostLaunch::Sessions { engine },
+        HostLaunch::Local {
+            guard: engine,
+            engine,
+            port: "11434",
+            model: "synthetic",
+            records: &dir,
+            keep_history: false,
+            standby: false,
+        },
+        HostLaunch::Local {
+            guard: engine,
+            engine,
+            port: "11434",
+            model: "synthetic",
+            records: &dir,
+            keep_history: true,
+            standby: true,
+        },
     ] {
         let mut host = launch.spawn(reader).unwrap();
         assert!(host.connection.negotiate().is_err());

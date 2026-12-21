@@ -4,7 +4,6 @@ members = [
     "crates/cataly-protocol",
     "crates/cataly-host",
     "crates/cataly-desktop",
-    "crates/cataly-tern",
 ]
 resolver = "3"
 

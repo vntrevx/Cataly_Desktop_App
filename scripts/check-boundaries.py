@@ -10,7 +10,6 @@ ALLOWED = {
     "cataly-protocol": set(),
     "cataly-host": {"cataly-core", "cataly-protocol"},
     "cataly-desktop": {"cataly-protocol"},
-    "cataly-tern": {"cataly-protocol"},
 }
 
 

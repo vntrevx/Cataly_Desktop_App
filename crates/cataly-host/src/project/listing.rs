@@ -63,6 +63,10 @@ enum Bound {
     /// A resumable page stops at its bounds without reading on, parks the row
     /// over the name budget for the next page, and fails on an unreadable row.
     Resumable,
+    /// Resumable, but a page of `MAX_ENTRIES` entries reads on within its raw
+    /// row bound and parks the next usable row, so a page that ends the
+    /// directory never promises an empty one after it.
+    Lookahead,
 }
 
 /// Built on the stack for each new scan; boxed and parked in the project only
@@ -91,27 +95,28 @@ impl Listing {
         let mut scanned = 0;
         loop {
             let full = entries.len() == MAX_ENTRIES || scanned == MAX_SCAN;
-            if full && bound == Bound::Resumable {
+            let peek = full && bound == Bound::Lookahead && scanned < MAX_SCAN;
+            if full && !peek && bound != Bound::Final {
                 return Ok(true);
             }
             let Some(item) = self.reader.read() else {
                 return Ok(false);
             };
-            if full {
+            if full && !peek {
                 return Ok(true);
             }
             scanned += 1;
             let e = match item {
                 Ok(e) => e,
-                Err(e) if bound == Bound::Resumable => return Err(fault(e)),
+                Err(e) if bound != Bound::Final => return Err(fault(e)),
                 Err(_) => return Ok(true),
             };
             match classify(&self.reader, &e)? {
                 Row::Hidden => {}
                 Row::Unsupported => self.skipped = true,
                 Row::Entry(name, directory) => {
-                    if name.len() > remaining {
-                        if bound == Bound::Resumable {
+                    if peek || name.len() > remaining {
+                        if bound != Bound::Final {
                             self.pending = Some(Entry {
                                 name: name.to_owned(),
                                 directory,
@@ -158,10 +163,31 @@ impl Project {
         cursor: Option<u64>,
         id: u64,
     ) -> Result<Reply, Fault> {
+        self.stream(dir, cursor, id, Bound::Resumable)
+    }
+
+    /// `directory_page` that reads past a full page to the next usable row:
+    /// one scan both shows the first page and tells whether another exists.
+    pub(crate) fn browse_page(
+        &mut self,
+        dir: String,
+        cursor: Option<u64>,
+        id: u64,
+    ) -> Result<Reply, Fault> {
+        self.stream(dir, cursor, id, Bound::Lookahead)
+    }
+
+    fn stream(
+        &mut self,
+        dir: String,
+        cursor: Option<u64>,
+        id: u64,
+        bound: Bound,
+    ) -> Result<Reply, Fault> {
         let Some(cursor) = cursor else {
             self.listing = None;
             let mut listing = self.start(&dir)?;
-            let (entries, more) = self.page(&mut listing, &dir, Bound::Resumable)?;
+            let (entries, more) = self.page(&mut listing, &dir, bound)?;
             let skipped = listing.skipped;
             if more {
                 listing.dir.clone_from(&dir);
@@ -175,7 +201,7 @@ impl Project {
             .take_if(|l| l.cursor == cursor && l.dir == dir)
             .ok_or(Fault::Changed)?;
         self.check_listing(&listing, &dir)?;
-        let (entries, more) = self.page(&mut listing, &dir, Bound::Resumable)?;
+        let (entries, more) = self.page(&mut listing, &dir, bound)?;
         let skipped = listing.skipped;
         if more {
             listing.cursor = id;
