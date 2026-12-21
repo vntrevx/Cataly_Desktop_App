@@ -647,6 +647,15 @@ def exercise(scratch):
         if sorted(counts) != sorted(expected):
             raise AssertionError(f'Expected deliveries {expected} in {folder}: {counts}')
 
+    # The window registers CSS extensions that Tern's standalone catalog may
+    # reject. Validate the cold catalog too, before a daemon can answer.
+    catalog = json.loads(subprocess.check_output(
+        [app, 'plugin', 'list', '--json'], cwd=scratch, env=env, timeout=6))
+    if catalog['problems'] or not any(p['id'] == 'cataly' and p['status'] == 'ready' and p['window']
+                                     for p in catalog['plugins']):
+        raise AssertionError(f'Cataly did not load in the Tern catalog: {catalog["problems"]}')
+    print('PASS: cold Tern plugin catalog')
+
     process = subprocess.Popen([app, '--control', control, project], cwd=scratch, env=env)
     try:
         expect('.empty .primary', timeout=12)
