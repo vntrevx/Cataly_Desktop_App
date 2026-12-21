@@ -11,7 +11,6 @@ use std::path::Path;
 use std::time::Duration;
 
 pub(super) enum Role<'a> {
-    Files,
     #[cfg(any(target_os = "linux", feature = "macos-probe"))]
     Engine(&'a Path, Option<&'a Path>),
     #[cfg(any(target_os = "linux", feature = "macos-probe"))]
@@ -61,15 +60,53 @@ fn independent_hint(control: &UnixStream, output: UnixStream) -> io::Result<Opti
     Ok(Some(output))
 }
 
+fn open(
+    channel: &UnixStream,
+    connect: bool,
+    kind: HostRole,
+    hints: bool,
+    standby: bool,
+) -> io::Result<()> {
+    if connect {
+        let mut frame = wire::Deadline::idle(channel, Duration::from_secs(5));
+        wire::accept(&mut frame, kind, hints, standby)?;
+    }
+    Ok(())
+}
+
+// Both entrypoints use one Files dispatcher. The desktop binary reaches it
+// directly, without linking the standalone launcher's engine role selection.
+pub(super) fn serve_files(connect: bool) -> io::Result<()> {
+    let channel = private_stream(io::stdin())?;
+    open(&channel, connect, HostRole::Files, false, false)?;
+    let mut views = windows::Windows::<Option<Project>>::new(HostRole::Files);
+    serve_requests(&channel, |request, id| {
+        views.dispatch(request, id, |current, _, request| match request {
+            // Not part of the shared project operations: a model host
+            // or recovery viewer cannot import another hub's data.
+            Request::HubSnapshot { area, path } => {
+                probe::hub::snapshot(area, Path::new(&path)).map(Reply::HubSnapshot)
+            }
+            Request::RecoverEdits { path } => recovered(path, id, probe::local::recover_edits),
+            // Files only, and only against this window's own baseline.
+            Request::MatchSavedEdits {
+                path,
+                baseline,
+                sha256,
+            } => probe::local::match_saved_edits(
+                current.as_ref().ok_or(Fault::Denied)?,
+                path,
+                baseline,
+                sha256,
+            ),
+            request => read_only_files(current, request, id),
+        })
+    })
+}
+
 pub(super) fn serve(role: Role<'_>, connect: bool) -> io::Result<()> {
     let channel = private_stream(io::stdin())?;
-    let open = |kind, hints, standby| {
-        if connect {
-            let mut frame = wire::Deadline::idle(&channel, Duration::from_secs(5));
-            wire::accept(&mut frame, kind, hints, standby)?;
-        }
-        Ok::<_, io::Error>(())
-    };
+    let open = |kind, hints, standby| open(&channel, connect, kind, hints, standby);
     #[cfg(target_os = "linux")]
     let hint_channel = || -> io::Result<_> {
         let control = rustix::fs::fstat(&channel)?;
@@ -164,34 +201,6 @@ pub(super) fn serve(role: Role<'_>, connect: bool) -> io::Result<()> {
             };
             open(kind, true, spare.is_some())?;
             probe::local::serve(target, records, &channel, hints, spare)
-        }
-        Role::Files => {
-            open(HostRole::Files, false, false)?;
-            let mut views = windows::Windows::<Option<Project>>::new(HostRole::Files);
-            serve_requests(&channel, |request, id| {
-                views.dispatch(request, id, |current, _, request| match request {
-                    // Not part of the shared project operations: a model host
-                    // or recovery viewer cannot import another hub's data.
-                    Request::HubSnapshot { area, path } => {
-                        probe::hub::snapshot(area, Path::new(&path)).map(Reply::HubSnapshot)
-                    }
-                    Request::RecoverEdits { path } => {
-                        recovered(path, id, probe::local::recover_edits)
-                    }
-                    // Files only, and only against this window's own baseline.
-                    Request::MatchSavedEdits {
-                        path,
-                        baseline,
-                        sha256,
-                    } => probe::local::match_saved_edits(
-                        current.as_ref().ok_or(Fault::Denied)?,
-                        path,
-                        baseline,
-                        sha256,
-                    ),
-                    request => read_only_files(current, request, id),
-                })
-            })
         }
     }
 }

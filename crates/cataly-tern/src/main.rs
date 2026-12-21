@@ -1,5 +1,5 @@
 //! Private helper of the Cataly Tern plugin: `cataly-tern files` bridges one
-//! window's Files view to one read-only `cataly-host` launched as
+//! window's Files view to one read-only `cataly-files` launched as
 //! `HostLaunch::Files`. Commands arrive as JSON lines on stdin, the first one
 //! carrying the project root; one state snapshot line answers each command.
 //! No shell, PATH lookup or filesystem access of its own. Stdin EOF shuts the
@@ -18,7 +18,7 @@ fn main() -> ExitCode {
     }
     // Only the host packaged beside this executable, never one named by input.
     let launch = || {
-        let host = std::env::current_exe()?.with_file_name("cataly-host");
+        let host = std::env::current_exe()?.with_file_name("cataly-files");
         HostLaunch::Files.spawn(&host)
     };
     match files::serve(

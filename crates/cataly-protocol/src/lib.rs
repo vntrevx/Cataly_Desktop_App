@@ -1268,8 +1268,13 @@ struct CheckManifest(
     #[serde(default, skip_serializing_if = "Option::is_none")] Option<(String, [u8; 32], Vec<u32>)>,
 );
 
-// Compare the compact serialization in place: the digest covers exactly what
-// the user sees, without alternate escaping, duplicate keys or extra fields.
+/// Match the entire compact JSON encoding without allocating another copy.
+/// Alternate escaping, extra fields and trailing bytes are not equivalent.
+pub fn matches_json_encoding(bytes: &[u8], value: &impl Serialize) -> bool {
+    let mut expected = Expected(bytes);
+    serde_json::to_writer(&mut expected, value).is_ok() && expected.0.is_empty()
+}
+
 struct Expected<'a>(&'a [u8]);
 
 impl Write for Expected<'_> {
@@ -1405,7 +1410,6 @@ fn check_manifest(
         _ => return false,
     };
     let mut remaining = MAX_TEXT;
-    let mut expected = Expected(manifest.as_bytes());
     tool.starts_with('/')
         && !tool.contains('\0')
         && valid_operands(paths, args)
@@ -1421,8 +1425,7 @@ fn check_manifest(
             remaining -= file.bytes;
             file.path == *path
         })
-        && serde_json::to_writer(&mut expected, &parsed).is_ok()
-        && expected.0.is_empty()
+        && matches_json_encoding(manifest.as_bytes(), &parsed)
 }
 
 // Evidence for the original command, independent of its cancellation ACK.

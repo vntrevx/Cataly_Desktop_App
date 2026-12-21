@@ -4,6 +4,8 @@
 -- view of the agent's own chat, read once per selection, show or finished
 -- turn, plus the reply streamed from the agent list. A prompt is never resent.
 
+local scope = require("./scope")
+
 -- The only program started and the only agent command a follow-up may reach.
 local COMMAND = "omp"
 local MAX_PROMPT = 4096
@@ -161,11 +163,7 @@ end
 -- Plain text bounded at a codepoint boundary, without control characters.
 local function clip(text, limit)
     local cut = #text > limit
-    if cut then
-        local at = limit
-        while at > 0 and bit32.band(string.byte(text, at + 1), 0xC0) == 0x80 do at -= 1 end
-        text = string.sub(text, 1, at)
-    end
+    text = scope.prefix(text, limit)
     text = string.gsub(string.gsub(text, "[%z\1-\8\11-\31\127]", ""), "\194[\128-\159]", "")
     return text, cut
 end
@@ -334,26 +332,8 @@ end
 -- settings screen of the held pane shows). Returns the block, surface id
 -- and mode.
 local function fresh(cx, t, surface)
-    local current, host = cx.sessions:current(), cx.hosts:current()
-    if current.id ~= t.session or host.kind ~= "local" or current.host ~= host.id then return nil end
-    local here = false
-    for _, id in ipairs(host.panes) do
-        if id == t.pane then here = true; break end
-    end
-    if not here then return nil end
-    local pane
-    for _, p in ipairs(cx.session:panes()) do
-        if p.pane == t.pane then pane = p; break end
-    end
-    if not pane or pane.parked or pane.kind ~= "agent"
-        or (t.cwd and str(pane.cwd) ~= t.cwd) then
-        return nil
-    end
-    local tabbed = false
-    for _, tab in ipairs(cx.session:tabs()) do
-        if tab.id == pane.tab then tabbed = tab.session == current.id; break end
-    end
-    if not tabbed then return nil end
+    local pane = scope.member(cx, t.session, t.pane)
+    if not pane or pane.kind ~= "agent" or (t.cwd and str(pane.cwd) ~= t.cwd) then return nil end
     local block
     for _, b in ipairs(cx.agents:list()) do
         if b.pane == t.pane then block = b; break end
@@ -361,7 +341,7 @@ local function fresh(cx, t, surface)
     if not block or block.command ~= COMMAND or not str(block.cwd)
         or (t.cwd and block.cwd ~= t.cwd)
         or not modelOk(t, str(block.model))
-        or (type(block.session) == "number" and block.session ~= current.id) then
+        or (type(block.session) == "number" and block.session ~= t.session) then
         return nil
     end
     local id, mode = surfaceId(cx, t.pane)
@@ -714,16 +694,11 @@ local function select(cx, board, key)
 end
 
 -- The new conversation's folder must still be the focused local pane's cwd.
+-- Returns that folder and the focused pane as read.
 local function focusedRoot(cx, host)
-    local focused = cx.session:focused()
-    local here = false
-    for _, id in ipairs(host.panes) do
-        if id == focused then here = true; break end
-    end
-    if not here then return nil end
-    for _, p in ipairs(cx.session:panes()) do
-        if p.pane == focused then return str(p.cwd) end
-    end
+    local p = scope.focused(cx)
+    if not p or not scope.hosts(host, p.pane) then return nil end
+    return str(p.cwd), p
 end
 
 -- The settings sheet needs this target as it is: fresh, idle, holding
@@ -782,8 +757,8 @@ end
 local function adopt(cx)
     local l = S.launch
     if not l then return nil, LAUNCH_UNKNOWN end
-    local current, host = cx.sessions:current(), cx.hosts:current()
-    if l.draft ~= S.draft or current.id ~= l.session or host.kind ~= "local" or current.host ~= host.id then
+    local current, host = scope.current(cx)
+    if l.draft ~= S.draft or not current or current.id ~= l.session then
         S.launch = nil
         return nil, STALE
     end
@@ -811,14 +786,8 @@ local function adopt(cx)
     S.launch = nil
     -- Started here either way: it holds a slot while it lives, bound or not.
     S.prepared[found.pane] = true
-    local here, tabbed = false, false
-    for _, id in ipairs(host.panes) do
-        if id == found.pane then here = true; break end
-    end
-    for _, tab in ipairs(cx.session:tabs()) do
-        if tab.id == found.tab then tabbed = tab.session == current.id; break end
-    end
-    if not here or not tabbed or found.parked or found.kind ~= "agent" or cx.session:focused() ~= found.pane
+    if not scope.hosts(host, found.pane) or not scope.inTab(cx, found, current.id)
+        or found.kind ~= "agent" or cx.session:focused() ~= found.pane
         or block.command ~= COMMAND or block.cwd ~= l.root or str(found.cwd) ~= l.root
         or (type(block.session) == "number" and block.session ~= current.id) then
         return nil, LAUNCH_MISMATCH
@@ -860,11 +829,10 @@ end
 local function prepare(cx, session)
     if S.target then return "bound" end
     if not S.root then return nil, NO_ROOT end
-    local current, host = cx.sessions:current(), cx.hosts:current()
-    if current.id ~= S.session or current.id ~= session or host.kind ~= "local" or current.host ~= host.id then
-        return nil, STALE
-    end
-    if focusedRoot(cx, host) ~= S.root then return nil, ROOT_CHANGED end
+    local current, host = scope.current(cx)
+    if not current or current.id ~= S.session or current.id ~= session then return nil, STALE end
+    local root, focused = focusedRoot(cx, host)
+    if root ~= S.root then return nil, ROOT_CHANGED end
     if S.launch then
         if S.launch.draft == S.draft and S.launch.root == S.root and tern.now() - S.launch.at < LAUNCH_HOLD_MS then
             return adopt(cx)
@@ -878,12 +846,11 @@ local function prepare(cx, session)
     local okPlacement, placement = pcall(cx.settings.get, cx.settings, "agent_placement")
     if not okPlacement or placement == "replace_if_alone" then return nil, REPLACES end
     -- Tern deals a new agent onto a Workplane holding the focus instead.
-    local focused = cx.session:focused()
-    local tab = focused and cx.session:tab_of(focused)
+    local tab = focused.tab
     local before = {}
     for _, p in ipairs(cx.session:panes()) do
         before[p.pane] = true
-        if p.kind == "workplane" and (p.pane == focused or (tab and p.tab == tab)) then return nil, WORKPLANE end
+        if p.kind == "workplane" and (p.pane == focused.pane or (tab and p.tab == tab)) then return nil, WORKPLANE end
     end
     if not pcall(cx.command, cx, "new_agent_block") then return nil, LAUNCH_FAILED end
     S.launch = { before = before, at = tern.now(), root = S.root, session = current.id, draft = S.draft }
@@ -896,10 +863,9 @@ local function send(cx, board, value)
     if not text then S.error = BAD_TEXT; return false end
     local t = S.target
     if not t then
-        local current, host = cx.sessions:current(), cx.hosts:current()
         if not S.root then S.error = NO_ROOT; return false end
-        if current.id ~= S.session or current.id ~= board.session or host.kind ~= "local"
-            or current.host ~= host.id then
+        local current, host = scope.current(cx)
+        if not current or current.id ~= S.session or current.id ~= board.session then
             S.error = STALE
             return false
         end

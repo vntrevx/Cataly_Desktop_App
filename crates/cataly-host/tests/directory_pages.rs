@@ -234,6 +234,35 @@ fn skipped_marks_unsupported_rows_and_stays_set_while_truncation_uses_next() {
 }
 
 #[test]
+fn a_legacy_listing_is_partial_only_past_exactly_one_full_listing() {
+    let root = tempdir().unwrap();
+    populate(&root.path().join("exact"), wire::MAX_ENTRIES);
+    populate(&root.path().join("over"), wire::MAX_ENTRIES + 1);
+    let mut host = Host::spawn();
+    host.open(0, root.path());
+    let mut list = |dir: &str| match host.call(0, Request::List { dir: dir.into() }) {
+        Reply::Listing {
+            entries, partial, ..
+        } => (entries.len(), partial),
+        other => panic!("expected a listing, got {other:?}"),
+    };
+    assert_eq!(list("exact"), (wire::MAX_ENTRIES, false));
+    assert_eq!(list("over"), (wire::MAX_ENTRIES, true));
+
+    // Pages lose no row at the same bound.
+    for (dir, count) in [
+        ("exact", wire::MAX_ENTRIES),
+        ("over", wire::MAX_ENTRIES + 1),
+    ] {
+        let pages = host.drain(0, dir);
+        assert!(pages.iter().all(|p| !p.skipped));
+        let all = names(&pages);
+        let unique: BTreeSet<_> = all.iter().copied().collect();
+        assert_eq!((all.len(), unique.len()), (count, count));
+    }
+}
+
+#[test]
 fn a_page_of_only_skipped_rows_stays_empty_and_the_stream_continues() {
     // The host reads at most MAX_ENTRIES * 16 raw rows per page. With more
     // than two pages of rows, the one file sits on at most one of the first

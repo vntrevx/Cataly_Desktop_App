@@ -6,6 +6,7 @@ local desktop = require("./desktop")
 local files = require("./files")
 local picker = require("./picker_session")
 local projects = require("./projects")
+local scope = require("./scope")
 local mount = "workspace"
 local board, pending, urgent, reader, readingRoot, readingSession
 local paused = {}
@@ -166,9 +167,10 @@ end
 
 -- Stable UI keys, even when the host reorders its tabs. Never expose a
 -- transcript ID as a DOM key, command name, selector or path.
--- Returns the board model and, apart from it, the agent blocks by pane.
+-- Returns the board model and, apart from it, the agent blocks by pane and
+-- the session view (scope.view) they were read from.
 local function collect(cx, priority)
-    local ok, data = pcall(activity.snapshot, cx, priority)
+    local ok, data, here = pcall(activity.snapshot, cx, priority)
     if not ok then
         return { nodes = {}, name = "Tern", error = "작업 정보를 읽지 못했어요. 새로고침해 주세요." }
     end
@@ -207,7 +209,7 @@ local function collect(cx, priority)
     data.shortcut = shortcut
     data.sendShortcut = sendShortcut
     data.checked = os.date('%H:%M:%S')
-    return data, blocks
+    return data, blocks, here
 end
 
 local refresh
@@ -226,9 +228,11 @@ end
 
 local changedFolder = '세션이나 작업 폴더가 바뀌어 파일 검토를 종료했어요.'
 
+-- One session read per refresh: the projects and the sheet reuse the view
+-- the board was built from, within this handler only.
 local function snapshot(cx)
-    local fresh, blocks = collect(cx, chat.pane())
-    projects.update(cx, fresh)
+    local fresh, blocks, here = collect(cx, chat.pane())
+    projects.update(cx, fresh, here)
     chat.update(cx, fresh, blocks)
     desktop.observeBlocks(fresh, blocks)
     if reader then
@@ -239,13 +243,13 @@ local function snapshot(cx)
             fresh.files = { pin = reader:state().pin }
         end
     end
-    return fresh
+    return fresh, here
 end
 
 refresh = function(cx)
-    local fresh = snapshot(cx)
+    local fresh, here = snapshot(cx)
     board = fresh
-    picker.update(cx)
+    picker.update(cx, here)
     publish()
     if fresh.working or fresh.unread or chat.busy() then schedule(900) end
 end
@@ -322,15 +326,7 @@ local function capture(cx, op, value)
         cx:toast('success', '표시된 내용을 복사했어요.')
     else
         local text, cut = view.text, nil
-        if #text > MAX_EXCERPT then
-            local n = MAX_EXCERPT
-            while n > 0 do
-                local byte = string.byte(text, n + 1)
-                if byte < 0x80 or byte >= 0xC0 then break end
-                n -= 1
-            end
-            text, cut = string.sub(text, 1, n), true
-        end
+        if #text > MAX_EXCERPT then text, cut = scope.prefix(text, MAX_EXCERPT), true end
         if not utf8.len(text) then
             board.notice = NOT_TEXT
         else
@@ -363,8 +359,9 @@ local function review(cx, op, value)
     end
     if op == 'open' then
         if not board.localHost or not board.root or value ~= board.root then return end
-        local fresh = collect(cx)
-        if not fresh.localHost or fresh.session ~= board.session or fresh.root ~= value then
+        -- The session and focused folder only, read now: no board snapshot.
+        local ok, here = pcall(scope.view, cx)
+        if not ok or not here.localHost or here.session ~= board.session or here.root ~= value then
             refresh(cx)
             notice('작업 폴더가 바뀌었어요. 경로를 다시 확인해 주세요.')
             return
@@ -373,7 +370,7 @@ local function review(cx, op, value)
         board.reviewing = true
         if not reader or reader:state().disconnected or readingRoot ~= value then
             disconnect()
-            readingRoot, readingSession = value, fresh.session
+            readingRoot, readingSession = value, here.session
             reader = files.open(value, publish)
         end
     elseif op == 'leave' then
@@ -463,10 +460,11 @@ local function show(cx)
         publish()
         return
     end
-    board = snapshot(cx)
+    local here
+    board, here = snapshot(cx)
     board.notice = carried or board.notice
     carried = nil
-    picker.resume(cx)
+    picker.resume(cx, here)
     decorate()
     tern.ui.mount(mount, {
         slot = 'overlay.modal', model = board, event = handle,
@@ -522,14 +520,12 @@ tern.on('budget', function(ev, cx)
     end
 end)
 -- No polling while hidden. Revoke a pin on a project change even if the
--- user navigates away and back before reopening the board.
-local function inProject(cx)
-    if readingSession ~= cx.sessions:current().id or cx.hosts:current().kind ~= 'local' then return false end
-    local focused = cx.session:focused()
-    for _, pane in cx.session:panes() do
-        if pane.pane == focused then return pane.cwd == readingRoot end
-    end
-    return false
+-- user navigates away and back before reopening the board. `session` is
+-- the current local session's id (scope.session) read by this handler.
+local function inProject(cx, session)
+    if readingSession ~= session then return false end
+    local pane = scope.focused(cx)
+    return pane ~= nil and pane.cwd == readingRoot
 end
 
 for _, name in { 'agent_state', 'agent_finished', 'pane_created', 'pane_closed', 'focus',
@@ -538,13 +534,15 @@ for _, name in { 'agent_state', 'agent_finished', 'pane_created', 'pane_closed',
     local live = name == 'agent_state' or name == 'pane_closed'
     tern.on(name, function(ev, cx)
         local changed = live and desktop.observe(name, ev, cx)
-        if reader and scopeEvent and not inProject(cx) then
+        if not (reader or board) then return end
+        local session = scope.session(cx)
+        if reader and scopeEvent and not inProject(cx, session) then
             if not board and reader:state().pin then carried = LOST_PIN end
             disconnect()
             cx:toast('info', changedFolder)
             if board and board.reviewing then refresh(cx) end
         end
-        if board and (board.session ~= cx.sessions:current().id or cx.hosts:current().kind ~= 'local') then
+        if board and (not session or board.session ~= session) then
             if unsent() then carried = LOST_SESSION end
             disconnect()
             close()

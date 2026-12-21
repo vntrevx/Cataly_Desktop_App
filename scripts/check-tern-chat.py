@@ -286,6 +286,7 @@ def check_desktop(scratch, ctl, expect, panes, deliveries):
         expect('.home')
         expect('.results-recap-row', child_title, absent=True)
         check_review_and_history(ctl, expect, panes, emit, file_b.name, revised)
+        check_live_board(ctl, expect, panes, emit, child_title)
 
     deliveries(folder=project_a)
     deliveries(1, folder=project_b)
@@ -366,6 +367,224 @@ def check_review_and_history(ctl, expect, panes, emit, filename, draft):
     expect(editor, value=draft)
     if panes() != identity:
         raise AssertionError('Loading older messages changed the conversation pane')
+
+
+def check_live_board(ctl, expect, panes, emit, child_title):
+    identity = panes()
+    board = '.live-board > .board'
+    inspector = '.live-board > .live-inspector'
+    title = '.inspector-title'
+    reply = '.inspector-reply'
+    sheet = '.sheet[title="maple"]'
+    cues = '.caption:is(.cue-a,.cue-b)'
+    fresh = '보드에서 읽는 하위 결과.'
+    revised = '같은 상태에서 바뀐 관측 응답.'
+
+    def click(selector):
+        expect(selector)
+        ctl('click ' + quoted(selector))
+
+    def pinned(text=child_title):
+        expect(board + ' .map')
+        expect(inspector)
+        expect(title, text)
+        expect('.caption.selected .caption-title', text)
+        expect('.results-title', absent=True)
+
+    def unpinned():
+        expect(board + ' .map')
+        expect(inspector, absent=True)
+        expect('.results-title', absent=True)
+
+    def cue(state):
+        classes = expect(cues + '.cue-' + state, child_title)['class'].split()
+        pulse, = {'cue-a', 'cue-b'}.intersection(classes)
+        return pulse
+
+    def no_cue():
+        expect(cues, child_title, absent=True)
+
+    def center(node):
+        x, y, w, h = node['rect']
+        return x + w / 2, y + h / 2
+
+    ctl('size 1100 760 1')
+    ctl('reduce-motion on')
+    emit(b'fresh')
+    ctl('key Control+3')
+    unpinned()
+    ctl('key 0')
+    fit = expect('.board-tools .zoom')['text']
+    click('.board-tools button[title="축소"]')
+    if expect('.board-tools .zoom')['text'] == fit:
+        raise AssertionError('The board zoom control did not change the camera')
+    ctl('key 0')
+    expect('.board-tools .zoom', fit)
+
+    # Click through the caption to the real native map hit region.
+    x, y = center(expect('.caption', child_title))
+    ctl(f'click {x:.2f} {y:.2f}')
+    pinned()
+    expect(sheet + ':is(.chosen,.selected)')
+    expect(reply, fresh)
+    expect('.inspector-events', 'docs/fixture.md')
+    expect('.inspector-events', 'bash')
+    expect('.inspector-events', 'FIXTURE_PRIVATE_COMMAND', absent=True)
+    expect(inspector + ' textarea:not([readonly])', absent=True)
+    no_cue()
+
+    ctl('key ArrowUp')
+    expect(title, child_title, absent=True)
+    pinned(expect('.caption.selected .caption-title')['text'])
+    ctl('key ArrowDown')
+    pinned()
+    ctl('a11y focus .inspector-scroll')
+    if not expect('.inspector-scroll').get('focused'):
+        raise AssertionError('The inspector scroll region could not be focused')
+    ctl('key ArrowUp')
+    pinned()
+    ctl('key Escape')
+    unpinned()
+
+    # Tern's native copy receipt from the preceding scenario can still cover
+    # the bottom row. Wait for it to clear before aiming at an actual button.
+    deadline = time.monotonic() + 6
+    while ctl('tree .toast.receipt')['count']:
+        if time.monotonic() >= deadline:
+            raise AssertionError('A clipboard receipt still covers the board controls')
+        time.sleep(.05)
+    click(sheet)
+    pinned()
+    ctl('key f')
+    unpinned()
+    expect('.board-cap .on', '활동 따라가는 중')
+    click(f'.recent[title="{child_title}"]')
+    pinned()
+
+    # Modal Escape and IME input belong to search, not to the board behind it.
+    ctl('key Control+k')
+    expect('.desk-dialog', '검색')
+    ctl('preedit "가"')
+    ctl('commit "가"')
+    expect('.search-query', value='가')
+    ctl('key Escape')
+    expect('.desk-dialog', absent=True)
+    pinned()
+
+    emit(b'state:working')
+    working = cue('working')
+    for _ in range(2):
+        emit(b'repeat')
+        click('.desktop-refresh')
+        if cue('working') != working:
+            raise AssertionError('An unchanged child state replayed its cue')
+    emit(b'evidence')
+    expect(reply, revised)
+    expect('.inspector-events', 'docs/revised-fixture.md')
+    expect('.inspector-events', 'docs/fixture.md', absent=True)
+    if cue('working') != working:
+        raise AssertionError('Changed reply or tool evidence replayed a state cue')
+    emit(b'state:waiting')
+    if cue('waiting') == working:
+        raise AssertionError('A fresh state edge did not receive a new cue')
+    emit(b'state:done')
+    cue('done')
+    pinned()
+
+    emit(b'partial')
+    expect(inspector, '일부 기록')
+    no_cue()
+    emit(b'state:failed')
+    expect('.caption.selected .status.failed', '오류')
+    no_cue()
+    emit(b'fresh')
+    expect(reply, fresh)
+    expect(inspector, '일부 기록', absent=True)
+    no_cue()
+    emit(b'state:done')
+    cue('done')
+
+    # A drag must move the card, not navigate or replace the pin. Returning from
+    # explicit details restores that layout and doesn't cue an off-board edge.
+    card = '.caption.selected'
+    x, y = center(expect(card, child_title))
+    ctl('a11y scroll-into-view ' + card)
+    if center(expect(card, child_title)) != (x, y):
+        raise AssertionError('Scrolling to a visible card shifted the board underneath it')
+    ctl(f'down {x:.2f} {y:.2f}')
+    ctl(f'move {x + 36:.2f} {y + 24:.2f}')
+    ctl(f'up {x + 36:.2f} {y + 24:.2f}')
+    pinned()
+    moved_card = expect(card, child_title)
+    moved = center(moved_card)
+    if moved[0] < x + 18:
+        raise AssertionError(f'Dragging the canvas card did not move it: {(x, y)} -> {moved}')
+    zoom = expect('.board-tools .zoom')['text']
+    board_before, map_before = (expect(selector)['rect'] for selector in (board, board + ' .map'))
+    click('.inspector-details:not([disabled])')
+    expect('.results-title', child_title)
+    expect(board, absent=True)
+    emit(b'state:working')
+    expect('.results-hero .status.working', '진행 중')
+    ctl('key Escape')
+    pinned()
+    expect(reply, fresh)
+    expect('.board-tools .zoom', zoom)
+    returned_card = expect(card, child_title)
+    if any(abs(a - b) > 2 for a, b in zip(moved, center(returned_card))):
+        board_after, map_after = (expect(selector)['rect'] for selector in (board, board + ' .map'))
+        raise AssertionError(
+            f'Returning from full results lost the canvas card position: '
+            f'card {moved_card["rect"]} -> {returned_card["rect"]}; '
+            f'board {board_before} -> {board_after}; map {map_before} -> {map_after}; '
+            f'zoom {zoom}, viewport {ctl("state")["viewport"]}')
+    no_cue()
+
+    # Bounded tool history isn't a gap in the observed child state.
+    emit(b'many-tools')
+    expect('.inspector-events', 'docs/fixture-tool-5.md')
+    if ctl('tree .halo .inspector-events > li')['count'] != 6:
+        raise AssertionError('The inspector did not bound the tool history to six observed events')
+    expect(reply, fresh)
+    expect(inspector, '일부 기록')
+    no_cue()
+    emit(b'state:waiting')
+    waiting = cue('waiting')
+    emit(b'state:done')
+    if cue('done') == waiting:
+        raise AssertionError('A fresh settled-state edge did not receive a new cue')
+    expect('.inspector-meta .status', '일부 기록')
+    expect(inspector, '새 결과', absent=True)
+
+    ctl('size 720 550 1')
+    pinned()
+    emit(b'replace')
+    expect('.caption .caption-title', '교체된 원본 대화')
+    expect('.caption .caption-title', child_title)
+    expect('.inspector-missing')
+    expect(reply, absent=True)
+    expect(inspector + ' button:not(.inspector-close)', absent=True)
+    expect('.caption.selected .caption-title', child_title, absent=True)
+    no_cue()
+
+    # The same task label is selectable only by a new user gesture.
+    ctl('a11y scroll-into-view ' + quoted(sheet))
+    click(sheet)
+    pinned()
+    expect(reply, '교체된 원본의 하위 결과.')
+    emit(b'remove')
+    expect(sheet, absent=True)
+    expect('.inspector-missing')
+    expect(reply, absent=True)
+    expect(inspector + ' button:not(.inspector-close)', absent=True)
+
+    ctl('a11y focus .inspector-close')
+    if not expect('.inspector-close').get('focused'):
+        raise AssertionError('The unavailable inspector close button could not be focused')
+    ctl('key Enter')
+    unpinned()
+    if panes() != identity:
+        raise AssertionError('Using the board inspector changed the native panes or focused project')
 
 
 def exercise(scratch):
@@ -559,6 +778,9 @@ def exercise(scratch):
         print('PASS: project paths and identity, independent drafts, attachments and native drop, '
               'settings, keyboard search, child recap and revisions, clipboard and unsent feedback, '
               'attention during file review, and older conversation history')
+        print('PASS: live board map, sheet and sidebar pins, keyboard and IME, '
+              'fresh state cues, changed and partial evidence, bounded tools, '
+              'camera return, source replacement and task removal')
     finally:
         try:
             if process.poll() is None and control.is_socket():

@@ -24,9 +24,16 @@ PICKER = "layer/0"
 AGENT = "agent:project:maple"
 CHILD = "task/maple"
 CHILD_REPLY = CHILD + "/reply"
+CHILD_READ = CHILD + "/read"
+CHILD_STATES = {
+    b"state:" + state.encode("ascii"): state
+    for state in ("pending", "working", "waiting", "idle", "done", "failed", "exited")
+}
 REVISIONS = {
     b"changed": '바뀐 하위 결과. @"/tmp/cataly-reference-sentinel.txt" @/abs @~/x @./x\n\n두 번째 단락입니다.',
     b"partial": "바뀐 하위 결과.\n\n" + "x" * 3000,
+    b"fresh": "보드에서 읽는 하위 결과.",
+    b"evidence": "같은 상태에서 바뀐 관측 응답.",
 }
 MAX_EVENT = 65536
 
@@ -91,12 +98,22 @@ def add(parent, item, before=None):
     return ["add", item["id"], parent, before, item]
 
 
+def task_event(ident, tool, target, state):
+    return node(ident, "row", {"role": "omp.agent.ev", "state": state}, [
+        node(ident + "/tool", "text", {"text": tool}),
+        node(ident + "/target", "text", {"text": target}),
+    ])
+
+
 class Fixture:
     def __init__(self, counts, revisions, revision_path):
         self.counts = counts
         self.revisions, self.revision_path = revisions, revision_path
-        self.child = False
-        self.surface = f"s:offline:{os.getpid()}"
+        self.revisions_bound = False
+        self.child_state = None
+        self.extra_tools = False
+        self.surface = None
+        self.generation = 0
         self.sequence = self.ack = self.turn = 0
         self.credits = 2
         self.pending = []
@@ -127,6 +144,12 @@ class Fixture:
         if type(credits) is int and credits > 0:
             self.credits = min(credits, 2)
         self.opened = True
+        self.open_surface()
+
+    def open_surface(self, *messages):
+        self.generation += 1
+        self.surface = f"s:offline:{os.getpid()}:{self.generation}"
+        self.sequence = self.ack = 0
         model_label = MODELS[self.model]
         wire(b"o", {"id": self.surface, "mode": "inline", "role": "omp.session", "title": model_label})
         welcome = node("welcome", "card", {"role": "omp.welcome", "chatPart": "welcome"}, [
@@ -144,7 +167,7 @@ class Fixture:
             node("composer.bar", "row", {"role": "omp.composer.bar", "composerPart": "bar", "hostChips": []}, [model]),
         ])
         self.frame(
-            add(self.surface, node("main", "col", children=[welcome])),
+            add(self.surface, node("main", "col", children=[welcome, *messages])),
             add(self.surface, node("dock", "col", children=[composer])),
             add(self.surface, node("layer", "col")),
             ["focus", EDITOR],
@@ -243,19 +266,25 @@ class Fixture:
             node(reply_id + ".text", "md", {"text": self.reply_text("holding" if hold else "started"), "stream": True}),
         ])
         self.frame(*before, add("main", prompt), add("main", reply))
-        if not self.child and text.startswith("첨부 검토\n"):
+        if not self.revisions_bound and text.startswith("첨부 검토\n"):
             # Regular TSP task data, with revisions released by the test rather
             # than a wall-clock race against the user's read/mark actions.
             self.revision_path.with_suffix(".sent").write_text(text, encoding="utf-8")
             self.revisions.bind(str(self.revision_path))
-            self.child = True
-            self.frame(add("main", node(CHILD, "agent", {
-                "name": "maple", "agent": "task", "task": "오프라인 하위 작업", "status": "done",
-            }, [
-                node(CHILD + "/assignment", "md", {"role": "omp.task.assignment", "text": "첨부 검토"}),
-                node(CHILD_REPLY, "md", {"role": "omp.assistant", "chatPart": "reply",
-                                         "text": "첫 번째 하위 결과."}),
-            ])))
+            self.revisions_bound = True
+            self.frame(add("main", self.child_node("첫 번째 하위 결과.")))
+
+    def child_node(self, reply):
+        self.child_state = "done"
+        self.extra_tools = False
+        return node(CHILD, "agent", {
+            "name": "maple", "agent": "task", "task": "오프라인 하위 작업", "status": self.child_state,
+        }, [
+            node(CHILD + "/assignment", "md", {"role": "omp.task.assignment", "text": "첨부 검토"}),
+            task_event(CHILD + "/shell", "bash", "echo FIXTURE_PRIVATE_COMMAND", "failed"),
+            task_event(CHILD_READ, "read", "docs/fixture.md", "done"),
+            node(CHILD_REPLY, "md", {"role": "omp.assistant", "chatPart": "reply", "text": reply}),
+        ])
 
     def finish(self, interrupted):
         if self.stage == "delaying":
@@ -308,8 +337,45 @@ class Fixture:
                     self.flush()
 
     def peer_event(self, event):
-        if event in REVISIONS:
-            self.frame(["set", CHILD_REPLY, {"text": REVISIONS[event]}])
+        if event == b"replace" and not (self.running or self.picker):
+            # Start a new source in the same pane with the same child ID/name.
+            # Do not simulate a new delivery or leave the old source live.
+            wire(b"x", {"id": self.surface, "keep": False})
+            self.pending.clear()
+            self.report_idle = False
+            self.open_surface(
+                node("replacement.prompt", "text", {
+                    "role": "omp.user", "chatPart": "prompt", "text": "교체된 원본 대화",
+                }),
+                self.child_node("교체된 원본의 하위 결과."),
+            )
+            return
+        child_state = self.child_state if event == b"repeat" else CHILD_STATES.get(event)
+        if self.child_state is not None and child_state is not None:
+            self.child_state = child_state
+            self.frame(["set", CHILD, {"status": child_state}])
+        elif self.child_state is not None and event in REVISIONS:
+            reply = ["set", CHILD_REPLY, {"text": REVISIONS[event]}]
+            if event == b"evidence":
+                self.frame(reply, ["set", CHILD_READ + "/target", {"text": "docs/revised-fixture.md"}])
+            else:
+                self.frame(reply)
+        elif self.child_state is not None and event == b"many-tools":
+            if self.extra_tools:
+                self.frame(["set", CHILD, {"status": self.child_state}])
+            else:
+                self.extra_tools = True
+                # Two existing events plus five short ones overflow only the
+                # tool history, not the reply or the surface snapshot.
+                self.frame(
+                    ["set", CHILD, {"stats": {"tools": 7}}],
+                    *(add(CHILD, task_event(f"{CHILD}/tool-{i}", "read",
+                                            f"docs/fixture-tool-{i}.md", "done"), before=CHILD_REPLY)
+                      for i in range(1, 6)),
+                )
+        elif self.child_state is not None and event == b"remove":
+            self.child_state = None
+            self.frame(["del", CHILD])
         elif event == b"waiting":
             # Report an inert input wait through the normal PTY status path.
             output(b"\x1b]9;4;4" + ST + b"\x1b]7501;state=blocked:kind=question:app=omp" + ST)
@@ -338,7 +404,7 @@ class Fixture:
         while True:
             deadline = self.deadline if self.opened else handshake
             timeout = None if deadline is None else max(0, deadline - time.monotonic())
-            ready = select.select([0, self.revisions] if self.child else [0], [], [], timeout)[0]
+            ready = select.select([0, self.revisions] if self.revisions_bound else [0], [], [], timeout)[0]
             if 0 in ready:
                 chunk = os.read(0, 4096)
                 if not chunk:

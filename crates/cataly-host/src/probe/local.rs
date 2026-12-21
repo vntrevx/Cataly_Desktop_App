@@ -300,11 +300,7 @@ impl Target {
             policy: Some(&policy),
         };
         let started = AtomicBool::new(false);
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_io()
-            .enable_time()
-            .build()
-            .map_err(|_| Fault::Unavailable)?;
+        let runtime = super::cli_runtime().map_err(|_| Fault::Unavailable)?;
         let result = runtime.block_on(self.run(&session, text, &grant, &started));
         if result.is_err() {
             eprintln!(
@@ -717,10 +713,7 @@ pub(crate) fn worker(
     let home = std::env::current_dir()?;
     if !engine.is_absolute()
         || !cataly_core::valid_session(session)
-        || home.parent() != Some(Path::new("/tmp"))
-        || !home
-            .file_name()
-            .is_some_and(|s| s.as_encoded_bytes().starts_with(b"cataly-probe-"))
+        || !super::temporary_home(&home)
     {
         return Err(denied());
     }
@@ -808,6 +801,15 @@ impl Grant<'_> {
     }
 }
 
+// The dispatcher owns reads. A queued frame is not a revocation, and must
+// not hide a half-close behind its unread bytes.
+#[cfg(target_os = "linux")]
+fn desktop_connected(channel: &impl std::os::fd::AsFd) -> bool {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    let mut fds = [PollFd::new(channel, PollFlags::RDHUP)];
+    matches!(poll(&mut fds, Some(&Timespec::default())), Ok(0))
+}
+
 fn verify_live(
     job: &desk::Job,
     pending: &super::receipt::Pending,
@@ -815,11 +817,7 @@ fn verify_live(
 ) -> Result<(), Failure> {
     pending.check().map_err(|_| Failure::Storage)?;
     #[cfg(target_os = "linux")]
-    let connected = {
-        use rustix::event::{PollFd, PollFlags, Timespec, poll};
-        let mut fds = [PollFd::new(tty, PollFlags::RDHUP)];
-        matches!(poll(&mut fds, Some(&Timespec::default())), Ok(0))
-    };
+    let connected = desktop_connected(tty);
     #[cfg(target_os = "macos")]
     let connected = review::still_connected(tty);
     if job.stopped() || !connected {

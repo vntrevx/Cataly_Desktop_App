@@ -2,6 +2,12 @@
 -- edge. Moving a sheet never changes execution order or what owns the task.
 local W, H, DX, DY = 252, 122, 334, 154
 local CX, CY = 1100, 750 -- centre of the CSS drawing surface
+-- Logical boxes around that centre the stylesheet keeps in view at every
+-- board size: the fitted extent (at most the fit box) while `.dense` scales
+-- the plane, else the safe box. `slim`/`shallow` mark small fitted extents.
+local VIEW_W, VIEW_H = 820, 496
+local SAFE_W, SAFE_H = 460, 290
+local SLIM_W, SHALLOW_H = 640, 190
 local states = {
     working = { '진행 중', '--pulse' }, waiting = { '입력 대기', '--signal' },
     pending = { '시작 대기', '--quiet' }, idle = { '대기 중', '--quiet' },
@@ -38,19 +44,7 @@ local function layout(nodes)
         children[row.key] = {}
         table.insert(children[row.owner] or roots, row.key)
     end
-    -- Independent work has no edges; wrap it instead of shrinking a single
-    -- column to a handful of pixels. A wide delegation fans out on both sides.
-    if #roots == #nodes and #nodes > 3 then
-        local cols = math.ceil(math.sqrt(#nodes))
-        local rows = math.ceil(#nodes / cols)
-        for i, key in roots do
-            points[key] = {
-                x = ((i-1) % cols - (cols-1)/2) * (W+24),
-                y = (math.floor((i-1)/cols) - (rows-1)/2) * DY,
-            }
-        end
-        return points
-    end
+    -- A wide delegation fans out on both sides.
     if #roots == 1 and #nodes > 5 and #children[roots[1]] == #nodes - 1 then
         points[roots[1]] = { x = 0, y = 0 }
         local height = math.ceil((#nodes-1)/2)
@@ -70,10 +64,31 @@ local function layout(nodes)
         deepest = math.max(depth, deepest)
         points[key] = { x = depth * DX, y = (start + leaves - 1) * DY / 2 }
     end
-    for _, root in roots do place(root, 0) end
+    -- One delegation shouldn't turn every independent chat into a single
+    -- long column. Keep connected trees together and wrap the rest below.
+    local singles = 0
+    for _, root in roots do
+        if #nodes > 3 and #children[root] == 0 then singles += 1
+        else place(root, 0) end
+    end
+    local cols = math.min(singles, math.ceil(math.sqrt(#nodes)))
+    local rows = if singles == 0 then 0 else math.ceil(singles / cols)
+    local middle = (leaves + rows - 1) * DY/2
     for _, point in points do
         point.x -= deepest * DX/2
-        point.y -= (leaves - 1) * DY/2
+        point.y -= middle
+    end
+    if singles > 0 then
+        local i = 0
+        for _, key in roots do
+            if not points[key] then
+                points[key] = {
+                    x = (i % cols - (cols-1)/2) * (W+24),
+                    y = (leaves + math.floor(i/cols)) * DY - middle,
+                }
+                i += 1
+            end
+        end
     end
     return points
 end
@@ -87,7 +102,23 @@ local function new()
         if p then
             camera.zoom = math.max(camera.zoom, .85)
             camera.x, camera.y = -p.x * camera.zoom, -p.y * camera.zoom
+            camera.fitted = nil
         end
+    end
+    -- Keep the zoom and pan only as far as needed to show the whole card in
+    -- the box in view; a card too small to read is aimed at instead.
+    local function reveal(key)
+        local p = points[key]
+        if not p then return end
+        if camera.zoom < .62 then aim(key); return end
+        local box = camera.fitted
+        local w = if box then box.w else SAFE_W
+        local h = if box then box.h else SAFE_H
+        local hx = math.max(0, (w - W*camera.zoom)/2)
+        local hy = math.max(0, (h - H*camera.zoom)/2)
+        local x, y = camera.x + p.x*camera.zoom, camera.y + p.y*camera.zoom
+        camera.x -= x - math.clamp(x, -hx, hx)
+        camera.y -= y - math.clamp(y, -hy, hy)
     end
     local function fit()
         local x0, y0, x1, y1 = math.huge, math.huge, -math.huge, -math.huge
@@ -96,10 +127,17 @@ local function new()
             x1, y1 = math.max(x1, p.x), math.max(y1, p.y)
         end
         if x1 < x0 then return end
-        camera.zoom = math.min(1, 820/(x1-x0+W+32), 496/(y1-y0+H+28))
+        local sx, sy = x1-x0+W+32, y1-y0+H+28
+        camera.zoom = math.min(1, VIEW_W/sx, VIEW_H/sy)
         camera.x, camera.y = -(x1+x0)*camera.zoom/2, -(y1+y0)*camera.zoom/2
+        local w, h = camera.zoom*sx, camera.zoom*sy
+        camera.fitted = {w = w, h = h, class = ' dense' .. (if w <= SLIM_W then ' slim' else '')
+            .. (if h <= SHALLOW_H then ' shallow' else '')}
     end
-    local function sync(nodes)
+    -- `hold` keeps the camera where the user left it while a card is inspected.
+    -- Without a fit, `anchor` (a key the user chose) keeps its place on screen
+    -- across a re-layout; a card being dragged keeps its own point.
+    local function sync(nodes, hold, anchor)
         local initial = #rows == 0
         local changed = #rows ~= #nodes
         if not changed then
@@ -109,11 +147,23 @@ local function new()
         end
         rows = nodes
         if changed then
+            local before = anchor and points[anchor]
+            local bx = before and before.x
+            local by = before and before.y
             points = layout(nodes)
             for key, point in moved do
                 if points[key] then points[key] = point else moved[key] = nil end
             end
-            if initial or not next(moved) and not drag and not camera.manual then fit() end
+            if drag and drag.target ~= camera then
+                if points[drag.key] then points[drag.key] = drag.target end
+            end
+            if initial or not next(moved) and not drag and not camera.manual and not hold then
+                fit()
+            elseif before and points[anchor] and not drag then
+                local p = points[anchor]
+                camera.x += (bx - p.x)*camera.zoom
+                camera.y += (by - p.y)*camera.zoom
+            end
         end
     end
     local function position(key)
@@ -182,8 +232,11 @@ local function new()
         return false
     end
     return {
-        sync = sync, drawing = drawing, position = position, aim = aim, pointer = pointer,
+        sync = sync, drawing = drawing, position = position, aim = aim, pointer = pointer, reveal = reveal,
         readable = function(key) if camera.zoom < .62 then aim(key) end end,
+        -- Board classes while the camera came from a fit and has not been aimed
+        -- since; panning and zooming by hand keep them so the fit scale never jumps.
+        shape = function() return if camera.fitted then camera.fitted.class else '' end,
         accept = function(key) return not suppressClick and points[key] ~= nil end,
         zoom = function(factor) zoom(factor, 0, 0) end,
         percent = function() return tostring(math.round(100 * camera.zoom)) .. '%' end,

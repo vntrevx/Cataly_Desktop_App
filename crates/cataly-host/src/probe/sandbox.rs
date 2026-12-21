@@ -6,13 +6,11 @@ use landlock::{
     RulesetCreatedAttr, RulesetStatus,
 };
 use std::fs::File;
-use std::io;
+use std::io::{self, Error};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
-use rustix::fs::{Dir, Mode, OFlags, fstatfs, open};
-use std::io::{Error, ErrorKind};
-use std::os::fd::AsRawFd;
+use rustix::fs::{Mode, OFlags, fstatfs, open};
 
 pub(super) fn require_stdio_only() -> std::io::Result<()> {
     let fd = open(
@@ -23,23 +21,9 @@ pub(super) fn require_stdio_only() -> std::io::Result<()> {
     if fstatfs(&fd)?.f_type as u64 != libc::PROC_SUPER_MAGIC as u64 {
         return Err(Error::other("procfs unavailable"));
     }
-    let mut dir = Dir::new(fd)?;
-    let own = dir.fd()?.as_raw_fd();
-    while let Some(entry) = dir.read() {
-        let entry = entry?;
-        let name = entry.file_name().to_bytes();
-        if name == b"." || name == b".." {
-            continue;
-        }
-        let n: i32 = std::str::from_utf8(name)
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .ok_or_else(|| Error::new(ErrorKind::InvalidData, "unexpected fd table entry"))?;
-        if n > 2 && n != own {
-            return Err(Error::other("inherited file descriptor present"));
-        }
-    }
-    Ok(())
+    super::supervise::visit_extra_fds(fd, |_| {
+        Err(Error::other("inherited file descriptor present"))
+    })
 }
 
 // Validate the same inode we grant. A directory rule would cover its entire tree.

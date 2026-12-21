@@ -1,7 +1,8 @@
 //! One Files view over one read-only host connection. Commands run strictly
-//! in order, one host call at a time (two only when opening), with no
-//! retries. The host owns every path check, bound and file read; this state
-//! keeps only what the view shows plus the host's cursor and baseline ids.
+//! in order, one host call at a time, with no retries. Only opening with a
+//! partial listing needs a second call. The host owns every path check, bound
+//! and file read; this state keeps only what the view shows plus the host's
+//! cursor and baseline ids.
 
 use cataly_protocol::{Entry, Fault, Reply, Request, SpawnedHost};
 use serde::{Deserialize, Serialize, Serializer};
@@ -167,9 +168,15 @@ impl<H: Host> Session<H> {
             return;
         };
         self.host = Some(host);
-        // The opening listing cannot be continued; show a resumable page instead.
         match self.call(Request::Open { path: root }) {
-            Ok(Reply::Listing { .. }) => self.list(String::new()),
+            Ok(Reply::Listing {
+                dir,
+                entries,
+                partial: false,
+                ..
+            }) => self.show(dir, entries, None, false, 1),
+            // Only DirectoryPage can report skipped rows and a continuation.
+            Ok(Reply::Listing { partial: true, .. }) => self.list(String::new()),
             Ok(_) => self.protocol(),
             Err(fault) => self.fault(fault, CHANGED),
         }
@@ -181,7 +188,7 @@ impl<H: Host> Session<H> {
             Command::Open(_) => unreachable!("serve opens the project"),
             Command::List(dir) => self.list(dir),
             Command::More => self.more(),
-            Command::Preview(path) => self.preview(path),
+            Command::Preview(path) => self.read_view(Request::Preview { path }),
             Command::Next => self.turn(true),
             Command::Prev => self.turn(false),
             Command::Pin(path) => self.pin(path),
@@ -254,17 +261,7 @@ impl<H: Host> Session<H> {
     fn list(&mut self, dir: String) {
         // Starting a stream ends the host's previous one, even on failure.
         self.state.next = None;
-        match self.call(Request::DirectoryPage { dir, cursor: None }) {
-            Ok(Reply::DirectoryPage {
-                dir,
-                entries,
-                next,
-                skipped,
-                ..
-            }) => self.show(dir, entries, next, skipped, 1),
-            Ok(_) => self.protocol(),
-            Err(fault) => self.fault(fault, CHANGED),
-        }
+        self.directory_page(dir, None, 1);
     }
 
     /// Replaces the visible page; the host keeps no earlier one either.
@@ -273,49 +270,24 @@ impl<H: Host> Session<H> {
             self.state.error = Some(NO_MORE);
             return;
         };
-        let request = Request::DirectoryPage {
-            dir: self.state.dir.clone(),
-            cursor: Some(cursor),
-        };
-        match self.call(request) {
+        self.directory_page(
+            self.state.dir.clone(),
+            Some(cursor),
+            self.state.page.saturating_add(1),
+        );
+    }
+
+    fn directory_page(&mut self, dir: String, cursor: Option<u64>, page: u32) {
+        match self.call(Request::DirectoryPage { dir, cursor }) {
             Ok(Reply::DirectoryPage {
                 dir,
                 entries,
                 next,
                 skipped,
                 ..
-            }) => {
-                let page = self.state.page.saturating_add(1);
-                self.show(dir, entries, next, skipped, page);
-            }
+            }) => self.show(dir, entries, next, skipped, page),
             Ok(_) => self.protocol(),
             Err(fault) => self.fault(fault, CHANGED),
-        }
-    }
-
-    fn preview(&mut self, path: String) {
-        match self.call(Request::Preview { path }) {
-            Ok(Reply::Preview {
-                path,
-                text,
-                offset,
-                total,
-                cursor,
-            }) => {
-                self.state.view = Some(View {
-                    path,
-                    text,
-                    diff: false,
-                    offset,
-                    total,
-                    cursor,
-                });
-            }
-            Ok(_) => self.protocol(),
-            Err(fault) => {
-                self.state.view = None;
-                self.fault(fault, CHANGED);
-            }
         }
     }
 
@@ -337,13 +309,17 @@ impl<H: Host> Session<H> {
             self.state.error = Some(NO_PAGE);
             return;
         };
-        match self.call(Request::Page { cursor, forward }) {
-            // The protocol cannot know which file this cursor selected.
-            Ok(Reply::Preview { path, .. })
-                if self.state.view.as_ref().is_none_or(|v| v.path != path) =>
-            {
-                self.protocol();
-            }
+        self.read_view(Request::Page { cursor, forward });
+    }
+
+    fn read_view(&mut self, request: Request) {
+        let (turn, diff) = match &request {
+            Request::Preview { .. } => (false, false),
+            Request::Page { .. } => (true, false),
+            Request::CompareFile { .. } => (false, true),
+            _ => unreachable!("reads a file view"),
+        };
+        match self.call(request) {
             Ok(Reply::Preview {
                 path,
                 text,
@@ -351,23 +327,34 @@ impl<H: Host> Session<H> {
                 total,
                 cursor,
             }) => {
+                // Only this view knows the file selected by a cursor or pin.
+                let wrong_path = if turn {
+                    self.state.view.as_ref().is_none_or(|v| v.path != path)
+                } else if diff {
+                    self.state.pin.as_ref().is_none_or(|pin| pin.path != path)
+                } else {
+                    false
+                };
+                if wrong_path {
+                    self.protocol();
+                    return;
+                }
                 self.state.view = Some(View {
                     path,
                     text,
-                    diff: false,
-                    offset,
+                    diff,
+                    offset: if diff { 0 } else { offset },
                     total,
                     cursor,
                 });
             }
             Ok(_) => self.protocol(),
             Err(fault) => {
-                // Only a changed file ends the host's selection; another
-                // fault leaves the shown page turnable again.
-                if fault == Fault::Changed {
+                // Other turn faults keep the shown page and its cursor.
+                if !turn || fault == Fault::Changed {
                     self.state.view = None;
                 }
-                self.fault(fault, CHANGED);
+                self.fault(fault, if diff { PIN_CHANGED } else { CHANGED });
             }
         }
     }
@@ -392,35 +379,7 @@ impl<H: Host> Session<H> {
             self.state.error = Some(NO_PIN);
             return;
         };
-        match self.call(Request::CompareFile { baseline }) {
-            // The protocol cannot know which file this baseline captured.
-            Ok(Reply::Preview { path, .. })
-                if self.state.pin.as_ref().is_none_or(|pin| pin.path != path) =>
-            {
-                self.protocol();
-            }
-            Ok(Reply::Preview {
-                path,
-                text,
-                total,
-                cursor,
-                ..
-            }) => {
-                self.state.view = Some(View {
-                    path,
-                    text,
-                    diff: true,
-                    offset: 0,
-                    total,
-                    cursor,
-                });
-            }
-            Ok(_) => self.protocol(),
-            Err(fault) => {
-                self.state.view = None;
-                self.fault(fault, PIN_CHANGED);
-            }
-        }
+        self.read_view(Request::CompareFile { baseline });
     }
 
     fn release(&mut self) {

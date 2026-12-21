@@ -549,10 +549,7 @@ pub(crate) fn exec(engine: &Path, session: &str, workspace: bool) {
     let Ok(home) = std::env::current_dir() else {
         return;
     };
-    if !(home.parent() == Some(Path::new("/tmp")) || (workspace && scratch::valid_home(&home)))
-        || !home
-            .file_name()
-            .is_some_and(|s| s.as_encoded_bytes().starts_with(b"cataly-probe-"))
+    if !(super::temporary_home(&home) || (workspace && scratch::valid_home(&home)))
         || !cataly_core::valid_session(session)
     {
         return;

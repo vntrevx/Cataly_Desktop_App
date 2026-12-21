@@ -78,6 +78,37 @@ fn files_windows_share_one_host_but_not_a_project() {
     assert!(child.wait().unwrap().success());
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn desktop_reader_serves_files_but_rejects_engine_launches() {
+    let reader = Path::new(env!("CARGO_BIN_EXE_cataly-files"));
+    let mut host = HostLaunch::Files.spawn(reader).unwrap();
+    assert_eq!(host.connection.negotiate().unwrap().role, HostRole::Files);
+    let root = tempdir().unwrap();
+    fs::write(root.path().join("note.txt"), "검토").unwrap();
+    assert!(matches!(
+        host.connection.call(Request::Open {
+            path: root.path().to_str().unwrap().into(),
+        }),
+        Ok(Reply::Listing { entries, .. }) if entries.len() == 1 && entries[0].name == "note.txt"
+    ));
+    assert!(host.shutdown().unwrap().success());
+
+    let engine = Path::new(FALSE);
+    for launch in [
+        HostLaunch::Engine {
+            engine,
+            receipt: None,
+        },
+        HostLaunch::Workspace { engine },
+        HostLaunch::Sessions { engine },
+    ] {
+        let mut host = launch.spawn(reader).unwrap();
+        assert!(host.connection.negotiate().is_err());
+        assert_eq!(host.shutdown().unwrap().code(), Some(2));
+    }
+}
+
 #[test]
 fn recovery_has_a_dedicated_connection_without_auxiliary_channels() {
     assert!(HostRole::Recovery.supported_here());

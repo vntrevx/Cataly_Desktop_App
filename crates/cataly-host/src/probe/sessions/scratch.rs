@@ -78,6 +78,7 @@ fn space_for_homes(blocks: u64, size: impl TryInto<u64>) -> bool {
 // launches can consume the reserve between the decision and exec.
 pub(super) fn valid_home(home: &Path) -> bool {
     selected(home)
+        && crate::probe::worker_name(home)
         && mount(ROOT).is_some_and(|fs| tmpfs(&fs))
         && home.symlink_metadata().is_ok_and(|metadata| {
             metadata.is_dir()

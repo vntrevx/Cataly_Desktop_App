@@ -35,7 +35,7 @@ cataly_bundle_paths() (
             .|./lib|./sdk|./workspace|./workspace/bin) [ -d "$file" ] || exit 1 ;;
             ./cataly|./lib/tern|./lib/LICENSE|./lib/THIRD-PARTY-NOTICES.txt|./lib/TERN-SDK-LICENSE|\
             ./lib/sources.lock|./lib/settings.json|./lib/icon.png|./sdk/tern.d.luau|\
-            ./workspace/plugin.toml|./workspace/bin/cataly-tern|./workspace/bin/cataly-host)
+            ./workspace/plugin.toml|./workspace/bin/cataly-tern|./workspace/bin/cataly-host|./workspace/bin/cataly-files)
                 [ -f "$file" ] || exit 1 ;;
             ./workspace/*/*) exit 1 ;;
             ./workspace/*.luau|./workspace/*.css) [ -f "$file" ] || exit 1 ;;
@@ -51,23 +51,32 @@ cataly_bundle_inventory() (
     export LC_ALL
     for file in cataly lib/tern lib/LICENSE lib/THIRD-PARTY-NOTICES.txt lib/TERN-SDK-LICENSE \
         lib/sources.lock lib/settings.json lib/icon.png sdk/tern.d.luau workspace/plugin.toml \
-        workspace/ui.luau workspace/window.luau workspace/bin/cataly-tern workspace/bin/cataly-host; do
+        workspace/ui.luau workspace/window.luau; do
         [ -f "$file" ] && [ -s "$file" ] || exit 1
-    done
-    for file in cataly lib/tern workspace/bin/cataly-tern workspace/bin/cataly-host; do
-        [ -x "$file" ] || exit 1
     done
     version=$(sed -nE 's/^version[[:blank:]]*=[[:blank:]]*"([0-9]+\.[0-9]+\.[0-9]+([-+][A-Za-z0-9.+-]+)?)"[[:blank:]]*$/\1/p' workspace/plugin.toml) || exit 1
     case $version in ''|*'
 '*) exit 1 ;; esac
+    case $version in
+        0.1.0|0.1.0[-+]*|0.2.0|0.2.0[-+]*) host=cataly-host; other=cataly-files ;;
+        *) host=cataly-files; other=cataly-host ;;
+    esac
+    [ ! -e "workspace/bin/$other" ] || exit 1
+    for file in cataly lib/tern workspace/bin/cataly-tern "workspace/bin/$host"; do
+        [ -f "$file" ] && [ -s "$file" ] && [ -x "$file" ] || exit 1
+    done
     # Release modules include both UI manifest assets and window-side imports.
     # Keep the historical 0.1.0 payload adoptable without the newer files.
     case $version in
         0.1.0|0.1.0[-+]*) ;;
         *)
+            case $version in
+                0.2.0|0.2.0[-+]*) live= ;;
+                *) live='inspector.luau inspector.css scope.luau' ;;
+            esac
             for file in activity.luau canvas.luau chat.luau composer.luau desktop.luau \
                 files.luau panels.luau picker.luau picker_session.luau picker_ui.luau \
-                projects.luau results.luau symbols.luau halo.css panels.css picker.css results.css; do
+                projects.luau results.luau symbols.luau halo.css panels.css picker.css results.css $live; do
                 if [ ! -f "workspace/$file" ] || [ ! -s "workspace/$file" ]; then
                     printf 'Missing or empty Cataly release file: workspace/%s\n' "$file" >&2
                     exit 1

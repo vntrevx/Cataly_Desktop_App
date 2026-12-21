@@ -57,10 +57,7 @@ fn worker(tool: &Path, args: impl Iterator<Item = OsString>) -> io::Result<()> {
         Ok((m.dev(), m.ino()))
     };
     if !tool.is_absolute()
-        || home.parent() != Some(Path::new("/tmp"))
-        || !home
-            .file_name()
-            .is_some_and(|s| s.as_encoded_bytes().starts_with(b"cataly-probe-"))
+        || !crate::probe::temporary_home(&home)
         || same_exe(&format!("/proc/{parent}/exe"))? != same_exe("/proc/self/exe")?
     {
         return Err(denied());
@@ -139,15 +136,9 @@ enum Control {
 
 impl Control {
     fn connected(&self) -> bool {
-        use rustix::event::{PollFd, PollFlags, Timespec, poll};
         match self {
             Self::Terminal(tty) => review::still_connected(tty),
-            Self::Desktop(channel) => {
-                // The dispatcher owns reads. A queued frame is not a revocation,
-                // and must not hide a half-close behind its unread bytes.
-                let mut fds = [PollFd::new(channel, PollFlags::RDHUP)];
-                matches!(poll(&mut fds, Some(&Timespec::default())), Ok(0))
-            }
+            Self::Desktop(channel) => super::desktop_connected(channel),
         }
     }
 
@@ -533,11 +524,7 @@ fn check(root: &Path, mut input: impl Iterator<Item = OsString>) -> Result<bool,
     if writer.startup()?.iter().any(|row| row.state.unresolved()) {
         return Err(Fault::Busy);
     }
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_io()
-        .enable_time()
-        .build()
-        .map_err(|_| Fault::Unavailable)?;
+    let runtime = crate::probe::cli_runtime().map_err(|_| Fault::Unavailable)?;
     let approval = offer
         .plan
         .start(project, &writer, &offer.record, Control::Terminal(tty))?;

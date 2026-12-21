@@ -127,6 +127,7 @@
 .halo.collapsed .compact-nav { display: flex; gap: 4px; }
 .halo .attention-open { position: relative; }
 .halo .attention-count {
+    -stencil-text-effect: numeric; -stencil-text-duration: 180ms;
     position: absolute; top: 1px; right: -2px; min-width: 16px; height: 15px;
     padding: 0 3px; border-radius: 9px; background: var(--signal); color: var(--paper);
     text-align: center; font-size: 10px; font-weight: 650; pointer-events: none;
@@ -150,7 +151,7 @@
 .halo .home-orbit {
     position: absolute; right: 0; top: 50%; width: 410px; height: 180px;
     transform: translateY(-50%); transform-origin: center right; pointer-events: none;
-    background: radial-gradient(ellipse, var(--signal-haze), transparent 68%);
+    background: color-field(anchor(var(--signal-haze), 40% 55%, 74%), anchor(var(--shade), 70% 40%, 62%));
 }
 .halo .orbit { width: 410px; height: 180px; animation: halo-in .52s var(--out); }
 .halo .home .home-project { margin: 0 0 16px; box-shadow: inset 0 0 0 1px var(--edge); }
@@ -181,7 +182,15 @@
 .halo .memo { outline: none; flex: 1; min-height: 26px; max-height: 100px; font-size: 15px; line-height: 22px; field-sizing: content; resize: none; }
 .halo .memo::placeholder, .halo .message::placeholder { color: var(--quiet); }
 .halo .submit { width: 38px; height: 38px; border-radius: 50%; }
-.halo .board { flex: 1; position: relative; min-height: 0; overflow: hidden; background: radial-gradient(circle, var(--edge) 1px, transparent 1px) center/21px 21px; animation: rise .22s var(--out); }
+/* Only the camera pans the plane. A hidden-overflow scrollport also pans
+   on focus or scroll_into_view, moving the toolbar and losing its offset
+   on return from a full-page result. */
+.halo .live-board { flex: 1; display: flex; min-height: 0; overflow: clip; }
+.halo .live-inspector { flex: none; width: 322px; min-height: 0; }
+.halo .board {
+    flex: 1; position: relative; min-height: 0; overflow: clip; container: atlas / size;
+    background: radial-gradient(circle, var(--edge) 1px, transparent 1px) center/21px 21px;
+}
 .halo .plane { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); width: 2200px; height: 1500px; }
 .halo .map, .halo .captions { position: absolute; inset: 0; width: 100%; height: 100%; }
 .halo .map { cursor: grab; touch-action: none; }
@@ -198,6 +207,26 @@
     font-size: 13px;
 }
 .halo .caption .row { gap: 7px; }
+.halo .caption .waiting { color: var(--amber); }
+.halo .caption.selected { border-radius: 17px; box-shadow: inset 0 0 16px var(--signal-haze); }
+/* One native sweep on a confirmed edge. Alternate generated boxes to replay
+   without replacing the caption or displacing the canvas hit region. */
+.halo .caption { --cue: var(--pulse); }
+.halo .cue-waiting { --cue: var(--amber); }
+.halo .cue-failed { --cue: var(--signal); }
+.halo .cue-idle, .halo .cue-pending, .halo .cue-exited { --cue: var(--quiet); }
+.halo .caption.cue-a::before, .halo .caption.cue-b::after {
+    content: ""; position: absolute; inset: 0; border-radius: 17px;
+    border: 3px solid transparent; pointer-events: none; opacity: 0;
+    mask-image: linear-gradient(white, white), linear-gradient(white, white);
+    mask-clip: padding-box, border-box; mask-composite: exclude;
+    animation: halo-sweep .68s ease-out;
+}
+@keyframes halo-sweep {
+    0% { background-image: perimeter-gradient(17px, 0, transparent, var(--cue), transparent, transparent); opacity: .9; }
+    60% { opacity: 1; }
+    100% { background-image: perimeter-gradient(17px, 1, transparent, var(--cue), transparent, transparent); opacity: 0; }
+}
 .halo .caption .status { flex: none; }
 .halo .caption-title { display: block; font-weight: 600; font-size: 15px; margin: 9px 0 6px; padding-bottom: 8px; border-bottom: 1px solid var(--edge); }
 .halo .caption .muted { display: block; font-size: 12px; }
@@ -214,6 +243,40 @@
 .halo .sheet { max-width: 156px; }
 .halo .sheet .glyph { width: 16px; height: 16px; }
 .halo .zoom { width: 48px; text-align: center; font-size: 13px; }
+/* Scale the map, caption hit regions and wires as one. Match canvas.fit's
+   820 × 496 bounds, but keep short rows and narrow trees legible. The last
+   matching rule is the smaller of the two axes' available scales. */
+.halo .board.dense .plane { transform: translate(-50%, -50%) scale(var(--fit, 1)); }
+@container atlas (width < 846px) { .halo .board:not(.slim) .plane { --fit: .8; } }
+@container atlas (width < 660px) { .halo .board.slim .plane { --fit: .8; } }
+@container atlas (height < 642px) { .halo .board:not(.shallow) .plane { --fit: .78; } }
+@container atlas (height < 284px) { .halo .board.shallow .plane { --fit: .75; } }
+@container atlas (width < 680px) { .halo .board:not(.slim) .plane { --fit: .64; } }
+@container atlas (width < 532px) { .halo .board.slim .plane { --fit: .64; } }
+@container atlas (height < 530px) {
+    .halo .board:not(.shallow) .plane { --fit: .6; }
+    .halo .board.dense:not(.shallow) .caption .row,
+    .halo .board.dense:not(.shallow) .caption .status { font-size: 20px; }
+    .halo .board.dense:not(.shallow) .caption-title { border: 0; font-size: 24px; }
+    .halo .board.dense:not(.shallow) .caption .muted,
+    .halo .board.dense:not(.shallow) .caption-count { display: none; }
+}
+@container atlas (width < 550px) { .halo .board:not(.slim) .plane { --fit: .5; } }
+@container atlas (width < 432px) { .halo .board.slim .plane { --fit: .5; } }
+@container atlas (height < 428px) { .halo .board:not(.shallow) .plane { --fit: .46; } }
+@container atlas (width < 432px) { .halo .board:not(.slim) .plane { --fit: .4; } }
+@container atlas (height < 370px) { .halo .board:not(.shallow) .plane { --fit: .32; } }
+@container atlas (height < 300px) { .halo .board:not(.shallow) .plane { --fit: .28; } }
+@container atlas (width < 610px) {
+    .halo .board-cap { left: 10px; top: 10px; }
+    .halo .board-tools { right: 10px; top: 10px; bottom: auto; }
+    .halo .sheets { left: 10px; bottom: 10px; max-width: calc(100% - 20px); }
+    .halo .partial { top: auto; right: 12px; bottom: 62px; }
+}
+@container atlas (width < 472px) {
+    .halo .board-cap .btn-label { display: none; }
+    .halo .board-cap .flat { padding: 6px 9px; }
+}
 .halo .page-title { display: block; font-size: 32px; line-height: 1.24; font-weight: 650; letter-spacing: -.045em; margin: 12px 0 22px; overflow-wrap: anywhere; }
 .halo .prose, .halo .path, .halo .question { display: block; user-select: text; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 15px; line-height: 1.7; margin: 16px 0; }
 .halo .outgoing { justify-content: flex-end; }
@@ -241,6 +304,8 @@
 .halo .chat-form { border-radius: 24px; padding: 20px 18px 14px; background: var(--tile); box-shadow: inset 0 0 0 1px var(--edge), var(--card-shadow); }
 .halo .chat-form:focus-within { box-shadow: inset 0 0 0 1px var(--wire), var(--card-shadow); }
 .halo .chat-form.drop-over { background: var(--signal-haze); box-shadow: inset 0 0 0 2px var(--signal), var(--card-shadow); }
+.halo .chat-form .send:active:not(:disabled) { filter: ripple(50% 50%, 2px, 18, 6, 155); animation: halo-press .25s linear; }
+@keyframes halo-press { from { -stencil-time: 0s; } to { -stencil-time: .25s; } }
 .halo .chat-form .message { width: 100%; flex: none; height: clamp(48px, 9vh, 96px); resize: none; overflow: auto; outline: none; padding: 0 4px; font-size: 16px; line-height: 24px; }
 .halo .attachments { display: flex; align-items: center; gap: 7px; flex: none; overflow-x: auto; padding: 6px 2px; }
 .halo .attach-chip {
@@ -291,12 +356,15 @@
     .halo .theme-toggle .btn-label { display: none; }
     .halo .recent .result-tag { display: none; }
 }
+@media (max-width: 1140px) {
+    .halo .live-board { flex-direction: column; }
+    .halo .live-inspector { width: 100%; height: clamp(208px, 36vh, 254px); }
+}
 @media (max-width: 980px) {
     .halo .home-welcome-copy { width: min(370px, calc(100% - 202px)); }
     .halo .home-orbit { transform: translateY(-50%) scale(.56); }
     .halo .rail { width: 205px; padding-left: 10px; padding-right: 10px; }
     .halo .connection { display: none; }
-    .halo .plane { transform: translate(-50%, -50%) scale(.74); }
 }
 @media (max-width: 820px) {
     .halo .rail, .halo .bar > .icon:first-child, .halo .connection { display: none; }
@@ -307,7 +375,6 @@
     .halo .content { padding-top: 14px; }
     .halo .home-orbit { transform: translateY(-50%) scale(.67); }
     .halo .desktop-refresh { display: none; }
-    .halo .plane { transform: translate(-50%, -50%) scale(.72); }
 }
 @media (max-width: 620px) {
     .halo { --space: 18px; }
@@ -325,10 +392,6 @@
     .halo .chat-actions .flat { font-size: 12px; padding: 4px 7px; gap: 4px; }
     .halo .agent-settings .glyph { display: none; }
     .halo .threads { gap: 6px; }
-    .halo .board-cap { top: 14px; left: 12px; }
-    .halo .board-tools { right: 12px; bottom: 72px; }
-    .halo .plane { transform: translate(-50%, -50%) scale(.58); }
-    .halo .sheets { left: 12px; bottom: 12px; max-width: calc(100% - 24px); }
     .halo .review { padding: 0 8px 8px; }
     .halo .file-body { flex-direction: column; }
     .halo .file-list { width: 100%; max-height: 34%; }
@@ -349,7 +412,16 @@
     .halo .chat-intro { gap: 0; }
     .halo .chat-intro .page-title { margin-bottom: 12px; }
 }
+@media (prefers-contrast: more) {
+    .halo .board-tools, .halo .sheets, .halo .board-cap { background: var(--tile); backdrop-filter: none; outline: 1px solid var(--ink); }
+    .halo .caption.selected { outline: 2px solid var(--ink); }
+}
 @media (prefers-reduced-motion: reduce) {
     .halo *, .halo button:hover, .halo button:active { transition-duration: 0s; animation: none; }
     .halo button:active { transform: none; }
+    .halo .attention-count { -stencil-text-effect: none; }
+    /* Keep the same generated box so disabling Reduce Motion cannot start
+       a fresh sweep for a past event. Stencil bounds its hidden lifetime. */
+    .halo .caption.cue-a::before, .halo .caption.cue-b::after { visibility: hidden; }
+    .halo .chat-form .send:active:not(:disabled) { filter: none; animation: none; }
 }

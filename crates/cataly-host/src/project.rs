@@ -14,13 +14,12 @@ use std::fs::File;
 use std::os::fd::AsRawFd;
 use std::os::fd::OwnedFd;
 
-use cataly_protocol::{Entry, Fault, MAX_ENTRIES, Reply};
+use cataly_protocol::{Fault, MAX_ENTRIES, Reply};
 #[cfg(target_os = "macos")]
 use darwin::{open_root, require_materialized};
-use listing::Row;
 #[cfg(target_os = "linux")]
 pub(crate) use page::verify_bytes;
-use rustix::fs::{self, Dir, FileType, Stat};
+use rustix::fs::{self, FileType, Stat};
 #[cfg(target_os = "linux")]
 use rustix::fs::{CWD, Mode, OFlags, ResolveFlags};
 use rustix::io::Errno;
@@ -167,71 +166,6 @@ impl Project {
             review: None,
             file: None,
             listing: None,
-        })
-    }
-
-    pub(super) fn list(&mut self, dir: &str) -> Result<Reply, Fault> {
-        self.selected = None;
-        self.listing = None;
-        if !dir.is_empty() {
-            check_rel(dir)?;
-        }
-        self.verify()?;
-        let target = if dir.is_empty() { "." } else { dir };
-        #[cfg(target_os = "linux")]
-        let dfd = self.beneath(
-            target,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NONBLOCK,
-        )?;
-        #[cfg(target_os = "macos")]
-        let dfd = self.directory(target)?;
-        #[cfg(target_os = "macos")]
-        let before = {
-            let st = fs::fstat(&dfd).map_err(fault)?;
-            require_materialized(&st).map_err(fault)?;
-            st
-        };
-        let mut reader = Dir::new(dfd).map_err(fault)?;
-        let (mut entries, mut partial, mut scanned) = (Vec::new(), false, 0usize);
-        let mut remaining = MAX_NAME_BYTES;
-        while let Some(item) = reader.read() {
-            scanned += 1;
-            let (true, Ok(e)) = (scanned <= MAX_SCAN && entries.len() < MAX_ENTRIES, item) else {
-                partial = true;
-                break;
-            };
-            match listing::classify(&reader, &e)? {
-                Row::Hidden => {}
-                Row::Unsupported => partial = true,
-                Row::Entry(name, directory) => {
-                    if name.len() > remaining {
-                        partial = true;
-                        break;
-                    }
-                    remaining -= name.len();
-                    entries.push(Entry {
-                        name: name.to_owned(),
-                        directory,
-                    });
-                }
-            }
-        }
-        #[cfg(target_os = "macos")]
-        {
-            let current = self.directory(target).map_err(changed_unless_unsupported)?;
-            let st = fs::fstat(&current).map_err(fault)?;
-            require_materialized(&st).map_err(fault)?;
-            if !unchanged(&before, &st) {
-                return Err(Fault::Changed);
-            }
-            self.verify()?;
-        }
-        listing::sort(&mut entries);
-        Ok(Reply::Listing {
-            root: self.root.clone(),
-            dir: dir.to_owned(),
-            entries,
-            partial,
         })
     }
 

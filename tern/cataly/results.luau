@@ -2,7 +2,7 @@
 local el = tern.kit.el
 local MARK_LIMIT, SLICE_LIMIT, SLICE_BYTES = 32, 6, 1200
 local settled = { done = true, failed = true, exited = true, idle = true }
-local records, marks = {}, {}
+local records, marks, cues = {}, {}, {}
 local deliveryByKey, deliveryByPane = {}, {}
 local data, session, root, reading
 local tick, version, marked, pending = 0, 0, 0, 0
@@ -27,6 +27,7 @@ local function sync(model)
         or (model.root ~= nil and root ~= model.root) then
         table.clear(records)
         table.clear(marks)
+        table.clear(cues)
         marked, markOrder, reading = 0, 0, nil
         session, root = model.session, model.root
     end
@@ -80,6 +81,42 @@ local function badge(n)
         if not r.complete then return '일부 기록' end
     end
     return indicator(r)
+end
+
+-- Board cues mark the last state change the board itself observed for one
+-- identity. Only a current, complete reading counts (a rolled-over tool
+-- history alone does not make a state partial); any gap, a reused key, a
+-- restart from `exited`, or time off the board forgets the baseline, so the
+-- next reading is a first paint and never a change. Review is unaffected.
+local function observe(onBoard)
+    if not onBoard then table.clear(cues); return end
+    for _, n in data.nodes do
+        local r, c = records[n.key], cues[n.key]
+        if c and not sameNode(c, n) then c = nil end
+        if not r.current or not (r.complete or n.eventsOnly == true) or n.state == 'unknown' then
+            c = nil
+        elseif not c then
+            c = {id = n.id, pane = n.pane, kind = n.kind, source = n.source, state = n.state}
+        elseif c.state ~= n.state then
+            if c.state == 'exited' then
+                c.phase, c.cue = nil, nil
+            else
+                c.phase = if c.phase == 'a' then 'b' else 'a'
+                c.cue = n.state
+            end
+            c.state = n.state
+        end
+        cues[n.key] = c
+        if c then c.seen = tick end
+    end
+    for key, c in cues do
+        if c.seen ~= tick then cues[key] = nil end
+    end
+end
+
+local function cue(n)
+    local c = cues[n.key]
+    if c and c.cue and sameNode(c, n) then return 'cue-' .. c.phase .. ' cue-' .. c.cue end
 end
 
 local function actionable(r)
@@ -421,4 +458,31 @@ local function detail(parent, n, ctx)
     end
 end
 
-return { sync = sync, detail = detail, recap = recap, badge = badge, count = function() return pending end }
+-- The inspector reads only the record of the node it is given, and only while
+-- that node is the one the latest snapshot holds.
+local function recordOf(n)
+    local r = records[n.key]
+    if r and r.node == n then return r end
+end
+
+local function origin(parent, n, ctx)
+    local r = recordOf(n)
+    if r then originAction(parent, r, ctx) end
+end
+
+local function current(n)
+    local r = recordOf(n)
+    return r ~= nil and r.current
+end
+
+local function notice(n)
+    local r = recordOf(n)
+    if not r then return '최신 관측이 아직 도착하지 않았어요.' end
+    local note = unavailable(r)
+    if note and (n.reply or not r.current or not r.complete) then return note end
+end
+
+return {
+    sync = sync, detail = detail, recap = recap, badge = badge, count = function() return pending end,
+    sameNode = sameNode, observe = observe, cue = cue, origin = origin, current = current, notice = notice,
+}

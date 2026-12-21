@@ -1,3 +1,5 @@
+local scope = require("./scope")
+
 local MAX_NODES, MAX_EVENTS = 32, 6
 local MAIN_READS, ROTATION_READS = 4, 2
 local SURFACE = { nodes = 128, depth = 12, max_chars = 4800 }
@@ -142,13 +144,23 @@ local function target(tool, value, kind, node)
     return ""
 end
 
+-- Only the last MAX_EVENTS events stay; `trimmed` notes a dropped one until
+-- the record is assembled (`markTrimmed`).
 local function event(node, tool, where, status)
     local events = node.events
     if #events == MAX_EVENTS then
         table.remove(events, 1)
-        node.partial = true
+        node.trimmed = true
     end
     events[#events + 1] = { tool = tool, target = where, state = status }
+end
+
+-- An assembled record whose events were trimmed is partial; `eventsOnly`
+-- when that rolling window is its only gap.
+local function markTrimmed(node, trimmed)
+    if not trimmed then return end
+    node.eventsOnly = not node.partial or nil
+    node.partial = true
 end
 
 local function walk(root, owner, visit, inTool)
@@ -200,6 +212,9 @@ local function taskNode(row, ref, parent, pane, prefix)
         event(node, active, target(active, p.tool.intent, nil, node), "working")
     end
     node.title = node.title or (node.prompt and excerpt(node.prompt, 160, node)) or NO_SUMMARY
+    local trimmed = node.trimmed
+    node.trimmed = nil
+    markTrimmed(node, trimmed)
     return node
 end
 
@@ -262,7 +277,8 @@ local function readAgent(cx, root, taskLimit, allowDock)
         end)
         if prompt then node.prompt = body(prompt, 1200, node) end
         if reply then node.reply = body(reply, 3000, node) end
-        if count > MAX_EVENTS then node.partial = true end
+        -- The agent's own record: `refreshAgents` marks its root.
+        if count > MAX_EVENTS then node.trimmed = true end
         if count > 0 then node.tools = count end
         for i = math.max(1, count - MAX_EVENTS + 1), count do
             local p = tools[(i - 1) % MAX_EVENTS + 1]
@@ -380,11 +396,12 @@ local function refreshAgents(cx, result, entries, visible, paneToPrioritize)
             root.title, root.prompt, root.reply = detail.title, detail.prompt, detail.reply
             root.events, root.tools = detail.events, detail.tools
             root.partial = root.partial or detail.partial
+            markTrimmed(root, detail.trimmed)
             for _, task in ipairs(detail.tasks) do
                 if #result.nodes == MAX_NODES then result.truncated = true; break end
                 if cached then
                     task = table.clone(task)
-                    task.cached, task.partial, task.stale = true, true, stale or nil
+                    task.cached, task.partial, task.stale, task.eventsOnly = true, true, stale or nil, nil
                 end
                 result.nodes[#result.nodes + 1] = task
             end
@@ -409,47 +426,31 @@ local function terminal(pane)
     }
 end
 
+-- Returns the board model and, apart from it, the session view it was read
+-- from (scope.view) for the same refresh.
 local function snapshot(cx, paneToPrioritize)
-    local current, host = cx.sessions:current(), cx.hosts:current()
-    local localHost = host.kind == "local" and current.host == host.id
+    local here = scope.view(cx)
+    local localHost = here.localHost
     local result = {
-        session = current.id, name = localHost and current.name or "원격 세션", localHost = localHost,
+        session = here.session, name = localHost and here.current.name or "원격 세션", localHost = localHost,
         nodes = {}, truncated = false,
     }
-    if not localHost or cachedSession ~= current.id then
+    if not localHost or cachedSession ~= here.session then
         clear()
-        if localHost then cachedSession = current.id end
+        if localHost then cachedSession = here.session end
     end
-    if not localHost then return result end
+    if not localHost then return result, here end
     serial += 1
-    local tabs, localPanes = {}, {}
-    for _, tab in ipairs(cx.session:tabs()) do
-        if tab.session == current.id then tabs[tab.id] = true end
-    end
-    for _, id in ipairs(host.panes) do localPanes[id] = true end
-    local panes, agents, inTab, candidates = cx.session:panes(), {}, {}, {}
+    result.focused, result.root = here.focused, here.root
+    -- Only this computer's panes in the session's tabs or parked.
+    local panes, inTab, agents, candidates = here.panes, here.tabbed, {}, {}
     for _, pane in ipairs(panes) do
-        if localPanes[pane.pane] then
-            if tabs[pane.tab] then
-                inTab[pane.pane] = true
-                if pane.focused then
-                    result.focused = pane.pane
-                    local cwd = pane.cwd
-                    if type(cwd) == "string" and cwd:sub(1, 1) == "/" and not cwd:find("%c")
-                        and not cwd:find("\194[\128-\159]") and not cwd:find("�", 1, true) then
-                        result.root = cwd
-                    end
-                end
-            end
-            if (pane.kind == "agent" or pane.kind == "terminal") and (inTab[pane.pane] or pane.parked) then
-                candidates[pane.pane] = true
-            end
-        end
+        if pane.kind == "agent" or pane.kind == "terminal" then candidates[pane.pane] = true end
     end
     if next(candidates) then
         for _, info in ipairs(cx.agents:list()) do
             -- The list can recognize a shell that became an agent, but spans hosts and sessions.
-            if candidates[info.pane] and (info.session == current.id
+            if candidates[info.pane] and (info.session == here.session
                 or (type(info.session) ~= "number" and inTab[info.pane])) then
                 agents[info.pane] = info
             end
@@ -479,7 +480,7 @@ local function snapshot(cx, paneToPrioritize)
     -- The same session-scoped agent blocks, by pane, for the window's own use;
     -- the window removes them before publishing the model.
     result.blocks = agents
-    return result
+    return result, here
 end
 
 return { snapshot = snapshot, clear = clear }

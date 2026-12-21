@@ -30,60 +30,88 @@ use crate::rpc::{self, Expected, Signal};
 
 const CLEANUP_BUDGET: Duration = Duration::from_secs(1);
 
-// --offline still performs catalog and local provider discovery. Only the
-// launcher and the engine inherit this irreversible filter.
+// The caller verifies the platform's descriptor filesystem before scanning.
+// Linux rejects the first leaked descriptor; Darwin diagnostics collect all.
+pub(super) fn visit_extra_fds(
+    fd: std::os::fd::OwnedFd,
+    mut visit: impl FnMut(i32) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    use std::os::fd::AsRawFd;
+    let mut dir = rustix::fs::Dir::new(fd)?;
+    let own = dir.fd()?.as_raw_fd();
+    while let Some(entry) = dir.read() {
+        let entry = entry?;
+        let name = entry.file_name().to_bytes();
+        if name == b"." || name == b".." {
+            continue;
+        }
+        let n: i32 = std::str::from_utf8(name)
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| Error::new(ErrorKind::InvalidData, "unexpected fd table entry"))?;
+        if n > 2 && n != own {
+            visit(n)?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
-pub(super) fn restrict_sockets() -> Result<(), seccompiler::Error> {
-    let nonlocal = SeccompCondition::new(
-        0,
-        SeccompCmpArgLen::Dword,
-        SeccompCmpOp::Ne,
-        libc::AF_UNIX as u64,
-    )?;
+fn deny<const N: usize>(
+    rules: [(i64, Vec<SeccompRule>); N],
+    errno: i32,
+) -> Result<(), seccompiler::Error> {
     let filter: BpfProgram = SeccompFilter::new(
-        [
-            (libc::SYS_socket, vec![SeccompRule::new(vec![nonlocal])?]),
-            (libc::SYS_io_uring_setup, vec![]),
-        ]
-        .into(),
+        rules.into(),
         SeccompAction::Allow,
-        SeccompAction::Errno(libc::EPERM as u32),
+        SeccompAction::Errno(errno as u32),
         std::env::consts::ARCH.try_into()?,
     )?
     .try_into()?;
     seccompiler::apply_filter(&filter)
 }
 
-// OMP's Tokio signal driver requires an anonymous Unix socketpair. It
-// creates both ends internally; no inherited socket or service is needed.
 #[cfg(target_os = "linux")]
-pub(super) fn deny_new_sockets() -> Result<(), seccompiler::Error> {
-    let nonlocal = SeccompCondition::new(
+fn non_unix() -> Result<SeccompRule, seccompiler::Error> {
+    let family = SeccompCondition::new(
         0,
         SeccompCmpArgLen::Dword,
         SeccompCmpOp::Ne,
         libc::AF_UNIX as u64,
     )?;
-    let filter: BpfProgram = SeccompFilter::new(
+    Ok(SeccompRule::new(vec![family])?)
+}
+
+// --offline still performs catalog and local provider discovery. Only the
+// launcher and the engine inherit this irreversible filter.
+#[cfg(target_os = "linux")]
+pub(super) fn restrict_sockets() -> Result<(), seccompiler::Error> {
+    deny(
+        [
+            (libc::SYS_socket, vec![non_unix()?]),
+            (libc::SYS_io_uring_setup, vec![]),
+        ],
+        libc::EPERM,
+    )
+}
+
+// OMP's Tokio signal driver requires an anonymous Unix socketpair. It
+// creates both ends internally; no inherited socket or service is needed.
+#[cfg(target_os = "linux")]
+pub(super) fn deny_new_sockets() -> Result<(), seccompiler::Error> {
+    deny(
         [
             (libc::SYS_socket, vec![]),
-            (
-                libc::SYS_socketpair,
-                vec![SeccompRule::new(vec![nonlocal])?],
-            ),
+            (libc::SYS_socketpair, vec![non_unix()?]),
             (libc::SYS_connect, vec![]),
             (libc::SYS_bind, vec![]),
             (libc::SYS_listen, vec![]),
             (libc::SYS_pidfd_getfd, vec![]),
             (libc::SYS_io_uring_setup, vec![]),
-        ]
-        .into(),
-        SeccompAction::Allow,
-        SeccompAction::Errno(libc::EPERM as u32),
-        std::env::consts::ARCH.try_into()?,
-    )?
-    .try_into()?;
-    seccompiler::apply_filter(&filter)
+        ],
+        libc::EPERM,
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -126,7 +154,7 @@ pub(super) fn threads_only() -> Result<(), seccompiler::Error> {
         SeccompCmpOp::MaskedEq(libc::CLONE_THREAD as u64),
         0,
     )?;
-    let filter: BpfProgram = SeccompFilter::new(
+    deny(
         [
             (libc::SYS_clone, vec![SeccompRule::new(vec![process])?]),
             (libc::SYS_clone3, vec![]),
@@ -134,14 +162,9 @@ pub(super) fn threads_only() -> Result<(), seccompiler::Error> {
             (libc::SYS_fork, vec![]),
             #[cfg(target_arch = "x86_64")]
             (libc::SYS_vfork, vec![]),
-        ]
-        .into(),
-        SeccompAction::Allow,
-        SeccompAction::Errno(libc::ENOSYS as u32),
-        std::env::consts::ARCH.try_into()?,
-    )?
-    .try_into()?;
-    seccompiler::apply_filter(&filter)
+        ],
+        libc::ENOSYS,
+    )
 }
 
 #[cfg(target_os = "linux")]

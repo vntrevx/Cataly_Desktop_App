@@ -223,7 +223,7 @@ if [ -n "$feature" ]; then
     if [ -n "$output" ]; then
         set -- "$@" --test windows --test recovery --test record_backup
     fi
-    run_tests -p cataly-host --features "$feature" --bin cataly-host "$@"
+    run_tests -p cataly-host --features "$feature" --lib --bin cataly-host "$@"
     if [ -n "$output" ]; then
         require_passed file_comparison_accepts_two_mib_and_preserves_crlf \
             file_comparison_isolated_by_window_root_and_review_kind \

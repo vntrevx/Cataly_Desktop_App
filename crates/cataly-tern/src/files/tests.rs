@@ -31,25 +31,38 @@ fn sent(session: &Session<Fake>) -> &[String] {
     &session.host.as_ref().unwrap().sent
 }
 
+fn entries(names: &[&str]) -> Vec<Entry> {
+    names
+        .iter()
+        .map(|name| Entry {
+            name: (*name).into(),
+            directory: false,
+        })
+        .collect()
+}
+
+fn listing(names: &[&str], partial: bool) -> Reply {
+    Reply::Listing {
+        root: "/p".into(),
+        dir: String::new(),
+        entries: entries(names),
+        partial,
+    }
+}
+
 fn page(dir: &str, names: &[&str], next: Option<u64>, skipped: bool) -> Reply {
     Reply::DirectoryPage {
         root: "/p".into(),
         dir: dir.into(),
-        entries: names
-            .iter()
-            .map(|name| Entry {
-                name: (*name).into(),
-                directory: false,
-            })
-            .collect(),
+        entries: entries(names),
         next,
         skipped,
     }
 }
 
-fn preview(text: &str, offset: u64, total: u64, cursor: u64) -> Reply {
+fn preview(path: &str, text: &str, offset: u64, total: u64, cursor: u64) -> Reply {
     Reply::Preview {
-        path: "a.txt".into(),
+        path: path.into(),
         text: text.into(),
         offset,
         total,
@@ -111,7 +124,7 @@ fn a_failed_comparison_drops_the_diff_and_keeps_the_pin_without_recapturing() {
             path: "a.txt".into(),
             bytes: 3,
         },
-        preview("--- before\n+++ after\n", 0, 21, 2),
+        preview("a.txt", "--- before\n+++ after\n", 0, 21, 2),
         Reply::Error(Fault::Changed),
         Reply::Error(Fault::Missing),
         Reply::Error(Fault::Changed),
@@ -146,8 +159,8 @@ fn a_failed_comparison_drops_the_diff_and_keeps_the_pin_without_recapturing() {
 #[test]
 fn page_turns_stay_within_the_file_and_a_changed_file_ends_the_view() {
     let mut s = session([
-        preview("abcde", 0, 10, 1),
-        preview("fghij", 5, 10, 2),
+        preview("a.txt", "abcde", 0, 10, 1),
+        preview("a.txt", "fghij", 5, 10, 2),
         Reply::Error(Fault::NotText),
         Reply::Error(Fault::Changed),
     ]);
@@ -163,6 +176,20 @@ fn page_turns_stay_within_the_file_and_a_changed_file_ends_the_view() {
     s.apply(Command::Prev);
     assert!(s.state.view.is_none());
     assert!(sent(&s)[3].contains("cursor: 2, forward: false"));
+}
+
+#[test]
+fn a_turn_to_another_path_ends_the_session() {
+    let mut s = session([
+        preview("a.txt", "abcde", 0, 10, 1),
+        preview("b.txt", "fghij", 5, 10, 2),
+    ]);
+    s.apply(Command::Preview("a.txt".into()));
+    s.apply(Command::Next);
+    let json = snapshot(&s);
+    assert_eq!(json.get("view"), None);
+    assert_eq!(json["disconnected"], true);
+    assert_eq!(json["error"], DISCONNECTED);
 }
 
 fn lines(input: &str, replies: Vec<io::Result<Reply>>) -> (io::Result<()>, Vec<serde_json::Value>) {
@@ -181,19 +208,58 @@ fn lines(input: &str, replies: Vec<io::Result<Reply>>) -> (io::Result<()>, Vec<s
 }
 
 #[test]
+fn complete_open_displays_its_listing_without_a_next_page() {
+    let (result, out) = lines(
+        "{\"open\":\"/p\"}\n\"more\"\n",
+        vec![Ok(listing(&["한글.txt"], false))],
+    );
+    result.unwrap();
+    assert_eq!(out.len(), 2);
+    assert_eq!(out[0]["dir"], "");
+    assert_eq!(out[0]["page"], 1);
+    assert_eq!(out[0]["more"], false);
+    assert_eq!(out[0]["skipped"], false);
+    assert_eq!(
+        out[0]["entries"],
+        serde_json::json!([{"name": "한글.txt", "directory": false}])
+    );
+    assert_eq!(out[1]["entries"], out[0]["entries"]);
+    assert_eq!(out[1]["error"], NO_MORE);
+}
+
+#[test]
+fn partial_open_displays_the_resumable_page_even_when_it_is_empty() {
+    let (result, out) = lines(
+        "{\"open\":\"/p\"}\n\"more\"\n",
+        vec![
+            Ok(listing(&["legacy.txt"], true)),
+            Ok(page("", &[], Some(2), true)),
+            Ok(page("", &["after.txt"], None, true)),
+        ],
+    );
+    result.unwrap();
+    assert_eq!(out.len(), 2);
+    assert_eq!(out[0]["page"], 1);
+    assert_eq!(out[0]["entries"], serde_json::json!([]));
+    assert_eq!(out[0]["more"], true);
+    assert_eq!(out[0]["skipped"], true);
+    assert_eq!(out[1]["page"], 2);
+    assert_eq!(
+        out[1]["entries"],
+        serde_json::json!([{"name": "after.txt", "directory": false}])
+    );
+    assert_eq!(out[1]["more"], false);
+    assert_eq!(out[1]["skipped"], true);
+}
+
+#[test]
 fn text_bytes_survive_the_line_and_a_lost_host_ends_the_session() {
     let text = "\t한글 e\u{301}\r\n\u{1b}[31m\"\\\u{2028}\n";
     let (result, out) = lines(
         "{\"open\":\"/p\"}\n{\"preview\":\"a.txt\"}\n{\"list\":\"\"}\n\"more\"\n",
         vec![
-            Ok(Reply::Listing {
-                root: "/p".into(),
-                dir: String::new(),
-                entries: Vec::new(),
-                partial: false,
-            }),
-            Ok(page("", &["a.txt"], None, false)),
-            Ok(preview(text, 0, text.len() as u64, 3)),
+            Ok(listing(&["a.txt"], false)),
+            Ok(preview("a.txt", text, 0, text.len() as u64, 3)),
             Err(ErrorKind::BrokenPipe.into()),
         ],
     );
@@ -207,6 +273,7 @@ fn text_bytes_survive_the_line_and_a_lost_host_ends_the_session() {
     assert_eq!(out[1]["view"]["diff"], false);
     assert_eq!(out[2]["disconnected"], true);
     assert_eq!(out[2]["error"], DISCONNECTED);
+    assert_eq!(out[2]["view"]["text"], text);
 }
 
 #[test]
@@ -215,27 +282,15 @@ fn a_comparison_of_another_path_ends_the_session_without_recapture() {
     let (result, out) = lines(
         "{\"open\":\"/p\"}\n{\"pin\":\"a.txt\"}\n\"compare\"\n\"release\"\n{\"pin\":\"a.txt\"}\n",
         vec![
-            Ok(Reply::Listing {
-                root: "/p".into(),
-                dir: String::new(),
-                entries: Vec::new(),
-                partial: false,
-            }),
-            Ok(page("", &["a.txt", "b.txt"], None, false)),
+            Ok(listing(&["a.txt", "b.txt"], false)),
             Ok(Reply::FileBaseline {
-                baseline: 3,
+                baseline: 2,
                 path: "a.txt".into(),
                 bytes: 1,
             }),
             // Valid by the protocol, but not the pinned file. Any later
             // request would find no scripted reply and panic.
-            Ok(Reply::Preview {
-                path: "b.txt".into(),
-                text: diff.into(),
-                offset: 0,
-                total: diff.len() as u64,
-                cursor: 4,
-            }),
+            Ok(preview("b.txt", diff, 0, diff.len() as u64, 3)),
         ],
     );
     result.unwrap();
@@ -247,25 +302,16 @@ fn a_comparison_of_another_path_ends_the_session_without_recapture() {
 
 #[test]
 fn commands_need_one_open_and_a_bounded_terminated_line() {
-    let open = || Ok(page("", &[], None, false));
-    let listing = || {
-        Ok(Reply::Listing {
-            root: "/p".into(),
-            dir: String::new(),
-            entries: Vec::new(),
-            partial: false,
-        })
-    };
     for input in [
         "\"more\"\n".to_owned(),
         "{\"open\":\"/p\"}\n{\"open\":\"/p\"}\n".to_owned(),
         "{\"open\":\"/p\"}\n\"more\"".to_owned(),
         format!("{{\"open\":\"/{}\"}}\n", "a".repeat(MAX_COMMAND)),
     ] {
-        let (result, _) = lines(&input, vec![listing(), open()]);
+        let (result, _) = lines(&input, vec![Ok(listing(&[], false))]);
         assert_eq!(result.unwrap_err().kind(), ErrorKind::InvalidData);
     }
-    let (result, out) = lines("{\"open\":\"/p\"}\n", vec![listing(), open()]);
+    let (result, out) = lines("{\"open\":\"/p\"}\n", vec![Ok(listing(&[], false))]);
     assert!(result.is_ok() && out.len() == 1);
     // A host that cannot start is reported once, then the helper stops.
     let mut out = Vec::new();

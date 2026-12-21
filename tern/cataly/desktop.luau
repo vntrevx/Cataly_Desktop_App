@@ -1,6 +1,7 @@
 -- Window-only operations. Files stay where the user selected them: OMP
 -- resolves its own quoted file mentions only after explicit submission.
 -- Nothing here reads file contents, saves state or reaches an agent.
+local scope = require('./scope')
 local mac = tern.runtime.os == 'macos'
 local preferences = {
     attention = 'agents.notify_needs_attention',
@@ -110,20 +111,20 @@ local function enqueue(scope, path, issue)
 end
 
 local function attach(token, path)
-    local scope = eligible(token)
-    if not scope then return false end
+    local owner = eligible(token)
+    if not owner then return false end
     if not validPath(path) then
-        enqueue(scope, nil, BAD_PATH)
+        enqueue(owner, nil, BAD_PATH)
         return true
     end
-    local job = enqueue(scope, path)
+    local job = enqueue(owner, path)
     if not job or job.done then return true end
     -- Never load the contents, even for a preview. Only a readable local
     -- regular file that is not a link is an eligible reference.
     local ok = pcall(tern.process.run, { '/bin/test', '-f', path, '-a', '-r', path, '-a', '!', '-L', path },
         { timeout_ms = 4000 }, function(result, cx)
             if job.dropped then return end
-            if cx and (cx.sessions:current().id ~= scope.session or cx.hosts:current().kind ~= 'local') then
+            if cx and scope.session(cx) ~= owner.session then
                 job.dropped = true
                 local at = table.find(queue, job)
                 if at then table.remove(queue, at) end
@@ -180,23 +181,9 @@ local function observeBlocks(board, blocks)
 end
 
 -- A pane this snapshot did not know, checked once against the current
--- local session's tabs.
+-- local session: in one of its tabs, or an agent parked in its deck.
 local function inSession(cx, pane)
-    local session, host = cx.sessions:current(), cx.hosts:current()
-    if session.id ~= attentionSession or host.kind ~= 'local' or session.host ~= host.id then return false end
-    local localPane = false
-    for _, id in host.panes do
-        if id == pane then localPane = true; break end
-    end
-    if not localPane then return false end
-    local tabs = {}
-    for _, tab in cx.session:tabs() do
-        if tab.session == session.id then tabs[tab.id] = true end
-    end
-    for _, p in cx.session:panes() do
-        if p.pane == pane then return tabs[p.tab] == true or p.parked == true end
-    end
-    return false
+    return scope.member(cx, attentionSession, pane, true) ~= nil
 end
 
 -- Cheap live notices: an agent_state or pane_closed payload. Never reads a

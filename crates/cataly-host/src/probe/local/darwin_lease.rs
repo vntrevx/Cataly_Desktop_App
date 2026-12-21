@@ -233,10 +233,7 @@ impl Control {
                 let home = std::str::from_utf8(&line[..end])
                     .map(PathBuf::from)
                     .map_err(|_| Failure::Profile)?;
-                let named = home
-                    .file_name()
-                    .is_some_and(|name| name.as_encoded_bytes().starts_with(b"cataly-probe-"));
-                if !named || home.parent() != Some(Path::new(TEMP_ROOT)) {
+                if !crate::probe::temporary_home(&home) {
                     return Err(Failure::Profile);
                 }
                 return Ok(home);

@@ -6,6 +6,7 @@
 -- the user saw.
 local adapter = require("./picker")
 local chat = require("./chat")
+local scope = require("./scope")
 
 local KINDS = { switch = true, roles = true, agents = true }
 local MAX_QUERY, MAX_ID, MAX_TOKENS = 120, 32, 256
@@ -93,15 +94,13 @@ local function inspect(cx)
 end
 
 -- The same session, local host and chat pane the sheet was opened for.
-local function inScope(cx)
-    local current, host = cx.sessions:current(), cx.hosts:current()
-    if current.id ~= P.session or host.kind ~= "local" or current.host ~= host.id then return false end
+-- `here` is the board refresh's scope.view; without it Tern is read now.
+local function inScope(cx, here)
+    local current, host
+    if here then current, host = here.current, here.host else current, host = scope.current(cx) end
+    if not current or current.id ~= P.session then return false end
     if not P.pane then return true end
-    if chat.pane() ~= P.pane then return false end
-    for _, id in ipairs(host.panes) do
-        if id == P.pane then return true end
-    end
-    return false
+    return chat.pane() == P.pane and scope.hosts(host, P.pane)
 end
 
 -- Projects `snap`; a token stands for one projection, so a changed one
@@ -217,8 +216,8 @@ local function closeStep(cx, snap)
     resample(STEPS)
 end
 
-tick = function(cx)
-    if not inScope(cx) then return finish(cx, TARGET_CHANGED) end
+tick = function(cx, here)
+    if not inScope(cx, here) then return finish(cx, TARGET_CHANGED) end
     local stage = P.stage
     if stage == "boot" then return boot(cx) end
     local snap, err = inspect(cx)
@@ -384,12 +383,7 @@ end
 local function query(value)
     if type(value) ~= "string" or utf8.len(value) == nil then return "" end
     value = string.gsub(string.gsub(value, "[%z\1-\31\127]", ""), "\194[\128-\159]", "")
-    if #value > MAX_QUERY then
-        local at = MAX_QUERY
-        while at > 0 and bit32.band(string.byte(value, at + 1), 0xC0) == 0x80 do at -= 1 end
-        value = string.sub(value, 1, at)
-    end
-    return value
+    return scope.prefix(value, MAX_QUERY)
 end
 
 -- Returns true for a sheet event; the caller publishes afterwards.
@@ -455,11 +449,11 @@ end
 
 -- A board refresh re-reads a settled sheet at most every IDLE_READ_MS, not
 -- on each poll of other agents; it never rotates a token unless what the
--- user sees changed.
-local function update(cx)
+-- user sees changed. `here` is the refresh's scope.view, if it read one.
+local function update(cx, here)
     if not P or timer then return end
-    if not inScope(cx) then return finish(cx, TARGET_CHANGED) end
-    if P.stage == "ready" and tern.now() - (P.readAt or 0) >= IDLE_READ_MS then tick(cx) end
+    if not inScope(cx, here) then return finish(cx, TARGET_CHANGED) end
+    if P.stage == "ready" and tern.now() - (P.readAt or 0) >= IDLE_READ_MS then tick(cx, here) end
 end
 
 -- Hidden with the workspace: no reads. The sheet and its lock outlive it.
@@ -467,9 +461,9 @@ local function hide()
     cancel()
 end
 
-local function resume(cx)
+local function resume(cx, here)
     if not P then return end
-    if not inScope(cx) then return finish(cx, TARGET_CHANGED) end
+    if not inScope(cx, here) then return finish(cx, TARGET_CHANGED) end
     local stage = P.stage
     if stage == "boot" then
         P.started, P.wait = tern.now(), nil
@@ -477,7 +471,7 @@ local function resume(cx)
     elseif stage == "opening" or stage == "inflight" or stage == "closing" then
         resample(STEPS)
     elseif stage == "ready" then
-        tick(cx)
+        tick(cx, here)
     end
 end
 

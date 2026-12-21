@@ -12,19 +12,20 @@ case $1 in /*) dest=$1 ;; *) dest=$PWD/$1 ;; esac
 cd "$root"
 upstream=$root/target/upstream
 mkdir -p "$upstream"
-while read -r name revision tree; do
-    dir=$upstream/$name
-    if [ ! -d "$dir" ]; then
-        git init -q "$dir"
-        git -C "$dir" remote add origin "https://github.com/stencil-hq/$name.git"
-        git -C "$dir" fetch --depth 1 origin "$revision"
-        git -C "$dir" checkout -q --detach "$revision"
-    fi
-    [ "$(git -C "$dir" rev-parse HEAD)" = "$revision" ] &&
-        [ "$(git -C "$dir" rev-parse 'HEAD^{tree}')" = "$tree" ] &&
-        [ -z "$(git -C "$dir" status --porcelain --untracked-files=normal)" ] ||
-        fail "Expected a clean pinned $name checkout at $dir. Move local work aside before rebuilding."
-done < tern/sources.lock
+# The SDK, plugin API and runtime now ship together at one revision.
+read -r name revision tree < tern/sources.lock
+[ "$name" = tern ] || fail 'Expected the Tern source pin.'
+dir=$upstream/tern
+if [ ! -d "$dir" ]; then
+    git init -q "$dir"
+    git -C "$dir" remote add origin https://github.com/stencil-hq/tern.git
+    git -C "$dir" fetch --depth 1 origin "$revision"
+    git -C "$dir" checkout -q --detach "$revision"
+fi
+[ "$(git -C "$dir" rev-parse HEAD)" = "$revision" ] &&
+    [ "$(git -C "$dir" rev-parse 'HEAD^{tree}')" = "$tree" ] &&
+    [ -z "$(git -C "$dir" status --porcelain --untracked-files=normal)" ] ||
+    fail "Expected a clean pinned Tern checkout at $dir. Move local work aside before rebuilding."
 
 # Build in an isolated source tree. Never patch the user's pinned checkout.
 # A stable path keeps Cargo's fingerprints reusable. Acquire it exclusively
@@ -43,7 +44,7 @@ tar -xf "$work/source.tar" -C "$work"
         -p tern --bin tern --no-default-features --features workplane,devtools)
 rm -rf -- "$work"
 trap - EXIT HUP INT TERM
-cargo build --locked --profile "$profile" -p cataly-host -p cataly-tern --bins
+cargo build --locked --profile "$profile" -p cataly-host -p cataly-tern --bin cataly-files --bin cataly-tern
 out=$profile
 if [ "$profile" = dev ]; then out=debug; fi
 umask 022
@@ -54,11 +55,11 @@ mkdir -p "$stage/lib" "$stage/workspace/bin" "$stage/sdk"
 cp "$upstream/tern/target/$out/tern" "$upstream/tern/LICENSE" "$upstream/tern/THIRD-PARTY-NOTICES.txt" "$stage/lib/"
 # Fail closed on skew between the runtime's plugin API and the pinned SDK.
 TERN_CONFIG_DIR="$stage/sdk" "$stage/lib/tern" plugin types "$stage/sdk"
-cmp "$stage/sdk/tern.d.luau" "$upstream/tern-sdk/plugins/tern.d.luau" || fail 'Incompatible Tern plugin SDK.'
-cp "$upstream/tern-sdk/LICENSE" "$stage/lib/TERN-SDK-LICENSE"
+cmp "$stage/sdk/tern.d.luau" "$dir/app/tern-plugins/types/tern.d.luau" || fail 'Incompatible Tern plugin SDK.'
+cp "$dir/sdk/LICENSE" "$stage/lib/TERN-SDK-LICENSE"
 cp tern/sources.lock tern/settings.json build/icon.png "$stage/lib/"
 cp tern/cataly/*.luau tern/cataly/*.css tern/cataly/plugin.toml "$stage/workspace/"
-cp "target/$out/cataly-tern" "target/$out/cataly-host" "$stage/workspace/bin/"
+cp "target/$out/cataly-tern" "target/$out/cataly-files" "$stage/workspace/bin/"
 if command -v strip >/dev/null; then strip -S "$stage/lib/tern" "$stage/workspace/bin/"*; fi
 cp tern/launch.sh "$stage/cataly"
 chmod 755 "$stage/cataly"

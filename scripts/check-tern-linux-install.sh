@@ -66,7 +66,7 @@ cd -- "$HOME"
 
 make_bundle() (
     bundle=$1 version=$2 kind=$3
-    mode=755
+    mode=755 host=cataly-host
     if [ "$kind" = legacy ]; then umask 002; mode=775; fi
     mkdir -p -- "$bundle/lib" "$bundle/sdk" "$bundle/workspace/bin"
     if [ "$kind" = legacy ]; then chmod 700 -- "$bundle"; fi
@@ -75,15 +75,17 @@ make_bundle() (
         workspace/ui.luau workspace/window.luau; do
         printf 'Fixture %s: %s\n' "$version" "$path" > "$bundle/$path"
     done
-    if [ "$kind" = current ]; then
+    if [ "$kind" != legacy ]; then
+        live=
+        if [ "$kind" = current ]; then live='inspector.luau inspector.css scope.luau'; host=cataly-files; fi
         for name in activity.luau canvas.luau chat.luau composer.luau desktop.luau \
             files.luau panels.luau picker.luau picker_session.luau picker_ui.luau \
-            projects.luau results.luau symbols.luau halo.css panels.css picker.css results.css; do
+            projects.luau results.luau symbols.luau halo.css panels.css picker.css results.css $live; do
             printf 'Fixture %s: workspace/%s\n' "$version" "$name" > "$bundle/workspace/$name"
         done
     fi
     printf 'version = "%s"\n' "$version" > "$bundle/workspace/plugin.toml"
-    for path in cataly lib/tern workspace/bin/cataly-tern workspace/bin/cataly-host; do
+    for path in cataly lib/tern workspace/bin/cataly-tern "workspace/bin/$host"; do
         cat > "$bundle/$path" <<EOF
 #!/bin/sh
 # Synthetic $path for $version; this must never be launched.
@@ -155,12 +157,20 @@ mkdir -p -- "$sources" "${cli%/*}" "$profile/sessions" "$dev_profile"
 cp -pR -- "$app" "$reference"
 cp -pR -- "$reference" "$mismatch"
 printf 'Different legacy payload with the same version\n' > "$mismatch/workspace/ui.luau"
-make_bundle "$update" 0.2.0 current
-mv -- "$update/workspace/results.luau" "$HOME/results.luau"
-if seal_bundle "$update"; then fail 'Sealing accepted a bundle without the result sheet runtime.'; fi
-[ ! -e "$update/${proof##*/}" ] && [ ! -L "$update/${proof##*/}" ] ||
-    fail 'Sealing an incomplete bundle left a manifest behind.'
-mv -- "$HOME/results.luau" "$update/workspace/results.luau"
+previous=$sources/previous
+make_bundle "$previous" 0.2.0 previous
+seal_bundle "$previous"
+make_bundle "$update" 0.3.0 current
+cp -p -- "$previous/workspace/bin/cataly-host" "$update/workspace/bin/"
+if seal_bundle "$update"; then fail 'Sealing accepted two different host executables.'; fi
+rm -- "$update/workspace/bin/cataly-host"
+for module in results.luau inspector.luau inspector.css scope.luau bin/cataly-files; do
+    mv -- "$update/workspace/$module" "$HOME/withheld"
+    if seal_bundle "$update"; then fail "Sealing accepted a bundle without $module."; fi
+    [ ! -e "$update/${proof##*/}" ] && [ ! -L "$update/${proof##*/}" ] ||
+        fail 'Sealing an incomplete bundle left a manifest behind.'
+    mv -- "$HOME/withheld" "$update/workspace/$module"
+done
 seal_bundle "$update"
 cp -pR -- "$update" "$mixed"
 cp -- "$reference/workspace/ui.luau" "$mixed/workspace/ui.luau"
@@ -196,8 +206,10 @@ expect_output 'Cataly 0.1.0 (idle)' installer --status
 )
 
 reject_unchanged 'Update bundle files do not match' --update "$mixed"
-expect_output 'Updated Cataly to 0.2.0.' installer --update "$update"
+expect_output 'Updated Cataly to 0.2.0.' installer --update "$previous"
 expect_output 'Cataly 0.2.0' installer --version
+expect_output 'Updated Cataly to 0.3.0.' installer --update "$update"
+expect_output 'Cataly 0.3.0' installer --version
 diff -r --exclude="${receipt##*/}" -- "$update" "$app"
 check_launchers
 check_kept
@@ -226,12 +238,12 @@ check_kept
 cp -pR -- "$update" "$app"
 expect_output 'Registered Cataly:' installer
 check_launchers
-expect_output 'Cataly 0.2.0 (idle)' installer --status
-expect_output 'Cataly 0.2.0' isolated /bin/sh "$wrapper" --version
+expect_output 'Cataly 0.3.0 (idle)' installer --status
+expect_output 'Cataly 0.3.0' isolated /bin/sh "$wrapper" --version
 mv -- "$app/workspace/results.luau" "$HOME/results.luau"
 reject_unchanged 'Installed bundle files differ' --uninstall
 mv -- "$HOME/results.luau" "$app/workspace/results.luau"
-expect_output 'Cataly 0.2.0' installer --version
+expect_output 'Cataly 0.3.0' installer --version
 check_kept
 [ ! -e "$HOME/unexpected-launch" ] || fail 'A bundle executable was invoked.'
 [ -z "$(find "$HOME" -name '.cataly.*' -print)" ] || fail 'Installation left staging files behind.'

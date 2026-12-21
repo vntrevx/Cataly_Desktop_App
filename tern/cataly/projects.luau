@@ -7,6 +7,7 @@
 -- for the current session plus the folders of its open local panes; nothing
 -- is saved.
 local chat = require("./chat")
+local scope = require("./scope")
 
 local mac = tern.runtime.os == "macos"
 local MAX_PATH = 4096
@@ -59,27 +60,14 @@ local function stop()
 end
 
 -- The shown board, still the current local session, with no file review,
--- paused updates, settings sheet or chat lock in the way.
-local function live(cx, session)
+-- paused updates, settings sheet or chat lock in the way. `here` is a
+-- scope.view read in the same handler; without it Tern is read now.
+local function live(cx, session, here)
     local b = P.board
     if not b or not b.localHost or b.reviewing or b.paused or b.picker or chat.locked() then return false end
     if session and b.session ~= session then return false end
-    local current, host = cx.sessions:current(), cx.hosts:current()
-    return host.kind == "local" and current.host == host.id and current.id == b.session
-end
-
--- Local, tabbed panes of the current session, by pane id.
-local function localPanes(cx)
-    local current, host = cx.sessions:current(), cx.hosts:current()
-    local here, tabs, out = {}, {}, {}
-    for _, id in ipairs(host.panes) do here[id] = true end
-    for _, tab in ipairs(cx.session:tabs()) do
-        if tab.session == current.id then tabs[tab.id] = true end
-    end
-    for _, p in ipairs(cx.session:panes()) do
-        if here[p.pane] and p.tab and tabs[p.tab] and not p.parked then out[#out + 1] = p end
-    end
-    return out
+    if here then return here.localHost and here.session == b.session end
+    return scope.session(cx) == b.session
 end
 
 local function remember(path)
@@ -109,24 +97,26 @@ local function activated(pane, cwd, session)
 end
 
 -- Whether the open job's pane reports its folder: true when settled
--- (activated or failed), false to keep waiting.
-local function settle(cx)
+-- (activated or failed), false to keep waiting. `here` is the refresh's
+-- scope.view; a timer or a tab just opened or focused reads Tern again.
+local function settle(cx, here)
     local job = P.job
-    if not live(cx, job.session) then
+    here = here or scope.view(cx)
+    if not live(cx, job.session, here) then
         stop()
         P.error = SCOPE
         return true
     end
     local found
-    for _, p in localPanes(cx) do
-        if p.pane == job.pane then found = p; break end
+    for _, p in here.panes do
+        if p.pane == job.pane and here.tabbed[p.pane] then found = p; break end
     end
     if not found then
         stop()
         P.error = GONE
         return true
     end
-    if cx.session:focused() ~= job.pane then
+    if here.focused ~= job.pane then
         if job.tries < FOCUS_TRIES then return false end
         stop()
         P.error = SCOPE
@@ -157,11 +147,12 @@ end
 -- Focus a local pane already in one of the wanted folders (the focused one
 -- first), else open one plain shell tab in the checked folder.
 local function activate(cx, path, typed, session)
-    if not live(cx, session) then P.error = SCOPE; return end
+    local here = scope.view(cx)
+    if not live(cx, session, here) then P.error = SCOPE; return end
     local want = { [path] = true, [typed] = true }
-    local focused, match = cx.session:focused(), nil
-    for _, p in localPanes(cx) do
-        if (p.kind == "terminal" or p.kind == "agent") and want[str(p.cwd) or ""] then
+    local focused, match = here.focused, nil
+    for _, p in here.panes do
+        if here.tabbed[p.pane] and (p.kind == "terminal" or p.kind == "agent") and want[str(p.cwd) or ""] then
             if p.pane == focused then match = p; break end
             match = match or p
         end
@@ -242,8 +233,9 @@ end
 
 -- On every fresh snapshot, before the chat's update: a tab waiting for its
 -- folder may settle here, and the recent list is rebuilt from memory and
--- the open local panes, most recent first.
-local function update(cx, board)
+-- the open local panes, most recent first. `here` is the scope.view the
+-- snapshot was read from: no second read of the session's panes.
+local function update(cx, board, here)
     P.board = board
     if not board.localHost then
         if P.job then stop(); P.error = SCOPE end
@@ -254,7 +246,7 @@ local function update(cx, board)
         stop()
         P.session, P.recent, P.error = board.session, {}, nil
     end
-    if P.job and P.job.kind == "open" then settle(cx) end
+    if P.job and P.job.kind == "open" then settle(cx, here) end
     local items, seen = {}, {}
     local function add(path)
         if path and not seen[path] and #items < MAX_RECENT then
@@ -263,12 +255,13 @@ local function update(cx, board)
         end
     end
     for _, path in P.recent do add(path) end
-    local focused = cx.session:focused()
-    local panes = localPanes(cx)
+    local panes, tabbed = here.panes, here.tabbed
     for _, p in panes do
-        if p.pane == focused then add(normalize(p.cwd)) end
+        if p.pane == here.focused then add(normalize(p.cwd)) end
     end
-    for _, p in panes do add(normalize(p.cwd)) end
+    for _, p in panes do
+        if tabbed[p.pane] then add(normalize(p.cwd)) end
+    end
     board.projects = view(items)
 end
 

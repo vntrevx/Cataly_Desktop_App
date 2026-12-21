@@ -5,10 +5,11 @@ local el = kit.el
 local view = kit.view()
 local symbols = require('symbols')
 local map = require('canvas')
-local picker = require('picker_ui')
-local panels = require('panels')
 local results = require('results')
 local drafts = require('composer')
+-- Tern's initialization deadline includes module compilation. Load secondary
+-- views when first shown, outside the home screen's startup budget.
+local picker, panels, inspector
 local graph = map.new()
 local icon = symbols.icon
 local pages = { { 'home', '홈' }, { 'chat', '대화' }, { 'graph', '작업' }, { 'machine', '컴퓨터' } }
@@ -18,12 +19,16 @@ local opening, sending, focusEditor, editor
 local pickerRequest, olderRequest
 local editorRevision = 0
 local fileEmbed, resultEmbed, transcript, transcriptCache
+-- `pin` is the inspected card's identity only, never its node or reply. The
+-- keys are what the last render declared, so events never match a stale path.
+local pin, mapKey, sheetTrack, inspectorKey
+local inspectorFocus = false
 local dialog, reviewSelection, reviewFocus, uiNotice
 local seenAttachment, attachmentAck, seenClose, seenExcerpt
 local reportedDirty = false
 local byKey = {}
 local render, showPanel, closePanel, requestExit, switchPicker
-local resultControls
+local resultControls, inspectorControls
 
 local function label(parent, key, class, text)
     return el(parent, key, 'span', { class = class, text = text })
@@ -73,12 +78,45 @@ local function isCurrent(node)
     return node and byKey[node.key] == node
 end
 
+-- The pinned card, only while the same session, root and node hold it.
+local function inspected()
+    local n = pin and byKey[pin.key]
+    if n and pin.session == data.session and pin.root == data.root and results.sameNode(pin, n) then return n end
+end
+
+-- The card the board marks: a pinned one that is gone marks none, so a reused
+-- key never looks like the inspected owner.
+local function highlight()
+    if pin and page == 3 then
+        local n = inspected()
+        return n and n.key
+    end
+    return selected
+end
+
+local function identify(n)
+    return {key = n.key, id = n.id, kind = n.kind, source = n.source, pane = n.pane,
+        session = data.session, root = data.root}
+end
+
+-- Focus leaves the inspector only when it was inside it.
+local function within(target)
+    return inspectorKey ~= nil and target ~= nil and target:sub(1, #inspectorKey) == inspectorKey
+end
+
+local function release(ui, target)
+    if within(target) then ui.focus('app') end
+    pin, inspectorFocus = nil, false
+end
+
 local function leaveReview(ui)
     ui.send('review', 'leave', '')
 end
 
 local function leavePage(ui, nextPage)
     ui.focus('app')
+    inspectorFocus = false
+    if page == 3 and nextPage ~= 3 then results.observe(false) end
     if page == 2 and nextPage ~= 2 then ui.send('chat', 'hide', '') end
     if page == 5 and nextPage ~= 5 then ui.send('workspace', 'result', '') end
     page, uiNotice = nextPage, nil
@@ -98,6 +136,17 @@ local function choose(ui, node)
     selected, follow = node.key, false
     ui.send(node.key, 'result', '')
     render(ui)
+end
+
+-- On the board a card opens in place: pinning reads nothing and pauses follow.
+local function inspect(ui, node)
+    if page ~= 3 or data.reviewing then choose(ui, node); return end
+    if not isCurrent(node) or blocked() then return end
+    pin = identify(node)
+    selected, follow = node.key, false
+    graph.reveal(node.key)
+    render(ui)
+    if sheetTrack then ui.scroll_into_view(kit.key(sheetTrack, node.key), 'nearest') end
 end
 
 local function openChat(ui, op, node, content, neutralized)
@@ -137,6 +186,7 @@ local function navigate(ui, nextPage)
     if blocked() then return end
     if nextPage == 2 then openChat(ui, 'show'); return end
     leavePage(ui, nextPage)
+    if nextPage == 3 and pin then selected = pin.key end
     if nextPage == 3 and follow then graph.readable(selected) end
     if data.reviewing and nextPage ~= 4 then leaveReview(ui) end
     render(ui)
@@ -173,11 +223,16 @@ local function reading(ui, op, value)
     ui.focus('app')
     ui.send('review', op, value or '')
 end
-local function focusBoard(ui)
+local function focusBoard(ui, target)
+    release(ui, target)
     follow = true
     if data.focus then selected = data.focus end
     graph.aim(selected)
     render(ui)
+end
+
+local function pageName(n)
+    return if n.kind == 'agent' then n.title else n.name
 end
 
 local function rail(parent)
@@ -194,12 +249,13 @@ local function rail(parent)
     end
     local list = el(side, 'recent', 'section', { class = 'recents' })
     label(list, 'title', 'section-label', '작업 페이지')
+    local mark = highlight()
     for _, n in data.nodes do
-        local class = 'recent' .. (if n.key == selected and page ~= 1 then ' chosen' else '') .. (if n.owner then ' child' else '')
+        local class = 'recent' .. (if n.key == mark and page ~= 1 then ' chosen' else '') .. (if n.owner then ' child' else '')
         local row = el(list, n.key, 'button', { class = class, title = n.title, motion = { flip = 210 },
-            on = { click = function(ui) choose(ui, n) end } })
+            on = { click = function(ui) inspect(ui, n) end } })
         el(row, 'dot', 'span', { class = 'dot ' .. (if n.stale then 'idle' else n.state) })
-        label(row, 'text', 'grow ellipsis', if n.kind == 'agent' then n.title else n.name)
+        label(row, 'text', 'grow ellipsis', pageName(n))
         local badge = results.badge(n)
         if badge then label(row, 'badge', 'small result-tag', badge) end
     end
@@ -393,11 +449,15 @@ end
 
 -- Keep captions in Tern's text layout engine. Canvas drawing runs do not
 -- share glyph advances between the Korean and Latin fallback faces.
-local function caption(parent, node)
+local function caption(parent, node, inspecting)
     local x, y, zoom = graph.position(node.key)
     local compact = zoom < .57
+    local class = if compact then 'caption miniature' else 'caption'
+    if node.key == inspecting then class ..= ' selected' end
+    local cue = results.cue(node)
+    if cue then class ..= ' ' .. cue end
     local card = el(parent, node.key, 'div', {
-        class = if compact then 'caption miniature' else 'caption',
+        class = class,
         ['--x'] = string.format('%.2fpx', x), ['--y'] = string.format('%.2fpx', y),
         ['--zoom'] = string.format('%.4f', zoom),
     })
@@ -412,9 +472,8 @@ local function caption(parent, node)
     end
 end
 
-local function whiteboard(parent)
-    if #data.nodes == 0 then empty(parent, '보드에 표시할 작업이 없어요'); return end
-    local space = el(parent, 'board', 'div', {class = 'board'})
+local function board(parent, mark, inspecting)
+    local space = el(parent, 'board', 'div', {class = 'board' .. graph.shape()})
     local function pointer(ui, ev)
         if graph.pointer(ev) then
             follow = false
@@ -422,13 +481,13 @@ local function whiteboard(parent)
         end
     end
     local plane = el(space, 'plane', 'div', {class = 'plane'})
-    el(plane, 'map', 'div', {
-        class = 'map', canvas = graph.drawing(selected, hovered), ['aria-label'] = '작업 관계도',
+    mapKey = el(plane, 'map', 'div', {
+        class = 'map', canvas = graph.drawing(mark, hovered), ['aria-label'] = '작업 관계도',
         on = { pointerdown = pointer, pointermove = pointer, pointerup = pointer,
             pointercancel = pointer, wheel = pointer },
-    })
+    }).key
     local captions = el(plane, 'captions', 'div', {class = 'captions', ['aria-hidden'] = 'true'})
-    for _, n in data.nodes do caption(captions, n) end
+    for _, n in data.nodes do caption(captions, n, inspecting) end
     local cap = el(space, 'cap', 'div', {class = 'board-cap'})
     local mode = if follow then '활동 따라가는 중' else '활동 따라가기'
     button(cap, 'follow', if follow then 'flat on' else 'flat', mode, 'target', function(ui)
@@ -446,11 +505,26 @@ local function whiteboard(parent)
     button(tools, 'more', 'icon', '확대', 'plus', function(ui) scale(ui, 1.25) end)
     button(tools, 'fit', 'icon', '한눈에 보기', 'fit', function(ui) graph.fit(); render(ui) end)
     local track = el(space, 'sheets', 'nav', {class = 'sheets', ['aria-label'] = '작업 페이지'})
+    sheetTrack = track
     for _, n in data.nodes do
-        local cls = if selected == n.key then 'sheet chosen' else 'sheet'
-        button(track, n.key, cls, n.name, n.kind, function(ui) choose(ui, n) end)
+        local cls = if n.key == inspecting then 'sheet chosen selected' elseif n.key == mark then 'sheet chosen' else 'sheet'
+        button(track, n.key, cls, pageName(n), n.kind, function(ui) inspect(ui, n) end)
     end
     if data.truncated then label(space, 'partial', 'small partial', '일부 기록만 표시 중') end
+end
+
+-- The board stays mounted while a card is pinned; the inspector is its sibling.
+local function whiteboard(parent)
+    if #data.nodes == 0 and not pin then empty(parent, '보드에 표시할 작업이 없어요'); return end
+    local live = el(parent, 'live', 'div', {class = if pin then 'live-board inspecting' else 'live-board'})
+    local current = pin and inspected()
+    if #data.nodes == 0 then empty(live, '보드에 표시할 작업이 없어요')
+    else board(live, highlight(), current and current.key) end
+    if pin then
+        inspector = inspector or require('inspector')
+        inspector.render(live, current, inspectorControls)
+        inspectorKey = kit.key(live, 'inspector')
+    end
 end
 
 local phases = {
@@ -899,9 +973,14 @@ local function step(ui, delta)
     local nextRow = data.nodes[math.clamp(pos + delta, 1, math.max(1, #data.nodes))]
     if not nextRow then return end
     selected, follow = nextRow.key, false
-    graph.aim(selected)
+    if pin then
+        pin = identify(nextRow)
+        graph.reveal(selected)
+    else
+        graph.aim(selected)
+    end
     render(ui)
-    ui.scroll_into_view('app/main/board/sheets/' .. selected, 'nearest')
+    if sheetTrack then ui.scroll_into_view(kit.key(sheetTrack, selected), 'nearest') end
 end
 local function clearDialog(ui)
     if not dialog then return true end
@@ -990,11 +1069,38 @@ resultControls = {
     render = function(ui) render(ui) end, copy = copy, feedback = resultFeedback,
     embed = function(key) resultEmbed = key end,
 }
+-- Read-only: target actions exist only for the node the pin still holds.
+inspectorControls = {
+    label = label, button = button, icon = icon, status = status, badge = results.badge, notice = results.notice,
+    close = function(ui)
+        if not pin then return end
+        release(ui, inspectorKey)
+        render(ui)
+    end,
+    details = function(ui)
+        local n = inspected()
+        if n then choose(ui, n) end
+    end,
+    origin = function(parent, n)
+        if n and n == inspected() then results.origin(parent, n, resultControls) end
+    end,
+    current = function(n) return n ~= nil and n == inspected() and results.current(n) end,
+}
 local dialogControls = {
     label = label, button = button, icon = icon, render = function(ui) render(ui) end, close = closePanel,
     choose = choose, openChat = openChat, navigate = navigate, copy = copy, theme = toggleTheme,
     show = showPanel, jump = jump, switchPicker = switchPicker, leaveReview = leaveReview,
 }
+
+-- Arrow keys step the board only while focus is outside the inspector, so its
+-- own scrolling region keeps them.
+local function trackFocus(ui, ev)
+    local inside = within(ev.target)
+    if inside ~= inspectorFocus then
+        inspectorFocus = inside
+        render(ui)
+    end
+end
 
 local function shortcut(ui, ev)
     local action = ev.value
@@ -1011,6 +1117,7 @@ local function shortcut(ui, ev)
     if action == 'back' then
         if page == 2 then navigate(ui, 1)
         elseif page == 5 then navigate(ui, previous)
+        elseif page == 3 and pin then release(ui, ev.target); render(ui)
         elseif reviewSelection then reviewSelection = nil; ui.focus('app'); render(ui)
         elseif data.reviewing then reading(ui, 'leave')
         else requestExit(ui) end
@@ -1020,20 +1127,24 @@ local function shortcut(ui, ev)
     elseif action == 'prev' then step(ui, -1)
     elseif action == 'board' then navigate(ui, 3)
     elseif action == 'side' then sidebar = not sidebar; render(ui)
-    elseif action == 'focus' then focusBoard(ui)
+    elseif action == 'focus' then focusBoard(ui, ev.target)
     elseif action == 'fit' then graph.fit(); render(ui) end
 end
 
 render = function(ui)
     local priorFile, priorResult, modalFocus = fileEmbed, resultEmbed, nil
     fileEmbed, resultEmbed, editor, transcript = nil, nil, nil, nil
+    mapKey, sheetTrack, inspectorKey = nil, nil, nil
     view.render(ui, '', nil, function(root)
         local keys = {escape = 'back', ['ctrl+b'] = 'side', ['cmd+b'] = 'side', ['ctrl+3'] = 'board', ['cmd+3'] = 'board',
             ['ctrl+k'] = 'search', ['cmd+k'] = 'search'}
         if data.shortcut then keys[if data.shortcut == '⌘⌥Y' then 'cmd+alt+y' else 'alt+shift+y'] = 'exit' end
-        if page == 3 then keys.down = 'next'; keys.up = 'prev'; keys.f = 'focus'; keys['0'] = 'fit' end
+        if page == 3 then
+            if not (pin and inspectorFocus) then keys.down = 'next'; keys.up = 'prev' end
+            keys.f = 'focus'; keys['0'] = 'fit'
+        end
         local app = el(root, 'app', 'div', {class = if sidebar then 'halo' else 'halo collapsed',
-            tabindex = '0', keys = keys, on = {shortcut = shortcut}, ['aria-label'] = 'Cataly'})
+            tabindex = '0', keys = keys, on = {shortcut = shortcut, focusin = trackFocus}, ['aria-label'] = 'Cataly'})
         if sidebar then rail(app) end
         local main = el(app, 'main', 'div', {class = 'main'})
         header(main)
@@ -1054,8 +1165,10 @@ render = function(ui)
             composer(main, node)
         end
         if data.picker then
+            picker = picker or require('picker_ui')
             modalFocus = picker.render(app, ui, data.picker, panelControls)
         elseif dialog then
+            panels = panels or require('panels')
             dialog.blocked = (dialog.cancelling or blocked()) and true or false
             local c = data.chat
             dialog.chatLocked = not data.root or (page == 2 and (not c or not canSend(c)))
@@ -1145,7 +1258,7 @@ local function update(ui, model)
     local c = model.chat
     if model.picker then pickerRequest = nil
     elseif oldPicker or (pickerRequest and (not c or c.error or model.notice)) then
-        picker.reset()
+        if picker then picker.reset() end
         pickerRequest, focusEditor = nil, page == 2
     end
     if sending then
@@ -1162,7 +1275,7 @@ local function update(ui, model)
         end
     end
     if activated then
-        dialog, selected, opening, uiNotice = nil, nil, nil, nil
+        dialog, selected, opening, uiNotice, pin = nil, nil, nil, nil, nil
         page, focusEditor, follow = 2, true, false
     elseif dialog and dialog.cancelling then
         if not model.projects or not model.projects.busy then dialog = nil end
@@ -1196,7 +1309,8 @@ local function update(ui, model)
         end
     elseif reviewSelection and not reviewIsCurrent(reviewSelection) then reviewSelection = nil end
 
-    graph.sync(model.nodes)
+    local anchor = if pin then (inspected() and pin.key) elseif follow then nil else selected
+    graph.sync(model.nodes, pin ~= nil, anchor)
     if follow and model.focus ~= selected then
         selected = model.focus
         if page == 3 then graph.aim(selected) end
@@ -1218,6 +1332,7 @@ local function update(ui, model)
             olderRequest = nil
         end
     end
+    results.observe(page == 3)
     render(ui)
     if prepended and transcript and sameChat(c) and c.token == older.token and c.draftKey == older.key then
         local key = kit.key(transcript, older.first)
@@ -1245,10 +1360,10 @@ return {
             attachmentAck = nil
             ui.send(ack.token, 'attachments-seen', tostring(ack.id))
         end
-        if ev.ev == 'hit' and ev.key == 'app/main/board/plane/map' and graph.accept(ev.value) then
-            choose(ui, byKey[ev.value])
+        if ev.ev == 'hit' and ev.key == mapKey and graph.accept(ev.value) then
+            inspect(ui, byKey[ev.value])
         elseif ev.ev == 'hover' then
-            if page == 3 and ev.key == 'app/main/board/plane/map' and ev.value ~= hovered then
+            if page == 3 and ev.key == mapKey and ev.value ~= hovered then
                 hovered = ev.value
                 render(ui)
             end

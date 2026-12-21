@@ -1,6 +1,6 @@
 -- Read-only Files client for one window overlay. All file access goes through the
 -- packaged <plugin>/bin/cataly-tern helper, which talks to its sibling
--- cataly-host (HostLaunch::Files). The project root travels over stdin, never argv.
+-- cataly-files (HostLaunch::Files). The project root travels over stdin, never argv.
 -- One request at a time; each answer is one native-decoded JSON state line.
 
 local MAX_PATH = 4096
@@ -10,10 +10,6 @@ local DISCONNECTED = "파일 호스트 연결이 끊겼습니다 · 다시 열�
 local BUSY = "이전 요청을 처리하는 중입니다"
 local BAD_REQUEST = "지원하지 않는 요청입니다"
 local BAD_PATH = "열 수 없는 경로입니다"
-local NO_MORE = "더 볼 항목이 없습니다"
-local NO_PAGE = "넘길 페이지가 없습니다"
-local PINNED = "이미 고정한 파일이 있습니다 · 먼저 해제해 주세요"
-local NO_PIN = "고정한 파일이 없습니다"
 
 -- Ops without an argument are sent as a bare JSON string.
 local BARE = { more = true, next = true, prev = true, compare = true, release = true }
@@ -71,27 +67,7 @@ function Client:_exit()
 	self.child = nil
 end
 
--- Refusal for a request the current state cannot take, or nil.
-function Client:_refusal(op)
-	local snap = self.snap
-	local view = snap.view
-	if op == "more" then
-		return not snap.more and NO_MORE or nil
-	elseif op == "next" then
-		local turnable = view and not view.diff and view.offset + #view.text < view.total
-		return not turnable and NO_PAGE or nil
-	elseif op == "prev" then
-		local turnable = view and not view.diff and view.offset > 0
-		return not turnable and NO_PAGE or nil
-	elseif op == "pin" then
-		return snap.pin ~= nil and PINNED or nil
-	elseif op == "compare" or op == "release" then
-		return snap.pin == nil and NO_PIN or nil
-	end
-	return nil
-end
-
--- Returns true once sent, or false and a Korean reason without changing state.
+-- Returns true once sent; operation refusals arrive in the next state.
 function Client:request(op, value)
 	if self.closed then
 		return false, CLOSED
@@ -112,10 +88,6 @@ function Client:request(op, value)
 		line = tern.json.encode({ [op] = value }) .. "\n"
 	else
 		return false, BAD_REQUEST
-	end
-	local refusal = self:_refusal(op)
-	if refusal then
-		return false, refusal
 	end
 	if not pcall(self.child.write, self.child, line) then
 		self:_lose()

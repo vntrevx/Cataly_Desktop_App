@@ -1,15 +1,19 @@
-//! Resumable directory pages. A project holds at most one stream: a single
-//! pinned directory descriptor read forward once, never rescanned per page.
-//! Each page is bounded like a legacy listing and sorted only within itself.
+//! Directory listings over one bounded scan of a pinned directory descriptor.
+//! A legacy listing is a single scan that holds no descriptor afterwards. A
+//! project holds at most one resumable stream: that descriptor read forward
+//! once, never rescanned per page. Each page is bounded like a legacy listing
+//! and sorted only within itself.
 
 use super::{MAX_ENTRIES, MAX_NAME_BYTES, MAX_SCAN, Project, check_rel, fault, kind, unchanged};
+#[cfg(target_os = "macos")]
+use super::{changed_unless_unsupported, darwin::require_materialized};
 use cataly_protocol::{Entry, Fault, Reply};
 #[cfg(target_os = "linux")]
 use rustix::fs::OFlags;
 use rustix::fs::{self, AtFlags, Dir, DirEntry, FileType, Stat};
 use std::os::fd::OwnedFd;
 
-pub(super) enum Row<'a> {
+enum Row<'a> {
     /// `.` and `..`.
     Hidden,
     /// An unsupported name, link, or special file.
@@ -17,8 +21,8 @@ pub(super) enum Row<'a> {
     Entry(&'a str, bool),
 }
 
-/// Classifies one raw row of `reader`; shared by legacy listings and pages.
-pub(super) fn classify<'a>(reader: &Dir, e: &'a DirEntry) -> Result<Row<'a>, Fault> {
+/// Classifies one raw row of `reader`.
+fn classify<'a>(reader: &Dir, e: &'a DirEntry) -> Result<Row<'a>, Fault> {
     let raw = e.file_name();
     if matches!(raw.to_bytes(), b"." | b"..") {
         return Ok(Row::Hidden);
@@ -40,7 +44,7 @@ pub(super) fn classify<'a>(reader: &Dir, e: &'a DirEntry) -> Result<Row<'a>, Fau
     })
 }
 
-pub(super) fn sort(entries: &mut [Entry]) {
+fn sort(entries: &mut [Entry]) {
     // Names are unique within one directory.
     entries.sort_unstable_by(|a, b| {
         b.directory
@@ -49,13 +53,25 @@ pub(super) fn sort(entries: &mut [Entry]) {
     });
 }
 
+/// What a scan does with the rows its bounds leave out.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Bound {
+    /// A legacy listing ends here. It reads one row past a full listing to
+    /// tell a complete directory from a truncated one, drops the row over the
+    /// name budget, and reports an unreadable row as truncation.
+    Final,
+    /// A resumable page stops at its bounds without reading on, parks the row
+    /// over the name budget for the next page, and fails on an unreadable row.
+    Resumable,
+}
+
 /// Built on the stack for each new scan; boxed and parked in the project only
-/// when the stream continues, then reused in place by every later page.
+/// when a page stream continues, then reused in place by every later page.
 pub(super) struct Listing {
     reader: Dir,
     /// Set only when parked: a one-page scan never copies its path.
     dir: String,
-    /// Directory metadata when the stream started; every page rechecks it.
+    /// Directory metadata when the scan started; every recheck compares it.
     version: Stat,
     cursor: u64,
     /// Sticky: once a row was skipped, every later page reports it.
@@ -65,8 +81,8 @@ pub(super) struct Listing {
 }
 
 impl Listing {
-    /// Fills one page; returns whether the stream may continue.
-    fn fill(&mut self, entries: &mut Vec<Entry>) -> Result<bool, Fault> {
+    /// Fills one page; returns whether rows may remain unread or unreturned.
+    fn fill(&mut self, entries: &mut Vec<Entry>, bound: Bound) -> Result<bool, Fault> {
         let mut remaining = MAX_NAME_BYTES;
         if let Some(entry) = self.pending.take() {
             remaining -= entry.name.len();
@@ -74,28 +90,40 @@ impl Listing {
         }
         let mut scanned = 0;
         loop {
-            if entries.len() == MAX_ENTRIES || scanned == MAX_SCAN {
+            let full = entries.len() == MAX_ENTRIES || scanned == MAX_SCAN;
+            if full && bound == Bound::Resumable {
                 return Ok(true);
             }
             let Some(item) = self.reader.read() else {
                 return Ok(false);
             };
+            if full {
+                return Ok(true);
+            }
             scanned += 1;
-            let e = item.map_err(fault)?;
+            let e = match item {
+                Ok(e) => e,
+                Err(e) if bound == Bound::Resumable => return Err(fault(e)),
+                Err(_) => return Ok(true),
+            };
             match classify(&self.reader, &e)? {
                 Row::Hidden => {}
                 Row::Unsupported => self.skipped = true,
                 Row::Entry(name, directory) => {
-                    let entry = Entry {
-                        name: name.to_owned(),
-                        directory,
-                    };
                     if name.len() > remaining {
-                        self.pending = Some(entry);
+                        if bound == Bound::Resumable {
+                            self.pending = Some(Entry {
+                                name: name.to_owned(),
+                                directory,
+                            });
+                        }
                         return Ok(true);
                     }
                     remaining -= name.len();
-                    entries.push(entry);
+                    entries.push(Entry {
+                        name: name.to_owned(),
+                        directory,
+                    });
                 }
             }
         }
@@ -107,6 +135,21 @@ fn target(dir: &str) -> &str {
 }
 
 impl Project {
+    /// One sorted listing of `dir`, checked like a page and released before
+    /// replying. `partial` covers skipped and unreadable rows and truncation.
+    pub(crate) fn list(&mut self, dir: &str) -> Result<Reply, Fault> {
+        self.selected = None;
+        self.listing = None;
+        let mut listing = self.start(dir)?;
+        let (entries, truncated) = self.page(&mut listing, dir, Bound::Final)?;
+        Ok(Reply::Listing {
+            root: self.root.clone(),
+            dir: dir.to_owned(),
+            entries,
+            partial: truncated || listing.skipped,
+        })
+    }
+
     /// Starts (`cursor: None`) or continues the project's directory stream.
     /// A mismatched cursor or directory leaves the current stream intact.
     pub(crate) fn directory_page(
@@ -118,7 +161,7 @@ impl Project {
         let Some(cursor) = cursor else {
             self.listing = None;
             let mut listing = self.start(&dir)?;
-            let (entries, more) = self.page(&mut listing, &dir)?;
+            let (entries, more) = self.page(&mut listing, &dir, Bound::Resumable)?;
             let skipped = listing.skipped;
             if more {
                 listing.dir.clone_from(&dir);
@@ -132,7 +175,7 @@ impl Project {
             .take_if(|l| l.cursor == cursor && l.dir == dir)
             .ok_or(Fault::Changed)?;
         self.check_listing(&listing, &dir)?;
-        let (entries, more) = self.page(&mut listing, &dir)?;
+        let (entries, more) = self.page(&mut listing, &dir, Bound::Resumable)?;
         let skipped = listing.skipped;
         if more {
             listing.cursor = id;
@@ -142,10 +185,22 @@ impl Project {
     }
 
     /// Reads one page, then rechecks the directory and root.
-    fn page(&self, listing: &mut Listing, dir: &str) -> Result<(Vec<Entry>, bool), Fault> {
+    fn page(
+        &self,
+        listing: &mut Listing,
+        dir: &str,
+        bound: Bound,
+    ) -> Result<(Vec<Entry>, bool), Fault> {
         let mut entries = Vec::new();
-        let more = listing.fill(&mut entries)?;
+        let more = listing.fill(&mut entries, bound)?;
+        #[cfg(target_os = "linux")]
         self.check_listing(listing, dir)?;
+        #[cfg(target_os = "macos")]
+        if bound == Bound::Final {
+            self.check_final(listing, dir)?;
+        } else {
+            self.check_listing(listing, dir)?;
+        }
         sort(&mut entries);
         Ok((entries, more))
     }
@@ -180,6 +235,8 @@ impl Project {
         #[cfg(target_os = "macos")]
         let dfd = self.directory(target(dir))?;
         let version = fs::fstat(&dfd).map_err(fault)?;
+        #[cfg(target_os = "macos")]
+        require_materialized(&version).map_err(fault)?;
         Ok(Listing {
             reader: Dir::new(dfd).map_err(fault)?,
             dir: String::new(),
@@ -201,7 +258,7 @@ impl Project {
     }
 
     /// The root path still names the pinned root, the directory path still
-    /// names the streamed directory, and neither descriptor saw a change.
+    /// names the scanned directory, and neither descriptor saw a change.
     fn check_listing(&self, listing: &Listing, dir: &str) -> Result<(), Fault> {
         self.verify()?;
         let fresh = self.reopen(dir).map_err(|_| Fault::Changed)?;
@@ -212,5 +269,18 @@ impl Project {
             return Err(Fault::Changed);
         }
         Ok(())
+    }
+
+    /// Darwin legacy listings keep their own recheck: a dataless or
+    /// unsupported directory stays `Unsupported`, and the root is checked last.
+    #[cfg(target_os = "macos")]
+    fn check_final(&self, listing: &Listing, dir: &str) -> Result<(), Fault> {
+        let current = self.reopen(dir).map_err(changed_unless_unsupported)?;
+        let st = fs::fstat(&current).map_err(fault)?;
+        require_materialized(&st).map_err(fault)?;
+        if !unchanged(&listing.version, &st) {
+            return Err(Fault::Changed);
+        }
+        self.verify()
     }
 }

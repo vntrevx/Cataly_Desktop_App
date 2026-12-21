@@ -14,13 +14,10 @@ use std::net::{Ipv4Addr, Ipv6Addr, TcpListener, TcpStream, UdpSocket};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use super::sessions::CONFINED;
+use super::{TEMP_ROOT as TEMP, sessions::CONFINED};
 
 pub(super) const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
 const PROFILE: &str = include_str!("darwin.sb");
-// getcwd and Seatbelt both report the resolved temporary directory.
-const TEMP: &str = "/private/tmp";
-const PREFIX: &[u8] = b"cataly-probe-";
 const LAUNCHER: &str = "diagnostic-exec";
 // Inert for the host and for a test harness if fork were ever permitted.
 const FORK_PROBE: &str = "--help";
@@ -370,13 +367,7 @@ pub(super) fn host() -> io::Result<PathBuf> {
 }
 
 fn private_home(home: &Path) -> io::Result<()> {
-    let named = home
-        .file_name()
-        .is_some_and(|name| name.as_encoded_bytes().starts_with(PREFIX));
-    if !named
-        || home.parent() != Some(Path::new(TEMP))
-        || normal(home).as_os_str() != home.as_os_str()
-    {
+    if !super::temporary_home(home) || normal(home).as_os_str() != home.as_os_str() {
         return Err(ErrorKind::PermissionDenied.into());
     }
     let meta = home.symlink_metadata()?;
@@ -391,8 +382,7 @@ fn private_home(home: &Path) -> io::Result<()> {
 
 // Darwin lists the calling process's descriptor table under devfs /dev/fd.
 fn extra_fds() -> io::Result<Vec<i32>> {
-    use rustix::fs::{Dir, Mode, OFlags, fstatfs, open};
-    use std::os::fd::AsRawFd;
+    use rustix::fs::{Mode, OFlags, fstatfs, open};
 
     let fd = open(
         "/dev/fd",
@@ -403,23 +393,11 @@ fn extra_fds() -> io::Result<Vec<i32>> {
     if !kind.starts_with(b"devfs\0") && !kind.starts_with(b"fdesc\0") {
         return Err(Error::other("descriptor table unavailable"));
     }
-    let mut dir = Dir::new(fd)?;
-    let own = dir.fd()?.as_raw_fd();
     let mut extra = Vec::new();
-    while let Some(entry) = dir.read() {
-        let entry = entry?;
-        let name = entry.file_name().to_bytes();
-        if name == b"." || name == b".." {
-            continue;
-        }
-        let n: i32 = std::str::from_utf8(name)
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .ok_or_else(|| Error::new(ErrorKind::InvalidData, "unexpected fd table entry"))?;
-        if n > 2 && n != own {
-            extra.push(n);
-        }
-    }
+    super::supervise::visit_extra_fds(fd, |n| {
+        extra.push(n);
+        Ok(())
+    })?;
     Ok(extra)
 }
 

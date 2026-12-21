@@ -353,6 +353,20 @@ const TEMP_ROOT: &str = if cfg!(target_os = "macos") {
 };
 
 #[cfg(any(target_os = "linux", feature = "macos-probe"))]
+const HOME_PREFIX: &str = "cataly-probe-";
+
+#[cfg(any(target_os = "linux", feature = "macos-probe"))]
+fn worker_name(home: &Path) -> bool {
+    home.file_name()
+        .is_some_and(|s| s.as_encoded_bytes().starts_with(HOME_PREFIX.as_bytes()))
+}
+
+#[cfg(any(target_os = "linux", feature = "macos-probe"))]
+fn temporary_home(home: &Path) -> bool {
+    home.parent() == Some(Path::new(TEMP_ROOT)) && worker_name(home)
+}
+
+#[cfg(any(target_os = "linux", feature = "macos-probe"))]
 fn private_home() -> Result<tempfile::TempDir, Failure> {
     private_home_in(TEMP_ROOT)
 }
@@ -373,7 +387,7 @@ fn workspace_home(
     profile: Option<(&str, &[u8])>,
 ) -> Result<tempfile::TempDir, Failure> {
     let home = tempfile::Builder::new()
-        .prefix("cataly-probe-")
+        .prefix(HOME_PREFIX)
         .permissions(Permissions::from_mode(0o700))
         .tempdir_in(root)
         .map_err(|_| Failure::Profile)?;
@@ -388,15 +402,19 @@ fn workspace_home(
     Ok(home)
 }
 
+#[cfg(any(target_os = "linux", feature = "macos-probe"))]
+fn cli_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .enable_time()
+        .build()
+}
+
 // Owns one runtime for exactly one supervised process tree, then confirms
 // that no adopted descendant outlives it.
 #[cfg(any(target_os = "linux", feature = "macos-probe"))]
 fn one_shot(work: impl Future<Output = Result<(), Failure>>) -> Result<(), Failure> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_io()
-        .enable_time()
-        .build()
-        .map_err(|_| Failure::Io)?;
+    let runtime = cli_runtime().map_err(|_| Failure::Io)?;
     // This one-shot CLI owns exactly one process tree. OMP may detach a
     // worker daemon that can recreate its home after the leader has exited.
     #[cfg(target_os = "linux")]
