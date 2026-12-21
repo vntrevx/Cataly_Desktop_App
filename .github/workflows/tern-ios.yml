@@ -32,19 +32,30 @@ jobs:
           test "$(git rev-parse 'HEAD^{tree}')" = "$tree"
           xcodebuild -version
           rustc -V
-      - name: Build, launch and capture Tern on iPhone 17 Pro
+      - name: Select an installed iPhone before compiling
+        shell: bash
+        run: |
+          set -euo pipefail
+          device=$(xcrun simctl list devices available -j |
+            jq -er 'first(.devices[][] | .name | select(startswith("iPhone")))')
+          echo "Simulator: $device"
+          echo "IPHONE=$device" >> "$GITHUB_ENV"
+      - name: Build, launch and capture Tern on iPhone
         working-directory: upstream
         shell: bash
         env:
           CARGO_INCREMENTAL: '0'
         run: |
           set -euo pipefail
-          tools/ios/run-sim.sh --device 'iPhone 17 Pro' --wait 12 | tee "$RUNNER_TEMP/launch.log"
+          tools/ios/run-sim.sh --device "$IPHONE" --wait 12 | tee "$RUNNER_TEMP/launch.log"
           xcrun simctl list devices booted
           pid=$(awk '$1 == "so.stencil.tern:" {print $2}' "$RUNNER_TEMP/launch.log")
           ps -p "$pid" -o pid,comm
+      - name: Collect startup diagnostics if Tern exited
+        if: failure() && hashFiles('upstream/target/ios/sim/shot.png') != ''
+        run: xcrun simctl spawn booted log show --last 1m --style compact --predicate 'process == "Tern"'
       - name: Save the original Simulator screenshot
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && (success() || hashFiles('upstream/target/ios/sim/shot.png') != '') }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: tern-iphone
