@@ -1,0 +1,53 @@
+name: Stock Tern on iOS Simulator
+
+on:
+  push:
+    branches: [verify/tern-ios]
+
+permissions:
+  contents: read
+
+jobs:
+  simulator:
+    if: github.repository == 'vntrevx/Cataly_Desktop_App' && !github.event.repository.private
+    runs-on: xcode-27
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          sparse-checkout: tern/sources.lock
+          sparse-checkout-cone-mode: false
+      - name: Fetch the pinned upstream tree without Cataly patches
+        shell: bash
+        run: |
+          set -euo pipefail
+          read -r name revision tree < tern/sources.lock
+          test "$name" = tern
+          git init -q upstream
+          cd upstream
+          git fetch --depth 1 --no-tags https://github.com/stencil-hq/tern.git "$revision"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$revision"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$tree"
+          xcodebuild -version
+          rustc -V
+      - name: Build, launch and capture Tern on iPhone 17 Pro
+        working-directory: upstream
+        shell: bash
+        env:
+          CARGO_INCREMENTAL: '0'
+        run: |
+          set -euo pipefail
+          tools/ios/run-sim.sh --device 'iPhone 17 Pro' --wait 12 | tee "$RUNNER_TEMP/launch.log"
+          xcrun simctl list devices booted
+          pid=$(awk '$1 == "so.stencil.tern:" {print $2}' "$RUNNER_TEMP/launch.log")
+          ps -p "$pid" -o pid,comm
+      - name: Save the original Simulator screenshot
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tern-iphone
+          path: upstream/target/ios/sim/shot.png
+          if-no-files-found: error
+          retention-days: 1
