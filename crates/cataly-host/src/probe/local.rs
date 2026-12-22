@@ -943,12 +943,7 @@ impl Pipes {
     ) -> Result<Activation, Failure> {
         let tip = plan.tip().map_err(|_| Failure::Protocol)?;
         self.line.clear();
-        writeln!(
-            self.line,
-            "{{\"type\":\"get_entries\",\"id\":\"{}\",\"since\":\"{tip}\"}}",
-            rpc::ENTRIES
-        )
-        .map_err(|_| Failure::Io)?;
+        rpc::get_entries(&mut self.line, tip).map_err(|_| Failure::Io)?;
         self.stdin
             .as_mut()
             .ok_or(Failure::Spawn)?
@@ -984,19 +979,7 @@ impl Pipes {
         job: Option<&desk::Job>,
         verify: impl FnOnce() -> Result<(), Failure>,
     ) -> Result<(), Failure> {
-        #[derive(serde::Serialize)]
-        struct Prompt<'a> {
-            r#type: &'static str,
-            id: &'a str,
-            message: &'a str,
-        }
-        let mut request = serde_json::to_vec(&Prompt {
-            r#type: "prompt",
-            id,
-            message: text,
-        })
-        .map_err(|_| Failure::Protocol)?;
-        request.push(b'\n');
+        let request = rpc::prompt(id, text).map_err(|_| Failure::Protocol)?;
         if request.len() as u64 > crate::MAX_FRAME_BYTES {
             return Err(Failure::Oversize);
         }

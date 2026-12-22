@@ -117,29 +117,62 @@ local function ordered(p)
     end
     return rows, index, commands
 end
-local function signature(p, rows)
+local function identify(s, task)
+    local p, selected = s.node.p, s.selected
+    local strip, confirm = p.strip, p.confirm
+    s.subtitle, s.stripLabel = plain(p.subtitle), plain(strip and strip.label)
+    s.confirmText = if confirm then plain(confirm.text or confirm.label,220) else ''
+    s.selectedLabel = if selected then plain(selected.label) else ''
+    local selectedDisabled = if selected then plain(selected.disabled) else ''
+
     -- IDs, not just row positions: the same ordinal can denote another
     -- role after a reload. Strip IDs are positional, so include their labels.
-    local parts = {p.noun or '',plain(p.subtitle),p.scope or '',p.tab or '',p.selected or '',p.focus or '',p.state or '',
-        p.level and p.level.value or '',p.strip and p.strip.selected or '',plain(p.strip and p.strip.label),
-        p.confirm and plain(p.confirm.act) or '',p.confirm and plain(p.confirm.text or p.confirm.label,220) or '',
-        table.concat(p.current or EMPTY, '\0')}
-    for _, item in rows do parts[#parts+1] = item.id end
+    local parts = {s.surface .. '\n' .. s.mode .. '\n' .. s.node.id,
+        p.noun or '',s.subtitle,p.scope or '',p.tab or '',p.selected or '',p.focus or '',p.state or '',
+        p.level and p.level.value or '',strip and strip.selected or '',s.stripLabel,
+        confirm and plain(confirm.act) or '',s.confirmText,table.concat(p.current or EMPTY, '\0')}
+    for _, item in s.rows do parts[#parts+1] = item.id end
+    local assign, pick, back
     for _, list in {p.scopes or EMPTY,p.tabs or EMPTY,p.actions or EMPTY,
-        p.strip and p.strip.items or EMPTY,p.level and p.level.steps or EMPTY} do
+        strip and strip.items or EMPTY,p.level and p.level.steps or EMPTY} do
+        local isAction = list == p.actions
         for _, item in ipairs(list) do
-            if valid(item.id) then
-                parts[#parts+1] = item.id .. ':' .. plain(item.label) .. (item.on and '+' or '') .. (item.disabled and '-' or '')
+            local id = item.id
+            if valid(id) then
+                parts[#parts+1] = id .. ':' .. plain(item.label) .. (item.on and '+' or '') .. (item.disabled and '-' or '')
+                if isAction then
+                    if id=='task' and not task then task=item
+                    elseif id=='assign' and not assign then assign=item
+                    elseif id=='roles:pick' then pick=true
+                    elseif id=='back' then back=true end
+                end
             end
         end
     end
-    return table.concat(parts, '\0')
+    s.isTask = task and task.on == true
+    s.rowAction = if pick then 'roles:pick' elseif assign and assign.label=='Assign role' then 'assign' else nil
+    s.closeAction = if confirm then 'cancel' elseif back then 'back' else 'close'
+
+    if s.mode=='screen' then
+        parts[#parts+1] = s.node.caption or ''
+        if #s.rows == 0 then parts[#parts+1] = '' end
+        for _, row in ipairs(s.rows) do
+            parts[#parts+1] = if row==selected then s.selectedLabel..':'..selectedDisabled
+                else plain(row.label)..':'..plain(row.disabled)
+        end
+    end
+    if selected then
+        parts[#parts+1] = s.selectedLabel
+        parts[#parts+1] = selectedDisabled
+        parts[#parts+1] = plain(selected.dot)
+    end
+    s.identity = table.concat(parts, '\0')
 end
 local function inspect(cx, pane, kind, base)
     local tree = cx.session:surface(pane, LAYER)
     local sf = type(tree) == 'table' and tree.surface
     if not sf or not valid(sf.id) or sf.role ~= 'omp.session' then return nil, CHANGED end
-    local node
+    local node, task
     if sf.mode == 'screen' and kind == 'agents' and sf.id ~= base then
         local err
         node,err = nested(cx,pane,sf)
@@ -152,23 +185,21 @@ local function inspect(cx, pane, kind, base)
         if #children ~= 1 or tree.main.more or node.k ~= 'picker' or not node.p or not valid(node.id) then return nil, FOREIGN end
         local p = node.p
         if kind == 'switch' then
-            if p.noun ~= 'models' or not (p.anchor == 'composer' or p.level or find(p.actions, 'task')) then return nil, FOREIGN end
+            if p.noun ~= 'models' then return nil, FOREIGN end
+            if p.anchor ~= 'composer' and not p.level then
+                task = find(p.actions, 'task')
+                if not task then return nil, FOREIGN end
+            end
         elseif kind == 'roles' then
             if p.title ~= 'Models' or (p.noun ~= 'models' and p.noun ~= 'roles' and p.noun ~= 'presets') then return nil, FOREIGN end
         elseif kind ~= 'agents' or p.noun ~= 'agents' or p.title ~= 'Agents' then return nil, FOREIGN end
     end
     local p = node.p
     local rows,index,commands = ordered(p)
-    local selected = index[p.selected]
-    local mark = node.id .. '\0' .. signature(p,rows)
-    if sf.mode=='screen' then
-        local labels={}
-        for _,r in ipairs(rows) do labels[#labels+1]=plain(r.label)..':'..plain(r.disabled) end
-        mark ..= '\0' .. (node.caption or '') .. '\0' .. table.concat(labels,'\0')
-    end
-    if selected then mark ..= '\0' .. plain(selected.label) .. '\0' .. plain(selected.disabled) .. '\0' .. plain(selected.dot) end
-    return {surface=sf.id,mode=sf.mode,kind=kind,node=node,rows=rows,selected=selected,
-        signature=mark,commands=commands,busy=p.state=='loading' or (kind=='agents' and #rows==0 and not p.empty)}
+    local sample = {surface=sf.id,mode=sf.mode,kind=kind,node=node,rows=rows,selected=index[p.selected],
+        commands=commands,busy=p.state=='loading' or (kind=='agents' and #rows==0 and not p.empty)}
+    identify(sample,task)
+    return sample
 end
 
 local function disabled(item)
@@ -238,9 +269,8 @@ end
 local function view(s,query,page)
     local p,kind = s.node.p,s.kind
     local quick,agent,child = kind=='switch',kind=='agents',s.mode=='screen'
-    local task = find(p.actions,'task')
-    local isTask = task and task.on == true
-    local role = if kind=='roles' then plain(p.subtitle):match('^Assigning (.+)$') else nil
+    local isTask = s.isTask
+    local role = if kind=='roles' then s.subtitle:match('^Assigning (.+)$') else nil
     local display = if kind=='roles' then nodeWith(s.node,'omp.picker.title') else nil
     local displayName = if display then plain(display.p.text or display.p.spans) else nil
     local sub = if child then s.node.caption or '에이전트 모델 선택' elseif quick then (if isTask then '작업 모델' else '현재 대화')
@@ -267,8 +297,7 @@ local function view(s,query,page)
         return {ev='action',act=name,value=value}
     end
     local strip=p.strip
-    local chosen=s.selected
-    local target=if chosen then plain(chosen.label) else ''
+    local target=s.selectedLabel
     local confirm = (if role then role .. ' → ' else '') .. '“' .. target .. '”\n' .. SAVE
     local function group(src,dst,active,name)
         for _,item in ipairs(src or EMPTY) do
@@ -297,29 +326,34 @@ local function view(s,query,page)
             end
         end
     end
-    local function stripOption(item)
-        local label=plain(item.label)
+    local function stripOption(item,label,name)
         local cfg=agent and (label:match('^model:') or label:match('^advisor:') or label:match('^prewalk:'))
         local nested=agent and label=='pick model…'
         local reason=disabled(item)
         if agent and label=='pattern…' then reason='모델 선택에서 이름으로 검색하세요.' end
         local persist=not cfg and not nested
         local mapping = if label=='default' and kind=='roles' and not item.on then displayName else nil
-        return {on=item.on,reason=reason,confirm=if persist then confirm..'\n'..plain(strip.label)..' → '..(stripNames[label] or label) else nil,
-            expect={nested=nested,persistent=persist,model=mapping}}
+        return reason, if persist then confirm..'\n'..s.stripLabel..' → '..name else nil,
+            {nested=nested,persistent=persist,model=mapping}
     end
+    local stripChoice, stripReason, stripConfirm, stripExpect
     if strip then
         v.placeholder=''
-        v.stripLabel=plain(strip.label)
+        v.stripLabel=s.stripLabel
+        local selectedId=strip.selected
         for _,item in ipairs(strip.items or EMPTY) do
-            if valid(item.id) then
+            local id=item.id
+            if not stripChoice and selectedId and id==selectedId then stripChoice=item end
+            if valid(id) then
                 local label=plain(item.label)
-                local name = stripNames[label] or label
+                local name=stripNames[label] or label
+                local reason,message,expect=stripOption(item,label,name)
+                if item==stripChoice then stripReason,stripConfirm,stripExpect=reason,message,expect end
                 if agent then
                     name = name:gsub('^model: ', '모델  ·  '):gsub('^prewalk: ', 'Prewalk  ·  '):gsub('^advisor: ', 'Advisor  ·  ')
                     name = name:gsub(' off$', ' 끄기'):gsub(' auto$', ' 자동'):gsub('^pattern…$', '패턴 입력')
                 end
-                add(v.strip,name,action('strip',item.id),stripOption(item))
+                add(v.strip,name,action('strip',id),{on=item.on,reason=reason,confirm=message,expect=expect})
             end
         end
     end
@@ -335,33 +369,35 @@ local function view(s,query,page)
     local first=(v.page-1)*PAGE+1
     local current = {}
     for _,id in ipairs(p.current or EMPTY) do current[id]=true end
-    local function applyModel(row)
-        local label=plain(row.label)
-        local scope=if isTask then '작업 모델' else '현재 대화 모델'
-        local effort=if p.level and not p.level.disabled then ' · '..(names[p.level.value] or plain(p.level.value)) else ''
-        return {ev='activate',item=row.id}, scope..'을 변경합니다.\n'..label..effort..'\n'..plain(row.id),
-            {closes=true,model=if isTask then nil else label}
-    end
+    local modelEvent, modelConfirm, modelExpect, modelReason
     for i=first,math.min(first+PAGE-1,v.total) do
         local row=visible[i]
         local selected=row.id==p.selected
-        local label=plain(row.label)
+        local label=if selected then target else plain(row.label)
         local meta,tag=rowInfo(row,kind)
         local reason=disabled(row)
         if agent and not child and row.id:sub(1,6)=='agent:' and row.disabled then reason,tag=nil,'비활성' end
         local opts={detail=plain(row.detail,230),meta=meta,tag=tag,selected=selected,current=current[row.id],reason=reason}
         if quick and label~=row.id then opts.detail=plain(row.id) end
-        local event={ev='select',item=row.id}
-        if controlsLocked then event=nil
-        elseif child then
-            opts.confirm=sub..' → '..label..'\n'..SAVE
-            opts.expect={persistent=true}
-        elseif quick and selected then event,opts.confirm,opts.expect=applyModel(row)
-        elseif selected and agent then event=action('configure')
-        elseif selected then
-            if find(p.actions,'roles:pick') then event=action('roles:pick')
-            elseif find(p.actions,'assign') and find(p.actions,'assign').label=='Assign role' then event=action('assign')
-            else event=nil end
+        local event
+        if not controlsLocked then
+            if child or not selected then
+                event={ev='select',item=row.id}
+                if child then
+                    opts.confirm=sub..' → '..label..'\n'..SAVE
+                    opts.expect={persistent=true}
+                end
+            elseif quick then
+                if not modelEvent then
+                    local scope=if isTask then '작업 모델' else '현재 대화 모델'
+                    local effort=if p.level and not p.level.disabled then ' · '..(names[p.level.value] or plain(p.level.value)) else ''
+                    modelEvent={ev='activate',item=row.id}
+                    modelConfirm=scope..'을 변경합니다.\n'..label..effort..'\n'..plain(row.id)
+                    modelExpect,modelReason={closes=true,model=if isTask then nil else label},reason
+                end
+                event,opts.confirm,opts.expect=modelEvent,modelConfirm,modelExpect
+            elseif agent then event=action('configure')
+            elseif s.rowAction then event=action(s.rowAction) end
         end
         local b=add(v.rows,label,event,opts)
         if selected then v.selected=b.id end
@@ -369,32 +405,36 @@ local function view(s,query,page)
     if (tonumber(p.total) or 0)>#s.rows+s.commands or s.node.more then v.hint='OMP에서 현재 불러온 항목만 표시합니다.' end
     if p.state=='error' and (not v.empty or v.empty=='') then v.empty='목록을 불러오지 못했습니다.' end
     if p.confirm then
-        local msg=plain(p.confirm.text or p.confirm.label,220)
-        add(v.actions,'확인',action(p.confirm.act or 'confirm'),{primary=true,confirm=confirm..'\n'..msg,expect={persistent=true}})
+        add(v.actions,'확인',action(p.confirm.act or 'confirm'),{primary=true,confirm=confirm..'\n'..s.confirmText,expect={persistent=true}})
         add(v.actions,'취소',action('cancel'))
-    elseif quick and chosen and not controlsLocked and v.selected then
-        local e,why,expect=applyModel(chosen)
-        add(v.actions,'모델 적용',e,{primary=true,confirm=why,reason=disabled(chosen),expect=expect})
+    elseif modelEvent then
+        add(v.actions,'모델 적용',modelEvent,{primary=true,confirm=modelConfirm,reason=modelReason,expect=modelExpect})
     end
     if not p.confirm then
         for _,a in ipairs(p.actions or EMPTY) do
             local id=a.id
             local label=actions[id]
-            local opts={on=a.on,reason=disabled(a),primary=a.primary,danger=a.danger}
-            if id=='assign' then
-                if a.label=='Assign role' then label='역할에 지정' else label='역할 적용'; opts.confirm=confirm end
-            elseif id=='toggle' and agent then
-                label=if a.on then '비활성화' else '활성화'
-                opts.confirm='“'..target..'” 에이전트 '..label..' · '..SAVE
-            elseif id=='roles:clear' or id=='roles:cycle' then opts.confirm=confirm
-            elseif id=='apply' or id=='stripApply' then
-                local option=strip and find(strip.items,strip.selected)
-                if option then
-                    opts=stripOption(option)
-                    opts.primary=true
-                    label=if opts.confirm then '선택 적용' else '열기'
+            local opts
+            if id=='apply' or id=='stripApply' then
+                if stripChoice then
+                    -- The raw selected ID may match an option that wasn't rendered.
+                    if not stripExpect then
+                        local text=plain(stripChoice.label)
+                        stripReason,stripConfirm,stripExpect=stripOption(stripChoice,text,stripNames[text] or text)
+                    end
+                    opts={on=stripChoice.on,reason=stripReason,confirm=stripConfirm,expect=stripExpect,primary=true}
+                    label=if stripConfirm then '선택 적용' else '열기'
                 else label=nil end
-            elseif id=='close' and (not strip and a.label~='Cancel' and a.label~='Keep') then label=nil end
+            else
+                opts={on=a.on,reason=disabled(a),primary=a.primary,danger=a.danger}
+                if id=='assign' then
+                    if a.label=='Assign role' then label='역할에 지정' else label='역할 적용'; opts.confirm=confirm end
+                elseif id=='toggle' and agent then
+                    label=if a.on then '비활성화' else '활성화'
+                    opts.confirm='“'..target..'” 에이전트 '..label..' · '..SAVE
+                elseif id=='roles:clear' or id=='roles:cycle' then opts.confirm=confirm
+                elseif id=='close' and (not strip and a.label~='Cancel' and a.label~='Keep') then label=nil end
+            end
             if label and (not quick or id=='task') then
                 if opts.confirm and not opts.expect then
                     opts.expect={persistent=true,model=if role=='DEFAULT' and id=='assign' then displayName else nil}
@@ -419,8 +459,6 @@ local function event(s,_,id,confirmed)
     return e,nil,op.expect or EMPTY
 end
 local function close(s)
-    local p=s.node.p
-    local act=if p.confirm then 'cancel' elseif find(p.actions,'back') then 'back' else 'close'
-    return {sf=s.surface,ev='action',id=s.node.closeId or s.node.id,act=act}
+    return {sf=s.surface,ev='action',id=s.node.closeId or s.node.id,act=s.closeAction}
 end
 return {inspect=inspect,view=view,event=event,close=close}

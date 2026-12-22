@@ -96,25 +96,17 @@ local function bodyHidden(n, p)
         or p.role == "omp.agent.out" or (type(p.role) == "string" and p.role:sub(1, 9) == "omp.tool.")
 end
 
-local function hasText(n)
-    local p = n.p or EMPTY
-    if bodyHidden(n, p) then return false end
-    local text = messageText(n, p)
-    if text and text ~= "" then return true end
-    for _, child in ipairs(n.c or EMPTY) do
-        if hasText(child) then return true end
-    end
-    return false
-end
-
+-- Presence is measured before trimming: a whitespace reply replaces the
+-- previous one, while an empty shell around tools or private text does not.
 local function body(root, limit, node)
-    local buf = { left = limit }
+    local buf, present = { left = limit }, false
     local function visit(n)
         local p = n.p or EMPTY
         if bodyHidden(n, p) then return end
         if n.more then node.partial = true end
         local text = messageText(n, p)
         if text then
+            if text ~= "" then present = true end
             if #buf > 0 then appendText(buf, "\n") end
             if not buf.cut then append(buf, text) end
         end
@@ -124,7 +116,7 @@ local function body(root, limit, node)
         end
     end
     visit(root)
-    return finish(buf, node, false)
+    return finish(buf, node, false), present
 end
 
 local function word(value)
@@ -146,15 +138,18 @@ local function target(tool, value, kind, node)
     return ""
 end
 
--- Only the last MAX_EVENTS events stay; `trimmed` notes a dropped one until
--- the record is assembled (`markTrimmed`).
-local function event(node, tool, where, status)
+-- Task rows arrive oldest first; the main turn is read newest first. Never
+-- project an older discarded target: clipping it would mark this turn partial.
+local function event(node, tool, where, kind, status, newestFirst)
     local events = node.events
     if #events == MAX_EVENTS then
-        table.remove(events, 1)
         node.trimmed = true
+        if newestFirst then return end
+        table.remove(events, 1)
     end
-    events[#events + 1] = { tool = tool, target = where, state = status }
+    table.insert(events, if newestFirst then 1 else #events + 1, {
+        tool = tool, target = target(tool, where, kind, node), state = state(status),
+    })
 end
 
 -- An assembled record whose events were trimmed is partial; `eventsOnly`
@@ -217,7 +212,7 @@ local function taskNode(row, ref, parent, pane, prefix)
                     else where = prop.text; break end
                 end
             end
-            if tool and tool ~= "" then event(node, tool, target(tool, where, nil, node), state(q.state)) end
+            if tool and tool ~= "" then event(node, tool, where, nil, q.state) end
             return false
         end
     end)
@@ -228,7 +223,7 @@ local function taskNode(row, ref, parent, pane, prefix)
     local active = type(p.tool) == "table" and word(p.tool.name)
     local last = node.events[#node.events]
     if node.state == "working" and active and not (last and last.tool == active and last.state == "working") then
-        event(node, active, target(active, p.tool.intent, nil, node), "working")
+        event(node, active, p.tool.intent, nil, "working")
     end
     node.title = node.title or (node.prompt and excerpt(node.prompt, 160, node)) or NO_SUMMARY
     local trimmed = node.trimmed
@@ -276,8 +271,9 @@ local function readAgent(cx, root, taskLimit, allowDock)
     end
     if tree then
         if tree.more then node.partial = true end
-        local prompt, reply
-        local tools, count = {}, 0
+        -- Tern's flattened transcript loses child ownership and hidden flags.
+        -- Keep only references into this bounded read, never in the cache.
+        local prompt, turn = nil, {}
         walk(tree.main, node, function(n, p, inTool)
             if n.k == "agent" then
                 remember(p.name, n, true)
@@ -285,13 +281,13 @@ local function readAgent(cx, root, taskLimit, allowDock)
             elseif inTool then
                 return
             elseif n.k == "tool" and word(p.name) then
-                count += 1
-                tools[(count - 1) % MAX_EVENTS + 1] = p
+                turn[#turn + 1] = n
             elseif part(p) == "prompt" then
-                prompt, reply, count = n, nil, 0
+                prompt = n
+                table.clear(turn)
                 return false
-            elseif part(p) == "reply" and hasText(n) then
-                reply = n
+            elseif n.k ~= "tool" and part(p) == "reply" then
+                turn[#turn + 1] = n
             end
         end)
         -- The last prompt, reply and tools of a capped read may be stale, never
@@ -302,13 +298,16 @@ local function readAgent(cx, root, taskLimit, allowDock)
             node.gap, node.partial = true, true
         else
             if prompt then node.prompt = body(prompt, 1200, node) end
-            if reply then node.reply = body(reply, 3000, node) end
-            -- The agent's own record: `refreshAgents` marks its root.
-            if count > MAX_EVENTS then node.trimmed = true end
-            if count > 0 then node.tools = count end
-            for i = math.max(1, count - MAX_EVENTS + 1), count do
-                local p = tools[(i - 1) % MAX_EVENTS + 1]
-                event(node, p.name, target(p.name, p.target, p.targetKind or "text", node), state(p.status))
+            local found = false
+            for i = #turn, 1, -1 do
+                local n = turn[i]
+                if n.k == "tool" then
+                    local p = n.p
+                    node.tools = (node.tools or 0) + 1
+                    event(node, p.name, p.target, p.targetKind or "text", p.status, true)
+                elseif not found then
+                    node.reply, found = body(n, 3000, node)
+                end
             end
         end
         local dock = tree.dock

@@ -261,11 +261,13 @@ struct Message<'a> {
     content: Option<&'a RawValue>,
 }
 
+// Excerpts and answers borrow optional payloads until the part kind is
+// known. A confirmed user message instead requires a decoded string.
 #[derive(Deserialize)]
-struct Part<'a> {
+struct Part<'a, T = Option<&'a RawValue>> {
     #[serde(rename = "type")]
     kind: &'a str,
-    text: String,
+    text: T,
 }
 
 #[derive(Clone, Copy)]
@@ -369,7 +371,7 @@ fn user(raw: Option<&RawValue>, bundle: [u8; 32]) -> Result<String> {
         return Err(bad());
     }
     let [part]: [&RawValue; 1] = serde_json::from_str(content.get()).map_err(|_| bad())?;
-    let part: Part = object(part.get())?;
+    let part: Part<String> = object(part.get())?;
     if part.kind != "text" || cataly_protocol::review_digest(part.text.as_bytes()) != bundle {
         return Err(bad());
     }

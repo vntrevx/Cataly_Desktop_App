@@ -1,5 +1,6 @@
-//! Project only the control fields needed by the single-command diagnostic.
-//! The SDK's RpcResponse owns a Value tree, including the entire tool output.
+//! The one owner of OMP RPC requests, and of the control fields decoded
+//! from replies. The SDK's RpcResponse owns a Value tree, including the
+//! entire tool output.
 use std::borrow::Cow;
 
 use cataly_core::Outcome;
@@ -7,9 +8,48 @@ use serde::de::IgnoredAny;
 use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
 
+// Fixed requests are static frames; dynamic fields go through serde.
 #[cfg(any(target_os = "linux", all(target_os = "macos", feature = "macos-probe")))]
 pub(crate) const GET_STATE: &[u8] = b"{\"type\":\"get_state\",\"id\":\"probe\"}\n";
-// Only the diagnostic can dispatch this fixed pair. No user text enters RPC.
+// A turn setter's id repeats its command name, so one literal names both
+// the frame and the acknowledgement it expects.
+#[cfg(any(target_os = "linux", all(target_os = "macos", feature = "macos-probe")))]
+macro_rules! setter {
+    ($command:literal, $fields:literal) => {
+        (
+            $command,
+            concat!(
+                "{\"type\":\"",
+                $command,
+                "\",\"id\":\"",
+                $command,
+                "\",",
+                $fields,
+                "}\n"
+            )
+            .as_bytes(),
+        )
+    };
+}
+#[cfg(any(target_os = "linux", all(target_os = "macos", feature = "macos-probe")))]
+pub(crate) const AUTO_RETRY_OFF: (&str, &[u8]) = setter!("set_auto_retry", "\"enabled\":false");
+#[cfg(any(target_os = "linux", all(target_os = "macos", feature = "macos-probe")))]
+pub(crate) const CACHE_WARMING_OFF: (&str, &[u8]) =
+    setter!("set_cache_warming", "\"mode\":\"off\"");
+#[cfg(any(target_os = "linux", all(target_os = "macos", feature = "macos-probe")))]
+pub(crate) const AUTO_COMPACTION_OFF: (&str, &[u8]) =
+    setter!("set_auto_compaction", "\"enabled\":false");
+#[cfg(any(target_os = "linux", all(target_os = "macos", feature = "macos-probe")))]
+pub(crate) const ANSWER_EVENTS: (&str, &[u8]) = setter!(
+    "set_event_filter",
+    "\"events\":[\"message_update\",\"message_end\"],\"messageUpdates\":\"delta\""
+);
+#[cfg(any(target_os = "linux", all(target_os = "macos", feature = "macos-probe")))]
+pub(crate) const DRAFT_EVENTS: (&str, &[u8]) = setter!(
+    "set_event_filter",
+    "\"events\":[\"message_end\",\"tool_execution_start\",\"tool_execution_end\"],\"messageUpdates\":\"delta\""
+);
+// Only the diagnostic can dispatch this fixed pair. No user text enters it.
 #[cfg(target_os = "linux")]
 pub(crate) const CANCEL_PAIR: &[u8] = b"{\"type\":\"bash\",\"id\":\"job\",\"command\":\"sleep 2\"}\n{\"type\":\"abort_bash\",\"id\":\"cancel\"}\n";
 #[cfg(any(target_os = "linux", all(target_os = "macos", feature = "macos-probe")))]
@@ -17,7 +57,66 @@ pub(crate) const MODEL: &str = "cataly-local/offline";
 // A live resume asks once which entries OMP appended to the staged copy.
 // Distinct from every command name and from all other request ids.
 #[cfg(target_os = "linux")]
-pub(crate) const ENTRIES: &str = "activation";
+const ENTRIES: &str = "activation";
+
+#[cfg(any(target_os = "linux", all(target_os = "macos", feature = "macos-probe")))]
+#[derive(serde::Serialize)]
+struct Request<'a> {
+    r#type: &'static str,
+    id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    since: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message: Option<&'a str>,
+}
+
+/// One request line appended to the caller's buffer.
+#[cfg(any(target_os = "linux", all(target_os = "macos", feature = "macos-probe")))]
+fn line(out: &mut Vec<u8>, request: &Request<'_>) -> serde_json::Result<()> {
+    serde_json::to_writer(&mut *out, request)?;
+    out.push(b'\n');
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", all(target_os = "macos", feature = "macos-probe")))]
+pub(crate) fn get_state(out: &mut Vec<u8>, id: &str) -> serde_json::Result<()> {
+    line(
+        out,
+        &Request {
+            r#type: "get_state",
+            id,
+            since: None,
+            message: None,
+        },
+    )
+}
+
+/// The resume preflight: entries appended since the durable tip.
+#[cfg(target_os = "linux")]
+pub(crate) fn get_entries(out: &mut Vec<u8>, since: &str) -> serde_json::Result<()> {
+    line(
+        out,
+        &Request {
+            r#type: "get_entries",
+            id: ENTRIES,
+            since: Some(since),
+            message: None,
+        },
+    )
+}
+
+/// The only request that carries user text, as its own frame.
+#[cfg(any(target_os = "linux", all(target_os = "macos", feature = "macos-local")))]
+pub(crate) fn prompt(id: &str, message: &str) -> serde_json::Result<Vec<u8>> {
+    let mut request = serde_json::to_vec(&Request {
+        r#type: "prompt",
+        id,
+        since: None,
+        message: Some(message),
+    })?;
+    request.push(b'\n');
+    Ok(request)
+}
 
 #[cfg(any(target_os = "linux", all(target_os = "macos", feature = "macos-probe")))]
 #[derive(Clone, Copy)]
@@ -411,8 +510,9 @@ fn decode_object<'de, T: Deserialize<'de>>(json: &'de str) -> Result<T, ()> {
     serde_json::from_str(json).map_err(|_| ())
 }
 
-// Missing fields use the default. Present fields must have their declared type.
-fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+// Missing fields use the default. Present fields must have their declared
+// type: an explicit null is not an omission.
+pub(crate) fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: Deserializer<'de>,
     T: Deserialize<'de>,

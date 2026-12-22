@@ -773,7 +773,7 @@ async fn drive(
     let mut line = Vec::new();
     let mut ready = false;
     let mut pending = String::new();
-    let mut request = String::new();
+    let mut request = Vec::new();
     loop {
         if deadline.is_some_and(|d| Instant::now() >= d) {
             return Err(Failure::Deadline);
@@ -794,10 +794,10 @@ async fn drive(
                         use std::fmt::Write;
                         write!(pending, "state-{revision}").map_err(|_| Failure::Protocol)?;
                         request.clear();
-                        writeln!(request, "{{\"type\":\"get_state\",\"id\":\"{pending}\"}}").map_err(|_| Failure::Protocol)?;
+                        rpc::get_state(&mut request, &pending).map_err(|_| Failure::Protocol)?;
                         let until = Instant::now() + PROBE_BUDGET;
                         let pipe = input.as_mut().ok_or(Failure::Io)?;
-                        timeout_at(until, pipe.write_all(request.as_bytes())).await.map_err(|_| Failure::Deadline)?.map_err(|_| Failure::Io)?;
+                        timeout_at(until, pipe.write_all(&request)).await.map_err(|_| Failure::Deadline)?.map_err(|_| Failure::Io)?;
                         deadline = Some(until);
                     }
                     _ => return Err(Failure::Protocol),

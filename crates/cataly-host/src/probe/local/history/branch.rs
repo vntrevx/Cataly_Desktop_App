@@ -87,14 +87,29 @@ fn records(
     ))
 }
 
-// JSONL is append ordered. Each parent must already exist, ruling out cycles
-// and dangling links even on siblings. Index only what the caller needs.
+// Keep payloads dense and in file order. Only an eight-byte ID and a slot
+// occupy each hash bucket, even while a large index is growing.
+struct Topology<'a, T> {
+    session: &'a str,
+    slots: HashMap<[u8; 8], usize>,
+    nodes: Vec<T>,
+}
+
+impl<T> Topology<'_, T> {
+    fn get(&self, id: &str) -> Option<&T> {
+        self.nodes.get(*self.slots.get(id.as_bytes())?)
+    }
+}
+
+// Each parent must already exist, ruling out cycles and dangling links even
+// on siblings. Catalogs update the parent's tip flag as children arrive.
 fn topology<'a, T>(
     bytes: &'a [u8],
-    mut visit: impl FnMut(Entry<'a>, Option<&T>) -> T,
-) -> Result<&'a str, Fault> {
+    mut visit: impl FnMut(Entry<'a>, Option<&mut T>) -> T,
+) -> Result<Topology<'a, T>, Fault> {
     let (session, records) = records(bytes)?;
-    let mut nodes = HashMap::new();
+    let mut slots = HashMap::<[u8; 8], usize>::new();
+    let mut nodes = Vec::new();
     for record in records {
         if nodes.len() == MAX_BRANCH_NODES {
             return Err(Fault::TooLarge);
@@ -105,44 +120,50 @@ fn topology<'a, T>(
             return Err(Fault::Protocol);
         }
         let parent = match entry.parent {
-            Some(parent) => Some(nodes.get(parent).ok_or(Fault::Protocol)?),
+            Some(parent) => {
+                let slot = *slots.get(parent.as_bytes()).ok_or(Fault::Protocol)?;
+                Some(&mut nodes[slot])
+            }
             None => None,
         };
         let node = visit(entry, parent);
-        if nodes.insert(id, node).is_some() {
+        let key = id.as_bytes().try_into().expect("validated id length");
+        if slots.insert(key, nodes.len()).is_some() {
             return Err(Fault::Protocol);
         }
+        nodes.push(node);
     }
     if nodes.is_empty() {
         return Err(Fault::Missing);
     }
-    Ok(session)
+    Ok(Topology {
+        session,
+        slots,
+        nodes,
+    })
 }
 
 pub(super) fn catalog(source: Source<'_>) -> Result<Catalog, Fault> {
     // Preserve file order and share prefix counts across forks. A parent
     // stops being a tip but later children can still inherit its counts.
-    let mut paths = Vec::<(Tip, bool)>::new();
-    let session = topology(&source.bytes, |entry, parent: Option<&usize>| {
-        let mut tip = Tip {
-            leaf: entry.id.as_bytes().try_into().expect("validated id length"),
-            depth: 1,
-            messages: u32::from(entry.kind == "message"),
-        };
-        if let Some(&index) = parent {
-            let (base, is_tip) = &mut paths[index];
-            *is_tip = false;
-            tip.depth += base.depth;
-            tip.messages += base.messages;
-        }
-        let index = paths.len();
-        paths.push((tip, true));
-        index
-    })?;
+    let Topology { session, nodes, .. } =
+        topology(&source.bytes, |entry, parent: Option<&mut (Tip, bool)>| {
+            let mut tip = Tip {
+                leaf: entry.id.as_bytes().try_into().expect("validated id length"),
+                depth: 1,
+                messages: u32::from(entry.kind == "message"),
+            };
+            if let Some((base, is_tip)) = parent {
+                *is_tip = false;
+                tip.depth += base.depth;
+                tip.messages += base.messages;
+            }
+            (tip, true)
+        })?;
     Ok(Catalog {
         session: session.to_owned(),
         digest: source.digest,
-        tips: paths
+        tips: nodes
             .into_iter()
             .filter_map(|(tip, is_tip)| is_tip.then_some(tip))
             .collect(),
@@ -161,23 +182,32 @@ fn selected<T>(
             (session, leaf, unique, walk(leaf, records.rev(), append)?)
         }
         _ => {
-            let mut nodes = Vec::<Entry>::new();
+            // Use the validation index itself for parent lookups. Only the
+            // selected chain is visited again; no second copy in file order.
+            let mut last = None;
             let mut linear = true;
-            let session = topology(&source.bytes, |entry, _: Option<&()>| {
-                // A second root or a fork creates another tip. With one parent
-                // per record, tips can never merge back into a single chain.
-                linear &= entry.parent == nodes.last().map(|node| node.id);
-                nodes.push(entry);
+            let index = topology(&source.bytes, |entry, _| {
+                linear &= entry.parent == last;
+                last = Some(entry.id);
+                (entry.kind, entry.parent, entry.message)
             })?;
             // An explicit cursor may select an interior node, even on a linear chain.
-            let last = nodes.last().map(|node| node.id);
             let leaf = source
                 .leaf
                 .or(last.filter(|_| linear))
                 .ok_or(Fault::Protocol)?;
-            let unique = linear && Some(leaf) == last;
-            let path = walk(leaf, nodes.into_iter().rev().map(Ok), append)?;
-            (session, leaf, unique, path)
+            let lookup = |id| {
+                let &(kind, parent, message) = index.get(id)?;
+                Some(Entry {
+                    kind,
+                    id,
+                    parent,
+                    message,
+                })
+            };
+            let path = std::iter::successors(lookup(leaf), |entry| lookup(entry.parent?));
+            let items = walk(leaf, path.map(Ok), append)?;
+            (index.session, leaf, linear && Some(leaf) == last, items)
         }
     };
     let identity = Identity {

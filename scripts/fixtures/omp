@@ -422,6 +422,22 @@ class Fixture:
                     })
                     ops.append(add("main", message, before="u1"))
             self.frame(*ops)
+        elif event == b"parent-tools":
+            # A tool-only reply must not supersede the last visible answer.
+            # The oldest event would clip if its target were projected.
+            self.frame(
+                add("main", node("parent.reply", "col", {"chatPart": "reply"}, [
+                    node("parent.visible", "md", {"text": "원본 응답 표식"}),
+                    node("parent.hidden", "text", {"hidden": True, "text": "PRIVATE_HIDDEN"}),
+                ])),
+                add("main", node("parent.tail", "col", {"chatPart": "reply"}, [
+                    node("parent.thought", "md", {"chatPart": "thought", "text": "PRIVATE_THOUGHT"}),
+                    *(node(f"parent.tool.{i}", "tool", {
+                        "name": "read", "status": "done", "targetKind": "path",
+                        "target": f"docs/parent-{i}.md" if i else "discarded/" + "x" * 150,
+                    }) for i in range(7)),
+                ])),
+            )
         elif event == b"stale-prefix":
             # The bounded prefix sees a complete-looking old turn but cannot
             # reach the replacement prompt or its answer. Filler has no text

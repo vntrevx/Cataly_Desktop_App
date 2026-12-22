@@ -18,6 +18,7 @@ import time
 
 HERE = Path(__file__).resolve().parent
 ATTACH_DRAFT = '첨부 검토'
+PLAIN_VIEW = '.results-toolbar .results-actions button:nth-child(2)'
 
 
 def quoted(text):
@@ -227,9 +228,8 @@ def check_desktop(scratch, ctl, expect, panes, deliveries):
     ctl('key Escape')
     recap_child('새 결과')
     expect('.results-native')
-    plain = '.results-toolbar .results-actions button:nth-child(2)'
     slices = '.results-toolbar .results-actions button:nth-child(3)'
-    click(plain)
+    click(PLAIN_VIEW)
     expect('.results-body .results-plain', '첫 번째 하위 결과.')
     click('.results-mark')
     expect('.results-mark', '검토함')
@@ -243,7 +243,7 @@ def check_desktop(scratch, ctl, expect, panes, deliveries):
 
         emit(b'changed')
         recap_child('다시 확인')
-        click(plain)
+        click(PLAIN_VIEW)
         mentions = ('@"/tmp/cataly-reference-sentinel.txt"', '@/abs', '@~/x', '@./x')
         changed_slice = '바뀐 하위 결과. ' + ' '.join(mentions)
         revised = f'{changed_slice}\n\n두 번째 단락입니다.'
@@ -333,6 +333,10 @@ def check_review_and_history(ctl, expect, panes, emit, filename, draft):
         raise AssertionError('Refreshing the inbox jumped to the original pane')
     ctl('click ' + inbox)
     expect('.results-title', ATTACH_DRAFT)
+    expect(PLAIN_VIEW, '텍스트 보기')
+    ctl('click ' + PLAIN_VIEW)
+    expect('.results-body .results-plain', 'turn 1: complete.')
+    expect('.results-body .results-plain', '하위 결과', absent=True)
     expect('.results-context button', '원본에서 확인')
     if panes() != identity:
         raise AssertionError('Opening the inbox result jumped to the original terminal')
@@ -593,6 +597,12 @@ def check_live_board(ctl, expect, panes, emit, child_title):
     ctl('a11y scroll-into-view ' + quoted(parent))
     click(parent)
     pinned('교체된 원본 대화')
+    emit(b'parent-tools')
+    if expect(reply, '원본 응답 표식')['text'] != '원본 응답 표식':
+        raise AssertionError('The board exposed a hidden or thinking block as a reply')
+    targets = ctl('tree .halo .inspector-events .inspector-target')['nodes']
+    if [target['text'] for target in targets] != [f'docs/parent-{i}.md' for i in range(6, 0, -1)]:
+        raise AssertionError(f'Expected the latest six parent tools, newest first: {targets}')
     emit(b'stale-prefix')
     fallback = '대화가 길어 최근 내용을 읽지 못함'
     old_prompt, old_answer = '오래된 요청 표식', '오래된 응답 표식'

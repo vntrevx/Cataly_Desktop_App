@@ -60,10 +60,6 @@ local function rotate(search)
     P.lineage[token], P.issued[token], P.token = true, true, token
 end
 
-local function identity(snap)
-    return snap.surface .. "\n" .. snap.mode .. "\n" .. snap.signature
-end
-
 local function fail(message)
     cancel()
     P.stage, P.message, P.notice = "error", message, nil
@@ -86,7 +82,7 @@ local function inspect(cx)
         if err == nil then return nil, nil end
         return nil, if type(err) == "string" then err else READ_FAILED
     end
-    if type(snap) ~= "table" or type(snap.surface) ~= "string" or type(snap.signature) ~= "string"
+    if type(snap) ~= "table" or type(snap.surface) ~= "string" or type(snap.identity) ~= "string"
         or (snap.mode ~= "inline" and snap.mode ~= "screen") then
         return nil, READ_FAILED
     end
@@ -114,15 +110,12 @@ local function project(snap, search)
         fail(READ_FAILED)
         return false
     end
-    P.snap, P.view, P.seen = snap, view, true
-    P.page = if type(view.page) == "number" then view.page else 1
+    local page = if type(view.page) == "number" then view.page else 1
+    local changed = not P.snap or snap.identity ~= P.snap.identity or P.query ~= P.view.query or page ~= P.view.page
+    P.snap, P.view, P.seen, P.page = snap, view, true, page
     P.hint, P.busy = view.hint, view.busy == true or snap.busy == true
     P.busySince = if P.busy then P.busySince or tern.now() else nil
-    local key = identity(snap) .. "\n" .. P.query .. "\n" .. P.page
-    if key ~= P.key then
-        P.key = key
-        rotate(search)
-    end
+    if changed then rotate(search) end
     return true
 end
 
@@ -202,7 +195,7 @@ local function closeStep(cx, snap)
     -- Nothing goes to a pane whose binding no longer holds: dropped here.
     if not ok or type(event) ~= "table" or not chat.guard(cx, snap.surface) then return finish(cx, LEFT_OPEN) end
     P.closing = P.closing or { seen = {}, sent = 0 }
-    P.closing.seen[identity(snap)] = true
+    P.closing.seen[snap.identity] = true
     P.closing.sent += 1
     P.stage, P.message, P.notice = "closing", CLOSING, nil
     rotate()
@@ -231,7 +224,7 @@ tick = function(cx, here)
         end
     elseif stage == "inflight" then
         if not snap and not err then return finish(cx) end
-        if snap and identity(snap) ~= P.sent then
+        if snap and snap.identity ~= P.sent then
             if not project(snap) then return end
             if not P.busy then P.stage = "ready"; cancel(); return end
         end
@@ -250,7 +243,7 @@ tick = function(cx, here)
             return
         end
         -- Backing out one level is a new state of this sheet: close it too.
-        if snap and not snap.busy and not closing.seen[identity(snap)] and closing.sent < MAX_CLOSES then
+        if snap and not snap.busy and not closing.seen[snap.identity] and closing.sent < MAX_CLOSES then
             return closeStep(cx, snap)
         end
         if not nextStep() then
@@ -265,7 +258,7 @@ tick = function(cx, here)
     elseif stage == "ready" then
         if not snap and not err then return finish(cx) end
         if not snap then return fail(err) end
-        if identity(snap) ~= identity(P.snap) or snap.busy ~= P.snap.busy then
+        if snap.identity ~= P.snap.identity or snap.busy ~= P.snap.busy then
             if not project(snap) then return end
         end
         -- Still loading: a few more bounded reads, then the user's retry.
@@ -305,7 +298,7 @@ local function close(cx)
         return resample(STEPS)
     end
     if not snap then return finish(cx, LEFT_OPEN) end
-    if P.snap and identity(snap) ~= identity(P.snap) then
+    if P.snap and snap.identity ~= P.snap.identity then
         if not project(snap) then return end
         P.stage, P.message, P.notice = "ready", nil, CHANGED_CLOSE
         return
@@ -348,7 +341,7 @@ local function dispatch(cx, id, confirmed)
         if err then return fail(err) end
         return finish(cx)
     end
-    if identity(snap) ~= identity(P.snap) then
+    if snap.identity ~= P.snap.identity then
         if not project(snap) then return end
         P.notice = CHANGED
         return
@@ -370,7 +363,7 @@ local function dispatch(cx, id, confirmed)
         local any = confirmed and P.kind == "roles" and expect.persistent == true
         if label or any then chat.expect(label, any) end
     end
-    P.sent, P.notice = identity(P.snap), nil
+    P.sent, P.notice = P.snap.identity, nil
     -- A failed call may still have reached OMP: never resent, only re-read.
     local sent = pcall(cx.session.event, cx.session, P.pane, event)
     if not sent then P.notice = SEND_FAILED end

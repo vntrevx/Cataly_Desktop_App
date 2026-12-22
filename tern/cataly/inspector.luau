@@ -1,5 +1,5 @@
 local el = tern.kit.el
-local EVENT_LIMIT, REPLY_BYTES, REPLY_LINES = 6, 600, 8
+local REPLY_BYTES, REPLY_LINES = 600, 8
 local kinds = { agent = '에이전트', task = '하위 작업', terminal = '터미널' }
 
 local function excerpt(text)
@@ -24,16 +24,15 @@ end
 
 local function activity(parent, node, ctx)
     local block, head = section(parent, 'activity', '최근 도구 활동')
-    local total = #node.events
-    local count = math.min(total, EVENT_LIMIT)
+    local count = #node.events
     if count == 0 then
         ctx.label(block, 'empty', 'inspector-empty', '관측된 도구 활동이 없어요.')
         return
     end
-    ctx.label(head, 'count', 'inspector-count', if total > count or (node.tools and node.tools > count)
+    ctx.label(head, 'count', 'inspector-count', if node.tools and node.tools > count
         then '최근 ' .. count .. '건만' else count .. '건 관측')
     local rail = el(block, 'events', 'ul', {class = 'inspector-events', ['aria-label'] = '관측된 활동, 최신순'})
-    for i = total, total - count + 1, -1 do
+    for i = count, 1, -1 do
         local event = node.events[i]
         local step = el(rail, i, 'li', {class = 'inspector-event ' .. event.state})
         el(step, 'dot', 'span', {class = 'inspector-dot', ['aria-hidden'] = 'true'})

@@ -259,10 +259,15 @@ local function composer(cx, pane, id)
     return c
 end
 
--- The inline base surface `id` ready to take one TSP send: nothing over it
--- and one sendable, empty editor. Returns the composer, else nil and why.
-local function sendable(cx, pane, id)
-    if not layerFree(cx, pane, id) then return nil, OVERLAY end
+local function idle(block)
+    return block and block.state == "idle" and not str(block.delivery_error)
+end
+
+-- Tern would queue behind a sheet or a typed draft. Require the same idle
+-- inline surface and one empty editor for both settings and a prompt.
+local function sendable(cx, pane, block, id, mode, notIdle)
+    if not idle(block) then return nil, notIdle end
+    if mode ~= "inline" or not layerFree(cx, pane, id) then return nil, OVERLAY end
     local c = composer(cx, pane, id)
     if not c or c.editors ~= 1 then return nil, NOT_SENDABLE end
     if c.typed then return nil, PANE_DRAFT end
@@ -274,14 +279,21 @@ end
 local function read(cx, pane, last)
     local ok, list = pcall(cx.agents.transcript, cx.agents, pane, { last = last })
     if not ok or type(list) ~= "table" then return nil, 0 end
-    local out = {}
-    for i = math.max(1, #list - last + 1), #list do
+    -- Each transcript is a fresh Tern snapshot. Compact it in place without
+    -- retaining tool arguments or output in the pending prompt's `before`.
+    local kept, total = 0, #list
+    for i = math.max(1, total - last + 1), total do
         local m = list[i]
         if type(m) == "table" and (m.role == "user" or m.role == "assistant") and str(m.text) then
-            out[#out + 1] = { role = m.role, text = m.text }
+            local role, text = m.role, m.text
+            table.clear(m)
+            m.role, m.text = role, text
+            kept += 1
+            list[kept] = m
         end
     end
-    return out, #list
+    for i = kept + 1, total do list[i] = nil end
+    return list, total
 end
 
 -- A message as shown: bounded plain text, `cut` when clipped; nil if empty.
@@ -355,8 +367,7 @@ end
 -- Binds a prepared block's surface once it idles inline, free and sendable.
 local function confirm(cx, t)
     local block, id, mode = fresh(cx, t)
-    if not block or block.state ~= "idle" or str(block.delivery_error) or mode ~= "inline" then return end
-    local c = sendable(cx, t.pane, id)
+    local c = sendable(cx, t.pane, block, id, mode)
     if c then t.surface, t.effort = id, c.effort or t.effort end
 end
 
@@ -441,7 +452,7 @@ end
 -- when that read succeeded, the window read.
 local function retire(cx, t, block)
     block = block or fresh(cx, t)
-    if not block or block.state ~= "idle" or str(block.delivery_error) then return false end
+    if not idle(block) then return false end
     t.state, t.delivery = "idle", nil
     local window = reload(cx, t, block)
     if window and t.pending then
@@ -731,17 +742,9 @@ local function base(cx)
         lose(t)
         return nil, LOST, false
     end
-    if str(block.delivery_error) then return nil, NOT_IDLE, false end
-    local c, why
-    if block.state ~= "idle" then
-        why = NOT_IDLE
-    elseif mode ~= "inline" then
-        why = OVERLAY
-    else
-        c, why = sendable(cx, t.pane, id)
-    end
+    local c, why = sendable(cx, t.pane, block, id, mode, NOT_IDLE)
     if not c then
-        if starting then return nil, nil, true end
+        if starting and not str(block.delivery_error) then return nil, nil, true end
         return nil, why, false
     end
     t.surface, t.model, t.effort = id, t.model or str(block.model), c.effort or t.effort
@@ -758,7 +761,7 @@ local function guard(cx, surface)
     if not t or t.lost or t.pane ~= S.hold then return nil, LOST end
     local block = fresh(cx, t, surface)
     if not block then return nil, LOST end
-    if block.state ~= "idle" or str(block.delivery_error) then return nil, NOT_IDLE end
+    if not idle(block) then return nil, NOT_IDLE end
     return true
 end
 
@@ -895,11 +898,7 @@ local function send(cx, board, value)
     -- A send ends any change window the sheet left open, adopted or not.
     settleModel(t)
     if not block then lose(t); S.error = LOST; return false end
-    if block.state ~= "idle" or str(block.delivery_error) then S.error = NOT_READY; return false end
-    -- Tern would hold the prompt behind any sheet or dialog, or under text
-    -- typed in the original pane: never queue it there.
-    if mode ~= "inline" then S.error = OVERLAY; return false end
-    local c, why = sendable(cx, t.pane, id)
+    local c, why = sendable(cx, t.pane, block, id, mode, NOT_READY)
     if not c then S.error = why; return false end
     t.effort = c.effort or t.effort
     local before = read(cx, t.pane, ECHO)

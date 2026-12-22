@@ -3,10 +3,11 @@ use std::fmt;
 
 use cataly_protocol::{MAX_BLOCKS, MAX_TEXT};
 use serde::Deserialize;
-use serde::de::{self, Deserializer, SeqAccess, Visitor};
+use serde::de::{self, Deserializer, Visitor};
 use serde_json::value::RawValue;
 
 use self::Error::{Cancellation, Exit, Oversize, Protocol};
+use super::{Part, content, object};
 
 #[derive(Debug, PartialEq, Eq)]
 pub(in crate::probe::local) enum Error {
@@ -31,19 +32,12 @@ struct Assistant<'a> {
     #[serde(borrow)]
     content: &'a RawValue,
 }
-#[derive(Deserialize)]
-struct Part<'a> {
-    #[serde(rename = "type")]
-    kind: &'a str,
-    #[serde(borrow)]
-    text: Option<&'a RawValue>,
-}
 
 pub(in crate::probe::local) fn read_text(
     message: &RawValue,
     source: Source,
 ) -> Result<String, Error> {
-    let a: Assistant = super::object(message.get()).map_err(|_| Protocol)?;
+    let a: Assistant = object(message.get()).map_err(|_| Protocol)?;
     if !a.content.get().starts_with('[') {
         return Err(Protocol);
     }
@@ -59,75 +53,50 @@ pub(in crate::probe::local) fn read_text(
         "error" => return Err(Exit),
         _ => return Err(Protocol),
     }
-    let mut parts = Parts {
-        rpc,
-        chat,
-        text: String::new(),
-        failure: Protocol,
-    };
-    serde_json::Deserializer::from_str(a.content.get())
-        .deserialize_seq(&mut parts)
-        .map_err(|_| parts.failure)?;
-    if parts.text.trim().is_empty() || parts.text.contains('\0') {
+    // Unlike excerpts, preserve every text byte and reject unknown parts.
+    // The RPC count limit must not invalidate previously saved reviews.
+    let mut text = String::new();
+    let mut count = 0;
+    content::parts(a.content, Protocol, |raw| {
+        if rpc && count == MAX_BLOCKS {
+            return Err(Oversize);
+        }
+        count += 1;
+        let part = object::<Part>(raw.get()).map_err(|_| Protocol)?;
+        match part.kind {
+            "text" => serde_json::Deserializer::from_str(part.text.ok_or(Protocol)?.get())
+                .deserialize_str(Append(&mut text))
+                .map_err(|_| Protocol)?,
+            "thinking" if !chat => {
+                if let Some(raw) = part.text {
+                    validate_hidden_text(raw)?;
+                }
+                Ok(())
+            }
+            _ => Err(Protocol),
+        }
+    })?;
+    if text.trim().is_empty() || text.contains('\0') {
         return Err(Protocol);
     }
-    Ok(parts.text)
+    Ok(text)
 }
 
-// Unlike transcript excerpts, final answers must preserve every text byte
-// (including persistence notices) and reject unknown or redacted part types.
-struct Parts {
-    rpc: bool,
-    chat: bool,
-    text: String,
-    // Keep limit failures distinct across serde's error boundary.
-    failure: Error,
-}
+struct Append<'a>(&'a mut String);
 
-impl<'de> Visitor<'de> for &mut Parts {
-    type Value = ();
+impl<'de> Visitor<'de> for Append<'_> {
+    type Value = Result<(), Error>;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("assistant content array or text string")
+        f.write_str("answer text")
     }
 
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
-        // The RPC count limit must not invalidate previously saved reviews.
-        let mut count = 0;
-        while let Some(raw) = seq.next_element::<&RawValue>()? {
-            if count == MAX_BLOCKS && self.rpc {
-                self.failure = Oversize;
-                return Err(de::Error::custom("too many content parts"));
-            }
-            count += 1;
-            let part = super::object::<Part>(raw.get())
-                .map_err(|_| de::Error::custom("invalid content part"))?;
-            match part.kind {
-                "text" => {
-                    let raw = part.text.ok_or_else(|| de::Error::missing_field("text"))?;
-                    serde_json::Deserializer::from_str(raw.get())
-                        .deserialize_str(&mut *self)
-                        .map_err(|_| de::Error::custom("invalid answer text"))?;
-                }
-                "thinking" if !self.chat => {
-                    if let Some(raw) = part.text {
-                        validate_hidden_text(raw)
-                            .map_err(|_| de::Error::custom("invalid thinking text"))?;
-                    }
-                }
-                _ => return Err(de::Error::custom("unexpected content part")),
-            }
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+        if value.len() > MAX_TEXT - self.0.len() {
+            return Ok(Err(Oversize));
         }
-        Ok(())
-    }
-
-    fn visit_str<E: de::Error>(self, value: &str) -> Result<(), E> {
-        if value.len() > MAX_TEXT - self.text.len() {
-            self.failure = Oversize;
-            return Err(E::custom("answer too large"));
-        }
-        self.text.push_str(value);
-        Ok(())
+        self.0.push_str(value);
+        Ok(Ok(()))
     }
 }
 

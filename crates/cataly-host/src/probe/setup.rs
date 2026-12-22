@@ -95,17 +95,17 @@ pub(super) async fn negotiate(
         return Err(Failure::Protocol);
     }
     *stage = Stage::State;
-    let filter: &[u8] = if draft {
-        b"{\"type\":\"set_event_filter\",\"id\":\"set_event_filter\",\"events\":[\"message_end\",\"tool_execution_start\",\"tool_execution_end\"],\"messageUpdates\":\"delta\"}\n"
+    let filter = if draft {
+        rpc::DRAFT_EVENTS
     } else {
-        b"{\"type\":\"set_event_filter\",\"id\":\"set_event_filter\",\"events\":[\"message_update\",\"message_end\"],\"messageUpdates\":\"delta\"}\n"
+        rpc::ANSWER_EVENTS
     };
     for (id, command) in [
         ("probe", rpc::GET_STATE),
-        ("set_auto_retry", b"{\"type\":\"set_auto_retry\",\"id\":\"set_auto_retry\",\"enabled\":false}\n"),
-        ("set_cache_warming", b"{\"type\":\"set_cache_warming\",\"id\":\"set_cache_warming\",\"mode\":\"off\"}\n"),
-        ("set_auto_compaction", b"{\"type\":\"set_auto_compaction\",\"id\":\"set_auto_compaction\",\"enabled\":false}\n"),
-        ("set_event_filter", filter),
+        rpc::AUTO_RETRY_OFF,
+        rpc::CACHE_WARMING_OFF,
+        rpc::AUTO_COMPACTION_OFF,
+        filter,
     ] {
         let state = id == "probe";
         if !state {
@@ -133,7 +133,9 @@ pub(super) async fn negotiate(
                 Ok(Signal::Ignore) => continue,
                 Ok(Signal::StorageFailed) => return Err(Failure::Storage),
                 Ok(Signal::Session) if state => break,
-                Err(()) if state && route.history.is_some() && empty_advisor_reset(line) => continue,
+                Err(()) if state && route.history.is_some() && empty_advisor_reset(line) => {
+                    continue;
+                }
                 _ => return Err(Failure::Protocol),
             }
         }

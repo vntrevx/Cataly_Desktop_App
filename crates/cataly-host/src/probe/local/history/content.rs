@@ -1,22 +1,13 @@
 use std::fmt;
 
 use cataly_protocol::{Fault, PieceKind};
-use serde::Deserialize;
 use serde::de::{self, Deserializer, SeqAccess, Visitor};
 use serde_json::value::RawValue;
 
-use super::{Message, object};
+use super::{Message, Part, object};
 
 // OMP 19.7.1 session-persistence.ts detects truncation per string, not per message.
 const NOTICE: &str = "\n\n[Session persistence truncated large content]";
-
-#[derive(Deserialize)]
-struct Part<'a> {
-    #[serde(rename = "type")]
-    kind: &'a str,
-    #[serde(borrow)]
-    text: Option<&'a RawValue>,
-}
 
 enum Field<'a> {
     Text(&'a RawValue),
@@ -65,42 +56,53 @@ pub(super) fn decode(
     if role == PieceKind::User && content.get().starts_with('"') {
         piece(Field::Text(content))?;
     } else {
-        let mut de = serde_json::Deserializer::from_str(content.get());
-        let mut fault = None;
-        let result = de.deserialize_seq(Parts {
-            piece: &mut piece,
-            fault: &mut fault,
-        });
-        if let Some(fault) = fault {
-            return Err(fault);
-        }
-        result.map_err(|_| Fault::Protocol)?;
+        parts(content, Fault::Protocol, |raw| {
+            let part = object::<Part>(raw.get()).map_err(|_| Fault::Protocol)?;
+            piece(match part.kind {
+                "text" => Field::Text(part.text.ok_or(Fault::Protocol)?),
+                "thinking" | "redacted_thinking" => Field::Gap(PieceKind::Thinking),
+                "toolCall" | "toolResult" => Field::Gap(PieceKind::Tool),
+                "image" | "audio" => Field::Gap(PieceKind::Media),
+                _ => Field::Gap(PieceKind::Unknown),
+            })
+        })?;
     }
     if emitted { Ok(()) } else { Err(Fault::NotText) }
 }
 
-struct Parts<'a> {
-    piece: &'a mut dyn FnMut(Field<'_>) -> Result<(), Fault>,
-    fault: &'a mut Option<Fault>,
+// Stream one raw part at a time. Callers can enforce a count limit before
+// decoding an object, and their first rejection survives serde's error boundary.
+pub(super) fn parts<E>(
+    content: &RawValue,
+    protocol: E,
+    visit: impl FnMut(&RawValue) -> Result<(), E>,
+) -> Result<(), E> {
+    let mut parts = Parts {
+        visit,
+        failure: protocol,
+    };
+    serde_json::Deserializer::from_str(content.get())
+        .deserialize_seq(&mut parts)
+        .map_err(|_| parts.failure)
 }
 
-impl<'de> Visitor<'de> for Parts<'_> {
+struct Parts<F, E> {
+    visit: F,
+    failure: E,
+}
+
+impl<'de, F, E> Visitor<'de> for &mut Parts<F, E>
+where
+    F: FnMut(&'de RawValue) -> Result<(), E>,
+{
     type Value = ();
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("content array")
     }
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
         while let Some(raw) = seq.next_element::<&RawValue>()? {
-            let part = object::<Part>(raw.get()).map_err(|_| de::Error::custom("invalid part"))?;
-            let field = match part.kind {
-                "text" => Field::Text(part.text.ok_or_else(|| de::Error::missing_field("text"))?),
-                "thinking" | "redacted_thinking" => Field::Gap(PieceKind::Thinking),
-                "toolCall" | "toolResult" => Field::Gap(PieceKind::Tool),
-                "image" | "audio" => Field::Gap(PieceKind::Media),
-                _ => Field::Gap(PieceKind::Unknown),
-            };
-            (self.piece)(field).map_err(|fault| {
-                *self.fault = Some(fault);
+            (self.visit)(raw).map_err(|fault| {
+                self.failure = fault;
                 de::Error::custom("content rejected")
             })?;
         }

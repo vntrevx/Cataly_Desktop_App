@@ -7,6 +7,7 @@ use serde_json::value::RawValue;
 
 use super::Failure::{self, Cancellation, Exit, Oversize, Protocol};
 use super::{Role, obj, validate_hidden_text};
+use crate::rpc::present;
 
 const MAX_ID_BYTES: usize = 256;
 
@@ -29,11 +30,6 @@ struct Update<'a> {
     message: &'a RawValue,
     #[serde(borrow, rename = "assistantMessageEvent")]
     event: &'a RawValue,
-}
-
-// Optional wire fields may be absent, but an explicit null is not an omission.
-fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(de: D) -> Result<Option<T>, D::Error> {
-    T::deserialize(de).map(Some)
 }
 
 // An internally tagged serde enum would buffer the event, including private text.
