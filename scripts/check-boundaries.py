@@ -1,4 +1,4 @@
-"""Check direct workspace edges, including target, build and dev dependencies."""
+"""Keep the desktop's only Rust target a private, file-only worker."""
 import json
 import subprocess
 import sys
@@ -6,23 +6,26 @@ from pathlib import Path
 
 
 ALLOWED = {
-    "cataly-core": set(),
-    "cataly-protocol": set(),
-    "cataly-host": {"cataly-core", "cataly-protocol"},
-    "cataly-desktop": {"cataly-protocol"},
+    None: {"rustix", "serde", "serde_json", "similar", "libc"},
+    "dev": {"tempfile"},
 }
 
 
 def violations(metadata):
-    members = set(metadata["workspace_members"])
-    packages = {p["name"]: p for p in metadata["packages"] if p["id"] in members}
-    if set(packages) != ALLOWED.keys() or len(packages) != len(members):
+    packages = metadata["packages"]
+    if len(packages) != 1 or packages[0]["name"] != "cataly-tern":
         yield "Unclassified workspace membership; review the dependency policy"
-    for name, package in packages.items():
-        for dep in package["dependencies"]:
-            target = dep["name"]  # Cargo retains the original name for renamed dependencies.
-            if target in packages and target not in ALLOWED.get(name, set()):
-                yield f"{name} -> {target} ({dep['kind'] or 'normal'}, {dep['target'] or 'all'})"
+        return
+    worker = packages[0]
+    if worker["publish"] != []:
+        yield "The Cataly file worker must remain private"
+    targets = [(t["name"], t["kind"]) for t in worker["targets"] if t["kind"] != ["test"]]
+    if targets != [("cataly-tern", ["bin"])]:
+        yield f"Unexpected production targets: {targets}"
+    for dep in worker["dependencies"]:
+        # Metadata names the original crate even for renamed or target-specific deps.
+        if dep.get("path") or dep["name"] not in ALLOWED.get(dep["kind"], ()):
+            yield f"Unclassified dependency: {dep['name']} ({dep['kind'] or 'normal'}, {dep['target'] or 'all'})"
 
 
 if __name__ == "__main__":

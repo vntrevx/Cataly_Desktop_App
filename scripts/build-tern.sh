@@ -44,7 +44,7 @@ tar -xf "$work/source.tar" -C "$work"
         -p tern --bin tern --no-default-features --features workplane,devtools)
 rm -rf -- "$work"
 trap - EXIT HUP INT TERM
-cargo build --locked --profile "$profile" -p cataly-host --bin cataly-tern
+cargo build --locked --profile "$profile" --bin cataly-tern
 out=$profile
 if [ "$profile" = dev ]; then out=debug; fi
 umask 022

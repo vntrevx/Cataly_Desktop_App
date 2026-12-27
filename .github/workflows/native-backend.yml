@@ -1,4 +1,4 @@
-name: Native backend
+name: macOS worker
 
 on:
   push:
@@ -23,56 +23,16 @@ jobs:
           persist-credentials: false
       - name: Fetch locked dependencies for the native toolchain
         run: |
+          rustup component add rustfmt clippy
           rustc -vV
+          cargo -vV
+          cargo fmt --version
+          cargo clippy --version
           cargo fetch --locked --target "$(rustc -vV | awk '/^host:/ { print $2 }')"
-      - name: Test offline, confined diagnostics and real OMP against a synthetic loopback peer
-        shell: bash
+      - name: Run the gate without outbound IP connections
         run: |
-          set -euo pipefail
-          umask 077
-          scratch=$(mktemp -d "$HOME/.cataly-ci.XXXXXXXX")
-          trap 'rm -rf -- "$scratch"' EXIT
-          # These pins identify test artifacts, not a runtime version policy.
-          release=19.8.4
-          case $(uname -m) in
-            arm64)
-              arch=arm64
-              engine_sha=cf46730001de879bbceafdfbd7f1d915bf09ba3be5df55bb8c8eee8b42687bc8
-              module_sri='M9UM6j4NpOpqHlKhpjay0D1Gg+TqJwbFsVXF6tPmbqzhKSHmNdcET1s4F4sTzBZxnEY9mRCIQGhxN5g0RC0Glw==' ;;
-            x86_64)
-              arch=x64
-              engine_sha=021753ec6ba30583866f1c2026594f0779ca9ddc99cf3a88a705e545fd299014
-              module_sri='5FGh/gZNiVqM/AqL/1+Qx2A9QO1NhJMzHJD/4rwu5HvCsPor0qORAT3jvbKtFqxiL0O/YdrBUuttqZhozn7Ccw==' ;;
-            *) exit 1 ;;
-          esac
-          fetch() {
-            curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 240 -o "$2" "$1"
-          }
-          fetch "https://github.com/can1357/oh-my-pi/releases/download/v$release/omp-darwin-$arch" "$scratch/omp"
-          printf '%s  %s\n' "$engine_sha" "$scratch/omp" | shasum -a 256 -c -
-          package="pi-natives-darwin-$arch"
-          fetch "https://registry.npmjs.org/@oh-my-pi/$package/-/$package-$release.tgz" "$scratch/module.tgz"
-          test "$(openssl dgst -sha512 -binary "$scratch/module.tgz" | openssl base64 -A)" = "$module_sri"
-          addon="pi_natives.darwin-$arch.node"
-          tar -xOf "$scratch/module.tgz" "package/$addon" > "$scratch/$addon"
-          chmod 700 "$scratch/omp"
-          for component in "$scratch/omp" "$scratch/$addon"; do
-            # Only sign an unsigned CI copy. Never replace an existing signature.
-            if ! codesign -d "$component" 2>/dev/null; then
-              codesign --sign - "$component"
-            fi
-            codesign --verify --strict "$component"
-          done
-          # The runner can pass its own open descriptors to this shell.
-          # Start the gate with stdio only. The inherited-FD rejection test
-          # still injects a descriptor inside the gate.
-          python3 - "$scratch/omp" <<'PY'
-          import subprocess
-          import sys
-
-          gate = subprocess.run(
-              ["./scripts/check-macos.sh", "--package", sys.argv[1] + ".release", sys.argv[1]],
-              stdin=subprocess.DEVNULL, close_fds=True,
-          )
-          sys.exit(gate.returncode)
-          PY
+          /usr/bin/env -i HOME="$HOME" PATH="$PATH" TMPDIR="$TMPDIR" \
+            CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" \
+            LANG=en_US.UTF-8 CI=true /usr/bin/sandbox-exec \
+            -p '(version 1)(allow default)(deny network-outbound (remote ip "*:*"))' \
+            ./scripts/check-worker.sh </dev/null
