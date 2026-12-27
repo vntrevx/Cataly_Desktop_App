@@ -15,13 +15,15 @@ local function inline(surface, id)
     return type(surface) == "table" and surface.id == id and surface.mode == "inline" and surface.role == "omp.session"
 end
 
-local function walk(node, visit, context)
+-- Context follows a branch; a shared result lets frequent Live reads use
+-- the same visitor without allocating a new closure per sample.
+local function walk(node, visit, context, result)
     if type(node) ~= "table" then return end
     local p = if type(node.p) == "table" then node.p else EMPTY
     if p.hidden == true then return end
-    context = visit(node, p, context) or context
+    context = visit(node, p, context, result) or context
     if type(node.c) == "table" then
-        for _, child in ipairs(node.c) do walk(child, visit, context) end
+        for _, child in ipairs(node.c) do walk(child, visit, context, result) end
     end
 end
 

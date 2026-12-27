@@ -55,7 +55,31 @@ end
 local function ring(parent)
     el(parent, 'ring', 'span', { class = 'halo-ring', ['aria-hidden'] = 'true' })
 end
-local panelControls = {el=el, label=label, button=button, ring=ring, icon=icon, render=function(ui) render(ui) end}
+local modal = {tier = 'modal', trap = 'modal'}
+local function deskFrame(app, key, props, dismiss)
+    local layer = el(app, key, 'div', {class = 'desk-layer', layer = modal, on = {dismiss = dismiss}})
+    props['aria-modal'] = 'true'
+    local sheet = el(layer, 'dialog', 'section', props)
+    return sheet, el(sheet, 'header', 'header', {class = 'desk-head'})
+end
+
+local function deskHeading(head, glyph, title, titleId, dismiss, endCall, disabled)
+    local row = el(head, 'top', 'div', {class = 'desk-head-row'})
+    icon(el(row, 'mark', 'div', {class = 'desk-emblem', ['aria-hidden'] = 'true'}), glyph)
+    el(row, 'title', 'h2', {id = titleId, class = 'desk-title', text = title})
+    return button(row, 'close', 'icon desk-close', if endCall then '통화 종료 (Esc)' else '닫기 (Esc)', 'x', dismiss, disabled)
+end
+
+local function handoff(parent, key, class, name, title, run, disabled)
+    local b = el(parent, key, 'button', {class = class, keys = {enter = 'stay', ['shift+enter'] = 'stay'},
+        ['aria-keyshortcuts'] = 'Space', title = 'Space 키로 ' .. title, disabled = if disabled then 'true' else nil,
+        on = {click = run, shortcut = function() end}})
+    icon(b, 'terminal')
+    label(b, 'label', 'btn-label', name)
+end
+
+local panelControls = {el=el, label=label, button=button, ring=ring, icon=icon, render=function(ui) render(ui) end,
+    deskFrame=deskFrame, deskHeading=deskHeading, handoff=handoff}
 local function active()
     return byKey[selected]
 end
@@ -570,27 +594,24 @@ local function sendProblem(d, text)
     return drafts.problem(d, text)
 end
 
-local function openPicker(ui, c, kind, consume, shortcutGesture)
-    if scheduled() or not canSend(c, kind) then return end
-    local d = drafts.draft(c.draftKey)
-    if consume and d and #d.files == 0 and menuCommand(d.text) == kind then drafts.setText(d, '') end
-    -- Prevent the underlying field from handling a menu keystroke as an edit.
-    if consume or shortcutGesture then editorRevision += 1 end
-    pickerRequest = kind
-    ui.focus('app')
-    ui.send(c.token, 'picker-open', kind)
-    render(ui)
+local function canOpenMenu(c, kind, gesture)
+    if kind ~= 'voice' then return not scheduled() and canSend(c, kind) end
+    -- Only the mic can also dictate during work or reopen a pending call.
+    return canSend(c) or (not gesture and (canSend(c, 'steer') or (data.livePending and canAttach(c))))
 end
 
-local function openVoice(ui, c, consume)
-    if dialog or not (canSend(c) or canSend(c, 'steer') or (data.livePending and canAttach(c))) then return end
-    if consume then
-        drafts.setText(drafts.draft(c.draftKey), '')
-        editorRevision += 1
+local function openMenu(ui, c, kind, gesture)
+    if dialog or not canOpenMenu(c, kind, gesture) then return end
+    if gesture == 'command' then
+        local d = drafts.draft(c.draftKey)
+        if not d or #d.files > 0 or menuCommand(d.text) ~= kind then return end
+        drafts.setText(d, '')
     end
-    voiceRequest = true
+    -- Prevent the underlying field from handling a menu keystroke as an edit.
+    if gesture then editorRevision += 1 end
+    if kind == 'voice' then voiceRequest = true else pickerRequest = kind end
     ui.focus('app')
-    ui.send(c.token, 'voice-open', '')
+    if kind == 'voice' then ui.send(c.token, 'voice-open', '') else ui.send(c.token, 'picker-open', kind) end
     render(ui)
 end
 
@@ -621,8 +642,7 @@ local function submit(ui, c, d, route)
     if dialog or not sameChat(c) or sendProblem(d, d.text) ~= nil then return end
     local kind = menuCommand(d.text)
     if kind then
-        if route or not canSend(c, kind) then return end
-        if kind == 'voice' then openVoice(ui, c, true) else openPicker(ui, c, kind, true) end
+        if not route then openMenu(ui, c, kind, 'command') end
         return
     end
     if not canSend(c, route) then return end
@@ -645,7 +665,7 @@ local function submit(ui, c, d, route)
 end
 
 local liveControls = {
-    label = label, button = button, icon = icon, submit = submit, join = join, render = panelControls.render,
+    label = label, button = button, handoff = handoff, submit = submit, join = join, render = panelControls.render,
     blocked = function() return blocked() or data.paused or data.error or dialog ~= nil end,
 }
 
@@ -666,12 +686,12 @@ local function chatComposer(parent, c)
         on = {
             shortcut = function(ui, ev)
                 if ev.value == 'send' then submit(ui, c, d)
-                elseif ev.value == 'models' and not dialog then openPicker(ui, c, 'switch', false, true) end
+                elseif ev.value == 'models' then openMenu(ui, c, 'switch', 'shortcut') end
             end,
             keydown = function(ui, ev)
                 if linuxExitKey(ev) then requestExit(ui)
                 elseif ev.alt and not ev.shift and not ev.primary and not ev.secondary and ev.value:lower() == 'p' then
-                    if not dialog then openPicker(ui, c, 'switch', false, true) end
+                    openMenu(ui, c, 'switch', 'shortcut')
                 elseif ev.value == 'Enter' and not ev.shift and menuCommand(d.text) then
                     submit(ui, c, d)
                 end
@@ -707,17 +727,17 @@ local function chatComposer(parent, c)
     local locked = not canSend(c)
     button(actions, 'attach', 'icon attach-open', '파일 첨부', 'paperclip', function(ui) showPanel(ui, 'attach') end, not canAttach(c))
     button(actions, 'voice', 'icon voice-open', '받아쓰기와 Live 음성 대화', 'mic',
-        function(ui) openVoice(ui, c) end, locked and not canSend(c, 'steer') and not (data.livePending and canAttach(c)))
+        function(ui) openMenu(ui, c, 'voice') end, not canOpenMenu(c, 'voice'))
     el(actions, 'root', 'span', {class = 'small grow ellipsis chat-project-path',
         text = c.root or '작업 폴더 확인 필요', title = c.root})
     button(actions, 'agents', 'flat agent-settings', '에이전트', 'team',
-        function(ui) openPicker(ui, c, 'agents') end, locked or scheduled())
+        function(ui) openMenu(ui, c, 'agents') end, locked or scheduled())
     button(actions, 'roles', 'icon role-settings', '모델과 역할 설정  ·  /model', 'adjust',
-        function(ui) openPicker(ui, c, 'roles') end, locked or scheduled())
+        function(ui) openMenu(ui, c, 'roles') end, locked or scheduled())
     local model = c.model or 'OMP 기본 설정'
     if c.effort then model ..= '  ·  ' .. (effortNames[c.effort] or c.effort) end
     button(actions, 'model', 'flat model-name', model, 'down',
-        function(ui) openPicker(ui, c, 'switch') end, scheduled() or not canSend(c, 'switch'))
+        function(ui) openMenu(ui, c, 'switch') end, not canOpenMenu(c, 'switch'))
     if c.canInterrupt then
         button(actions, 'stop', 'icon submit stop', '응답 중지', 'stop', function(ui)
             if sameChat(c) and not blocked() and not data.paused then
@@ -735,7 +755,7 @@ local function chatComposer(parent, c)
     end
     local hint = el(dock, 'hint', 'div', {class = 'row send-hint'})
     if problem and problem ~= '' then label(hint, 'limit', 'small waiting', problem)
-    elseif command and (not canSend(c, command) or (command ~= 'voice' and scheduled())) then
+    elseif command and not canOpenMenu(c, command, 'command') then
         label(hint, 'cmd', 'small', '이 명령은 응답이나 예약이 끝난 뒤 사용할 수 있어요.')
     elseif command == 'voice' then label(hint, 'cmd', 'small working', 'Enter로 음성 열기  ·  통화는 아직 시작하지 않아요.')
     elseif command then label(hint, 'cmd', 'small working', 'Enter로 설정 열기  ·  메시지로 전송하지 않아요.')
@@ -1079,9 +1099,9 @@ end
 switchPicker = function(ui, kind)
     if blocked() or data.reviewing or data.paused then return end
     local c = data.chat
-    if c and not scheduled() and canSend(c, kind) then
+    if c and canOpenMenu(c, kind) then
         closePanel(ui)
-        openPicker(ui, c, kind)
+        openMenu(ui, c, kind)
     elseif page ~= 2 then
         closePanel(ui)
         openChat(ui, if c and c.root == data.root then 'show' else 'new')
@@ -1124,7 +1144,8 @@ inspectorControls = {
     current = function(n) return n ~= nil and n == inspected() and results.current(n) end,
 }
 local dialogControls = {
-    label = label, button = button, icon = icon, render = function(ui) render(ui) end, close = closePanel,
+    label = label, button = button, icon = icon, render = panelControls.render, close = closePanel,
+    deskFrame = deskFrame, deskHeading = deskHeading,
     choose = choose, openChat = openChat, navigate = navigate, copy = copy, theme = toggleTheme,
     show = showPanel, jump = jump, switchPicker = switchPicker, leaveReview = leaveReview,
 }

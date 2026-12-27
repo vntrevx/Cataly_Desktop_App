@@ -40,28 +40,32 @@ local function count(group, n, unresolved)
     end
 end
 
-local function summary(board, roots)
-    local paths, groups, unresolved = {}, {}, {}
-    local total, missing = 0, 0
+local function summary(board, roots, scopeOnly)
+    local paths, total, missing = {}, 0, 0
+    local groups, unresolved
+    if not scopeOnly then groups, unresolved = {}, {} end
     for _, n in board.nodes do
-        if n.delivery then unresolved[n.pane] = true end
         local path = roots[n.pane]
         if not path or path == '' then missing += 1; continue end
-        local group = paths[path]
-        if not group then
+        local index = paths[path]
+        if not index then
             total += 1
-            if total <= NAMED then
-                group = {name = shortName(path, total)}
-                groups[total] = group
-            else
-                group = groups[NAMED + 1] or {}
-                groups[NAMED + 1] = group
-            end
-            paths[path] = group
+            -- Only the spoken counts share an overflow group, never identity.
+            index = math.min(total, NAMED + 1)
+            paths[path] = index
         end
+        if scopeOnly then continue end
+        local group = groups[index]
+        if not group then
+            group = if index <= NAMED then {name = shortName(path, index)} else {}
+            groups[index] = group
+        end
+        if n.delivery then unresolved[n.pane] = true end
         count(group, n, unresolved[n.pane])
     end
     if total == 0 then return nil end
+    local fresh = {paths = paths, total = total, session = board.session, root = board.root}
+    if scopeOnly then return fresh end
     local parts, names = {'프로젝트 ' .. total .. '개'}, {}
     for _, group in groups do
         local name = group.name or ('나머지 ' .. (total - NAMED) .. '개 프로젝트')
@@ -76,7 +80,8 @@ local function summary(board, roots)
     end
     if missing > 0 then parts[#parts + 1] = '폴더 미확인 ' .. missing .. '건' end
     if board.truncated or board.attentionPartial then parts[#parts + 1] = '확인한 범위만 포함했어요' end
-    return {paths = paths, total = total, session = board.session, root = board.root, text = table.concat(parts, '. ') .. '.'}
+    fresh.text = table.concat(parts, '. ') .. '.'
+    return fresh
 end
 
 -- spd-say -w can leave the server speaking after its client dies; -C cancels
@@ -158,9 +163,12 @@ local function project(board, roots)
     -- again; a running or stopping job still needs every scope check.
     local fresh = board.localHost and not board.error and not board.reviewing and not board.paused
         and not board.picker and not board.voice and (job or not (board.chat and board.chat.visible))
-        and summary(board, roots)
+        and summary(board, roots, job ~= nil)
     if not fresh then hide(); board.brief = nil; return end
-    if not sameScope(fresh) then hide() end
+    if not sameScope(fresh) then
+        hide()
+        if not fresh.text then fresh = summary(board, roots) end
+    end
     -- Keep the exact preview being read while live counts elsewhere change.
     if not current or (not job and current.text ~= fresh.text) then
         current = fresh

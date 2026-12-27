@@ -53,12 +53,8 @@ local function phase(parent, chat, current, sending, ctx, live)
     if not current or sending or chat.pending or current.delivery then return end
     if state == 'waiting' or state == 'setup' then
         local setup = state == 'setup'
-        local original = el(row, 'original', 'button', {class = 'quiet', keys = {enter = 'stay', ['shift+enter'] = 'stay'},
-            ['aria-keyshortcuts'] = 'Space', title = 'Space 키로 원본에서 확인',
-            disabled = if ctx.blocked() then 'true' else nil,
-            on = {click = function(ui) ctx.join(ui, current, setup) end, shortcut = function() end}})
-        ctx.icon(original, 'terminal')
-        ctx.label(original, 'label', 'btn-label', if setup then 'OMP 설정 열기' else '원본에서 확인')
+        ctx.handoff(row, 'original', 'quiet', if setup then 'OMP 설정 열기' else '원본에서 확인',
+            '원본에서 확인', function(ui) ctx.join(ui, current, setup) end, ctx.blocked())
     elseif state == 'failed' or state == 'unavailable' then
         ctx.button(row, 'original', 'quiet', '원본 터미널 열기', 'terminal', function(ui) ctx.join(ui, current) end,
             ctx.blocked() or not current.source or current.stale or current.cached or current.unread)

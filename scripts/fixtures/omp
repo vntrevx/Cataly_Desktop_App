@@ -167,8 +167,11 @@ def dictation():
             if mode == 'error':
                 emit('dictation_end', captureId=capture, text=text, error='Microphone unavailable: private diagnostic')
                 continue
+            if mode == 'response-first':
+                emit('response', id=m['id'], command=verb, success=True, data={'text': '종료 응답의 임시 문장'})
             emit('dictation_end', captureId=capture, text=text)
-            emit('response', id=m['id'], command=verb, success=True, data={'text': text})
+            if mode != 'response-first':
+                emit('response', id=m['id'], command=verb, success=True, data={'text': text})
             emit('dictation_end', captureId=capture, text='늦은 중복 결과')
         else:
             raise SystemExit('offline fixture: unexpected RPC command')
@@ -420,11 +423,17 @@ class Fixture:
 
     def start_live(self):
         voice_event('live')
-        if voice_case() == 'drop' or self.live:
+        mode = voice_case()
+        if mode == 'drop' or self.live:
             return
         self.live, self.muted = True, False
         if not self.revisions_bound:
             self.bind_revisions()
+        if mode != 'held':
+            self.show_live()
+        status(True)
+
+    def show_live(self):
         # Tern keeps the composer mounted underneath the in-place dialog.
         buttons = [node('call.' + act, 'button', {
             'role': 'omp.btn', 'text': act, 'actions': {'click': act},
@@ -434,12 +443,12 @@ class Fixture:
             node('speech', 'text', {'role': 'omp.app.live.transcript', 'spans': [{'t': '실시간 발화'}]}),
             node('phase', 'row', {'role': 'omp.app.live.phase'}, [
                 node('phase.label', 'text', {'spans': [{'t': 'listening'}]}),
+                node('phase.dot', 'text', {'role': 'omp.app.live.dot', 'text': '·'}),
             ]),
             node('call.model', 'button', {'role': 'omp.app.qbtn', 'text': 'Offline Voice', 'actions': {'click': 'model'}}),
             node('controls', 'row', {'role': 'omp.app.live.controls'}, buttons),
         ])
         self.frame(add('dock', node('dialog', 'col', {'role': 'omp.dock.dialog'}, [card]), 'composer'))
-        status(True)
 
     def control_live(self, action):
         voice_event(action)
@@ -450,9 +459,16 @@ class Fixture:
             phase = 'muted' if self.muted else 'listening'
             self.frame(['set', 'phase.label', {'spans': [{'t': phase}]}])
         elif action == 'end':
-            self.live = False
-            self.frame(['del', 'dialog'])
-            status(False)
+            if voice_case() == 'held':
+                # Acknowledge receipt without removing the native controls yet.
+                self.frame(['set', 'wave', {'value': .25}])
+            else:
+                self.close_live()
+
+    def close_live(self):
+        self.live = False
+        self.frame(['del', 'dialog'])
+        status(False)
 
     def receive(self, verb, value):
         if verb == b"r" and not self.opened and value.get("r") == "hello" and value.get("v") == 1:
@@ -493,6 +509,12 @@ class Fixture:
             return
         if event == b"external-call":
             self.start_live()
+            return
+        if event == b"show-live" and self.live:
+            self.show_live()
+            return
+        if event == b"close-live" and self.live:
+            self.close_live()
             return
         if event == b"no-phase" and self.live:
             self.frame(["del", "phase"])

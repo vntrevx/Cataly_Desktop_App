@@ -173,7 +173,7 @@ local function snapshot(cx)
     roots = byPane
     fresh.shortcut, fresh.sendShortcut = shortcut, sendShortcut
     projects.update(cx, fresh, here)
-    chat.update(cx, fresh, here, voice.model() ~= nil)
+    chat.update(cx, fresh, here, voice.model() ~= nil, voice.observedCall())
     desktop.observeBlocks(fresh, here and here.blocks)
     if reader and (not fresh.localHost or fresh.session ~= readingSession or fresh.root ~= readingRoot) then
         disconnect()
@@ -351,6 +351,15 @@ local function review(cx, op, value)
     publish()
 end
 
+-- The replica already has the board during a voice gesture. Send only the
+-- sheet unless its owner, visibility or the pending call changed.
+local function voiceChanged(view, cx, hadNotice)
+    if not board then return end
+    if not view or view.phase == 'setup' then refresh(cx)
+    elseif hadNotice or board.voice ~= view or board.livePending ~= voice.pending() then publish()
+    else tern.ui.update(mount, {voiceDelta = view}) end
+end
+
 local function handle(ev, cx)
     if not board then return end
     if ev.key == 'workspace' and ev.ev == 'toggle-theme' then
@@ -381,7 +390,7 @@ local function handle(ev, cx)
         return
     end
     if voice.handle(cx, board, ev) then
-        if voice.model() then publish() else refresh(cx) end
+        voiceChanged(voice.model(), cx, hadNotice)
         return
     end
     if voice.model() and ev.ev ~= 'attachments-seen' then return end
@@ -446,11 +455,7 @@ end
 
 desktop.bind(function() return board end, publish)
 briefing.bind(publish)
--- Meter ticks never collect the board or serialize the conversation.
-voice.bind(function(view, cx)
-    if board and cx and view.phase == 'setup' then refresh(cx)
-    elseif board and board.voice == view then tern.ui.update(mount, {voiceDelta = view}) end
-end)
+voice.bind(voiceChanged)
 picker.bind(function(cx)
     if not board then return end
     if picker.active() then publish() else refresh(cx) end

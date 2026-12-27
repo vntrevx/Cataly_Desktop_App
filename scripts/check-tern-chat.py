@@ -489,7 +489,7 @@ def check_voice(project, ctl, expect, panes, deliveries, click, enter):
     untouched()
     events('rpc', 'dictation_start', 'dictation_stop')
 
-    mode.write_text('')
+    mode.write_text('response-first')
     record()
     click('.voice-stop')
     expect('.voice-add')
@@ -581,6 +581,29 @@ def check_voice(project, ctl, expect, panes, deliveries, click, enter):
     expect('.voice-status', '닫혔어요')
     dismiss()
     events('live', 'end')
+
+    # Escape precedes the first card. Keep that card mounted after end so
+    # a second Escape really does encounter the same native controls.
+    mode.write_text('held')
+    click('.voice-open:not([disabled])')
+    click('.voice-live')
+    expect('.voice-status', '시작 확인 중')
+    expect('.chat-state', '응답 중')
+    ctl('key Escape')
+    expect('.voice-status', '종료 확인 중')
+    events('live')
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as revisions:
+        revisions.sendto(b'show-live', str(peer))
+        expect('.voice-orb.level-1')
+        expect('.voice-status', '종료 확인 중')
+        expect('.voice-end', absent=True)
+        events('end')
+        ctl('key Escape')
+        expect('.voice-status', '종료 확인 중')
+        revisions.sendto(b'close-live', str(peer))
+    expect('.voice-status', '닫혔어요')
+    dismiss()
+    events()
     if panes() != active:
         raise AssertionError('Continuing Live created another pane or changed targets')
 
@@ -608,8 +631,10 @@ def check_voice(project, ctl, expect, panes, deliveries, click, enter):
         expect('.voice-status', '듣고 있어요')
         events('live')
         revisions.sendto(b'no-phase', str(peer))
+        expect('.voice-status', 'Live 상태 확인 중')
         expect('.voice-mute[disabled]')
         expect('.voice-end:not([disabled])')
+        events()
         revisions.sendto(b'replace', str(peer))
     expect('.voice-status', '원본 확인 필요')
     expect('.voice-end', absent=True)
@@ -618,7 +643,7 @@ def check_voice(project, ctl, expect, panes, deliveries, click, enter):
     expect('.notice', 'Live 종료 미확인', absent=True)
     events()
     deliveries(0, folder=project)
-    print('PASS: Live disclosure, fresh and bound chat, busy mute/unmute, stop, Escape, '
+    print('PASS: Live disclosure, fresh and bound chat, busy mute/unmute, stop, Escape before and after card, '
           'lost dispatch without retry, replacement surface and draft safety')
 
 

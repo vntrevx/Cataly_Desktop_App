@@ -446,9 +446,13 @@ local function reconcile(cx, t, b, dock, window)
     if window and total and (changed or not instructions.sameTurn(t, window)) then reload(cx, t, b, window, total) end
 end
 
+local function sameCall(t, call)
+    return t and t.surface and t.session == call.session and t.pane == call.pane and t.surface == call.surface
+end
+
 -- Only observe a live handoff on its own visible binding. Never keep a
 -- dock snapshot for a later write; the editor and action ids are guards.
-local function sample(cx, t, b, window)
+local function sample(cx, t, b, window, call)
     t.directEditor, t.directSwitch, t.dockIssue, t.dequeue, t.edit, t.covered = nil, nil, nil, nil, nil, nil
     if not t.surface or t.pending or t.lost then return end
     local working = b.state == "working"
@@ -459,6 +463,12 @@ local function sample(cx, t, b, window)
         return
     end
     if b.state == "waiting_input" or (t.barrier and not t.live and not idle(b)) then return end
+    -- The visible Live card already owns this dock. No composer rights
+    -- underneath it; pending steering still needs its own reconciliation.
+    if working and call and sameCall(t, call) and not t.live and not t.barrier then
+        t.covered = true
+        return
+    end
     local c = queue.base(cx, t.pane, t.surface)
     if c and c.covered then
         t.covered = true
@@ -476,7 +486,7 @@ local function sample(cx, t, b, window)
     t.dequeue, t.edit = instructions.withdrawal(t, c)
 end
 
-local function track(cx, board, here)
+local function track(cx, board, here, call)
     local t = S.target
     if not t or t.lost then return end
     local b, node = here.blocks[t.pane], here.owners[t.pane]
@@ -559,7 +569,7 @@ local function track(cx, board, here)
             or (t.sawWorking and state ~= "working" and (not t.live or state ~= "waiting_input"))) then
             window = reload(cx, t, b)
         end
-        sample(cx, t, b, window)
+        sample(cx, t, b, window, call)
     end
     if state == "working" then t.sawWorking = true end
     local last = str(b.last_message)
@@ -582,7 +592,7 @@ local function track(cx, board, here)
     end
 end
 
-local function update(cx, board, here, capture)
+local function update(cx, board, here, capture, call)
     if not board.localHost then return end
     if S.session ~= board.session then reset(board.session, board.root, board.focused) end
     if not S.target and not S.root then S.root, S.newPane = board.root, board.focused end
@@ -594,7 +604,7 @@ local function update(cx, board, here, capture)
         end
     end
     S.capture = capture
-    track(cx, board, here)
+    track(cx, board, here, call)
     S.capture = nil
     for pane, held in S.held do
         local b, node = here.blocks[pane], here.owners[pane]
@@ -609,7 +619,7 @@ local function update(cx, board, here, capture)
 end
 
 local function originKey(board, t)
-    if not t or t.lost then return nil end
+    if not t or t.lost or t.session ~= board.session then return nil end
     local n = agentNode(board, t.pane)
     return n and (not t.surface or n.surface == t.surface) and n.key or nil
 end
@@ -969,20 +979,25 @@ end
 -- `guard` would refuse a settings change because the agent is not idle.
 local function liveDock(cx, call)
     local t = S.target
-    if not t or t.lost or not t.surface or t.pane ~= call.pane or t.surface ~= call.surface
-        or t.session ~= call.session then return end
+    if not sameCall(t, call) or t.lost then return end
     local block = boundAgent(cx, t)
     if not block or block.state == "exited" then return end
     -- The fresh dock itself carries the surface id, mode and role.
     local tree = cx.session:surface(t.pane, LIVE_DOCK)
-    if tree and queue.inline(tree.surface, call.surface) then return tree.main end
+    if tree and queue.inline(tree.surface, call.surface) and (tree.more or 0) == 0 then return tree.main end
 end
 
 local function afterLive(cx, call)
     local t = S.target
-    if not t or t.pane ~= call.pane or t.surface ~= call.surface or t.session ~= call.session then return end
+    if not sameCall(t, call) then return end
     S.prepared[t.pane], t.prepared = nil, nil
     reload(cx, t, nil)
+end
+
+-- Only for a freshly checked inline target. Acceptance is not execution.
+local function dispatch(cx, target, event)
+    event.sf = target.surface
+    return pcall(cx.session.event, cx.session, target.pane, event)
 end
 
 -- Validate again at dispatch: a previously published action is not a
@@ -1019,18 +1034,18 @@ local function liveAction(cx, t, action)
         receipt = record
         local a = t.watch[record]
         a.view.state, a.at = "restoring", tern.now()
-        event = { sf = id, ev = "action", id = edit, act = "queue.edit" }
+        event = { ev = "action", id = edit, act = "queue.edit" }
     else
         local issue = instructions.problem(t, action.text, c)
         if issue then S.error = issue; return false end
         -- Only OMP interprets queue shorthand (including ordered lists).
         local wire = if action.kind == "after" then "=> " .. action.text else action.text
-        event = { sf = id, ev = "send", id = c.editor, text = wire }
+        event = { ev = "send", id = c.editor, text = wire }
         action.editor = c.editor
         instructions.begin(t, action, before)
     end
     t.dequeue, t.edit, t.directEditor, t.dockIssue = nil, nil, nil, nil
-    if not pcall(cx.session.event, cx.session, t.pane, event) then
+    if not dispatch(cx, t, event) then
         instructions.failed(t, receipt)
         S.error = UNKNOWN
         return false
@@ -1294,5 +1309,6 @@ return {
     update = update, model = model, handle = handle, pane = pane, busy = busy, hide = hide,
     owns = owns, openBase = openBase, guard = guard, lock = lock, expect = expect,
     command = COMMAND, canCapture = canCapture, liveDock = liveDock, afterLive = afterLive, setup = setup,
+    originKey = originKey, dispatch = dispatch,
     release = release, notice = notice, locked = locked, project = project,
 }

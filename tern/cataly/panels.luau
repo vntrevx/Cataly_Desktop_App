@@ -2,7 +2,6 @@
 -- the workspace and chat routes; a search result never enters an original pane.
 local input = require('omp_input')
 local el = tern.kit.el
-local modal = {tier = 'modal', trap = 'modal'}
 local checkEnter = {enter = 'no-enter', ['ctrl+enter'] = 'no-enter', ['cmd+enter'] = 'no-enter'}
 local modes = {
     projects = {'프로젝트 선택', '폴더를 열거나 최근 프로젝트로 돌아가세요.', 'folder'},
@@ -411,20 +410,12 @@ local function render(app, _ui, data, state, ctx)
     live = frame
     local clean = kind == 'discard' and state.clean
     local mode = modes[if clean then 'clean' else kind]
-    local layer = el(app, 'desk-' .. kind, 'div', {
-        class = 'desk-layer', layer = modal,
-        on = {dismiss = function(ui) dismiss(ui, frame, ctx) end},
-    })
-    local dialog = el(layer, 'dialog', 'section', {
+    local function back(ui) dismiss(ui, frame, ctx) end
+    local dialog, head = ctx.deskFrame(app, 'desk-' .. kind, {
         class = 'desk-dialog desk-' .. kind, role = if kind == 'discard' and not clean then 'alertdialog' else 'dialog',
-        ['aria-modal'] = 'true', ['aria-labelledby'] = titleId, ['aria-describedby'] = descId,
-    })
-    local head = el(dialog, 'header', 'header', {class = 'desk-head'})
-    local top = el(head, 'top', 'div', {class = 'desk-head-row'})
-    local mark = el(top, 'mark', 'div', {class = 'desk-emblem', ['aria-hidden'] = 'true'})
-    ctx.icon(mark, mode[3])
-    el(top, 'title', 'h2', {id = titleId, class = 'desk-title', text = mode[1]})
-    local close = ctx.button(top, 'close', 'icon desk-close', '닫기 (Esc)', 'x', function(ui) dismiss(ui, frame, ctx) end)
+        ['aria-labelledby'] = titleId, ['aria-describedby'] = descId,
+    }, back)
+    local close = ctx.deskHeading(head, mode[3], mode[1], titleId, back)
     el(head, 'description', 'p', {id = descId, class = 'desk-description', text = mode[2]})
     local focus
     if kind == 'search' then focus = searchField(head, frame, ctx) end
