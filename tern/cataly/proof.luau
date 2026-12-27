@@ -49,16 +49,29 @@ end
 
 -- Only a stock settled `done` can substantiate a successful command. OMP
 -- omits exit on zero. A missing, pending, cancelled or clipped result cannot.
-local function toolEvent(row)
+local function toolEvent(row, current, dialog)
     local p = row.p
     local event = { tool = p.name, target = "", state = state(p.status), check = check(p) }
     local exit = p.exit
     if type(exit) == "number" and exit % 1 == 0 and math.abs(exit) <= 2147483647 then event.exit = exit end
-    if p.status == "error" or (event.exit and event.exit ~= 0) or p.expired or p.note == "timed out" then
+    local intact = not (row.more or p.partial or p.truncated or p.interrupted)
+    if (event.exit and event.exit ~= 0) or p.expired or p.note == "timed out"
+        or (event.state == "failed" and p.status ~= "error") then
         event.state = "failed"
-    elseif row.more or p.partial or p.truncated or p.interrupted or (exit ~= nil and not event.exit) then
+    elseif intact and exit == nil and not p.note and p.approved == "denied" and event.state ~= "unknown" then
+        event.state = "denied"
+    elseif p.status == "error" then
+        event.state = if current and p.approved == nil and observation.reportedDenial(row) then "reported" else "failed"
+    elseif not intact or (exit ~= nil and not event.exit) or p.approved == "denied" then
         event.state = "unknown"
-    elseif event.check and ((event.state == "done" and (p.status ~= "done" or p.note or p.approved == "denied"))
+    elseif p.status == "ask" then
+        event.state = if exit == nil and not p.note and p.approved == nil then "approval" else "unknown"
+    elseif dialog and event.state == "working" and p.approved ~= "once"
+        and p.approved ~= "session" and p.approved ~= "always" then
+        -- OMP can queue multiple approvals. The visible title neither
+        -- identifies the waiting call nor rules out waits for other tools.
+        event.state = "unknown"
+    elseif event.check and ((event.state == "done" and (p.status ~= "done" or p.note))
         or (event.state == "working" and p.status ~= "running")) then
         event.state = "unknown"
     end
@@ -89,29 +102,34 @@ local function add(node, event, where, kind)
     table.insert(node.events, 1, event)
 end
 
-local function events(node, rows, active)
+-- A clipped title, reply or older tool history limits the turn summary,
+-- not the evidence inside an intact tool row from this observation.
+local function events(node, rows, current, dialog, active)
+    local activeState = if dialog then "unknown" else "working"
     for i = #rows, 1, -1 do
         if #node.events == MAX_EVENTS then node.trimmed = true; break end
         local row = rows[i]
         local event, where, kind
         if row.k == "tool" then
-            event, where, kind = toolEvent(row), row.p.target, row.p.targetKind or "text"
+            event, where, kind = toolEvent(row, current, dialog), row.p.target, row.p.targetKind or "text"
         else
             event, where = tailEvent(row)
+            if event and dialog and event.state == "working" then event.state = "unknown" end
         end
         if active and event then
-            if active ~= event.tool or event.state ~= "working" then
-                add(node, { tool = active, target = "", state = "working" })
+            if active ~= event.tool or (event.state ~= "working" and event.state ~= "approval" and event.state ~= activeState) then
+                add(node, { tool = active, target = "", state = activeState })
             end
             active = nil
         end
         add(node, event, where, kind)
     end
-    if active then add(node, { tool = active, target = "", state = "working" }) end
+    if active then add(node, { tool = active, target = "", state = activeState }) end
 end
 
 local labels = {
     failed = "검사 명령 실패", running = "검사 실행 중", passed = "검사 명령 성공",
+    approval = "검사 승인 대기", denied = "검사 승인 거절", reported = "검사 거절 보고",
     none = "검사 근거 없음", unknown = "검사 결과 미확인",
 }
 local function status(node)
@@ -121,10 +139,16 @@ local function status(node)
     for _, event in ipairs(node.events) do
         if not event.check then continue end
         if event.state == "failed" then return "failed" end
-        if event.state == "working" then
-            if result ~= "unknown" then result = "running" end
-        elseif event.state ~= "done" then result = "unknown"
-        elseif result == "none" then result = "passed" end
+        if event.state == "done" then
+            if result == "none" then result = "passed" end
+        else
+            local value = if event.state == "working" then "running"
+                elseif event.state == "approval" or event.state == "denied" or event.state == "reported" then event.state
+                else "unknown"
+            -- Do not describe concurrent checks with unlike states as one call.
+            if result == "none" or result == "passed" then result = value
+            elseif result ~= value then result = "unknown" end
+        end
     end
     return result
 end
@@ -152,16 +176,14 @@ local function identify(source, node, prompt, reply)
     detail.turns[key] = if same then prev else { turn = node.turn, prompt = prompt.id, answer = answer }
 end
 
-local function main(source, tree, remember)
+local function main(source, rows, prompt, reply)
     local node = source.detail
-    local rows, prompt, reply = observation.turn(tree.main, node, remember)
     if #rows > 0 then node.tools = #rows end
-    events(node, rows)
     if node.name == "OMP" then identify(source, node, prompt, reply) end
-    return prompt
+    events(node, rows, node.turn, node.dialog == "approval")
 end
 
-local function task(source, node, row)
+local function task(source, node, row, dialog)
     local p = row.p
     node.state = state(p.status)
     node.title = excerpt(p.task, 160, node)
@@ -173,10 +195,10 @@ local function task(source, node, row)
         node.prompt = observation.body(hover, 1200, node)
     end
     local active = node.state == "working" and type(p.tool) == "table" and word(p.tool.name)
-    events(node, rows, active)
     node.title = node.title or (node.prompt and excerpt(node.prompt, 160, node)) or "작업 요약 없음"
     if source and source.detail.incomplete then node.partial = true end
     if source and not source.detail.partial and not node.partial then identify(source, node, prompt, reply) end
+    events(node, rows, source and source.live and source.detail.surface and node.prompt, dialog, active)
     summarize(node)
 end
 

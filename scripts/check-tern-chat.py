@@ -135,6 +135,36 @@ def controls(ctl, expect):
     return click, enter
 
 
+def choose_draft(ctl, expect, match, draft):
+    expect('.search-draft', match)
+    ctl('click .search-draft')
+    expect('.desk-dialog', absent=True)
+    expect('.review', absent=True)
+    if not expect('.chat-form .message', value=draft).get('focused'):
+        raise AssertionError('Selecting the draft did not return focus to its composer')
+
+
+def pinned_file(expect, filename):
+    expect(f'.review .file-row.chosen[title="{filename}"]')
+    expect('.review .file-info', filename)
+    expect('.review .document .preview')
+    expect('.review .pin-path', filename)
+
+
+def review_file(ctl, expect, filename, *, resume=False):
+    ctl('click .compact-nav button:nth-child(4)')
+    expect('.project .primary', '검토 계속' if resume else '파일 검토')
+    ctl('click .project .primary')
+    if not resume:
+        file = f'.review .file-row[title="{filename}"]:not([disabled])'
+        expect(file, filename)
+        ctl('click ' + quoted(file))
+        expect('.review .file-info', filename)
+        expect('.review .file-info .primary', '현재 파일을 기준으로')
+        ctl('click .review .file-info .primary')
+    pinned_file(expect, filename)
+
+
 def check_desktop(scratch, ctl, expect, panes, deliveries):
     project_a, project_b = scratch / '가 프로젝트', scratch / '나 프로젝트'
     file_a, file_b = project_a / '처음 메모.txt', project_b / '검토 자료 한글.txt'
@@ -145,11 +175,14 @@ def check_desktop(scratch, ctl, expect, panes, deliveries):
     click, enter = controls(ctl, expect)
 
     def open_project(path):
-        click('.project-open')
+        click('.project-open:not([disabled])')
         enter('.project-path', path)
-        click('.project-apply')
+        click('.project-apply:not([disabled])')
         expect(dialog, absent=True)
-        expect('.chat-project-path', str(path))
+        expect('.review', absent=True)
+        label = expect('.chat-project-path', str(path))
+        if label['text'] != str(path) or label.get('title') != str(path):
+            raise AssertionError(f'Composer lost the full project path or tooltip: {label}')
         if ctl('state')['focused']['cwd'] != str(path):
             raise AssertionError(f'Native pane did not enter {path}')
 
@@ -182,9 +215,16 @@ def check_desktop(scratch, ctl, expect, panes, deliveries):
         raise AssertionError('Child result disappeared before selection')
 
     ctl('size 720 800 1')
+    ctl('reduce-motion on')
     open_project(project_a)
     a_panes = panes()
     expect(editor, value='')
+    # The native tree exposes full text even when the painted label cuts
+    # off the distinguishing folder name. Compare the two blank composers
+    # at the same narrow width; only the last path segment differs.
+    ctl('size 500 800 1')
+    reference = ctl('shot project-a')['png']
+    ctl('size 720 800 1')
     ctl('preedit "가"')
     ctl('commit "가 프로젝트의 초안"')
     draft_a = '가 프로젝트의 초안'
@@ -223,20 +263,59 @@ def check_desktop(scratch, ctl, expect, panes, deliveries):
         raise AssertionError('Opening a different project reused the previous shell')
     expect(editor, value='')
     expect('.attach-chip', absent=True)
+    ctl('size 500 800 1')
+    difference = ctl('compare project-b ' + quoted(reference))['report']
+    if '.chat-project-path' not in difference:
+        raise AssertionError(f'Compact composer paints indistinguishable project names: {difference}')
+    ctl('size 720 800 1')
+    ctl('reduce-motion off')
     enter(editor, ATTACH_DRAFT)
     ctl('drop .chat-form file ' + quoted(file_a) + ' move', rejected='drop: rejected at ')
     expect('.attach-chip', absent=True)
     expect(editor, value=ATTACH_DRAFT)
     ctl('drop .chat-form file ' + quoted(file_b))
     expect('.attach-chip', file_b.name)
+
+    # This unsent conversation has no agent pane. Only its typed text
+    # belongs in search, not another folder's draft or an attachment path.
+    click('.chat-search')
+    for excluded in (draft_a, file_b.name):
+        enter('.search-query', excluded)
+        expect('.desk-empty', '일치하는 작업이나 메시지가 없어요.')
+        expect('.search-draft', absent=True)
+    enter('.search-query', ATTACH_DRAFT)
+    choose_draft(ctl, expect, ATTACH_DRAFT, ATTACH_DRAFT)
+    expect('.compose .message', value=ATTACH_DRAFT)
+    expect('.attach-chip', file_b.name)
+    if panes() != b_panes:
+        raise AssertionError('Searching an unsent draft started or changed a native pane')
     deliveries(folder=project_a)
     deliveries(folder=project_b)
+
+    review_file(ctl, expect, file_b.name)
+    click('.project-open:not([disabled])')
+    enter('.project-path', file_b)  # An existing file is not a project folder.
+    click('.project-apply:not([disabled])')
+    expect('.desk-callout.desk-error', '폴더')
+    pinned_file(expect, file_b.name)
+    ctl('key Escape')
+    expect(dialog, absent=True)
+    pinned_file(expect, file_b.name)
+    if panes() != b_panes:
+        raise AssertionError('An invalid or cancelled project change left the review pane')
 
     open_project(project_a)
     if panes() != (b_panes[0], a_panes[1]):
         raise AssertionError('Returning to a project created a duplicate pane')
     expect(editor, value=draft_a)
     expect('.attach-chip', file_a.name)
+    ctl('click .compact-nav button:nth-child(4)')
+    expect('.project .primary', '파일 검토')
+    ctl('click .project .primary')
+    expect('.review .file-row', file_a.name)
+    expect('.review .pin-path', absent=True)
+    ctl('click .compact-nav button:nth-child(2)')
+    expect(editor, value=draft_a)
     payload = preview(draft_a, file_a)
     ctl('key Escape')
     expect(dialog, absent=True)
@@ -303,6 +382,10 @@ def check_desktop(scratch, ctl, expect, panes, deliveries):
     expect(dialog, absent=True)
     expect('.outgoing', file_b.name)
     expect(editor, value=owner_draft)
+    ctl('key Control+k')
+    enter('.search-query', '남길 초안')
+    choose_draft(ctl, expect, '남길 초안', owner_draft)
+    expect('.outgoing', file_b.name)
     if panes() != owner_panes:
         raise AssertionError('Settings or chat search changed the conversation identity')
     deliveries(1, folder=project_b)
@@ -367,7 +450,7 @@ def check_desktop(scratch, ctl, expect, panes, deliveries):
         ctl('key Escape')
         expect('.home')
         expect('.results-recap-row', child_title, absent=True)
-        check_review_and_history(ctl, expect, panes, emit, file_b.name, revised)
+        check_review_and_history(ctl, expect, panes, emit, file_b.name, revised, child_title)
         check_live_board(ctl, expect, panes, emit, child_title)
 
     deliveries(folder=project_a)
@@ -647,33 +730,99 @@ def check_voice(project, ctl, expect, panes, deliveries, click, enter):
           'lost dispatch without retry, replacement surface and draft safety')
 
 
-def check_review_and_history(ctl, expect, panes, emit, filename, draft):
+def check_review_and_history(ctl, expect, panes, emit, filename, draft, child_title):
     identity = panes()
     review = '.review'
     inbox = '.desk-attention-result'
     editor = '.chat-form .message'
+    target = f'.choices .flat[title="{ATTACH_DRAFT}"]'
+    click, enter = controls(ctl, expect)
     expect('.attention-count', absent=True)
-    ctl('click .compact-nav button:nth-child(4)')
-    expect('.project .primary', '파일 검토')
-    ctl('click .project .primary')
-    file = f'{review} .file-row[title="{filename}"]'
-    expect(file, filename)
-    ctl('click ' + quoted(file))
-    expect(file + '.chosen')
-    expect(review + ' .file-info', filename)
-    expect(review + ' .document .preview')
+    review_file(ctl, expect, filename)
 
+    # The clipped child reply no longer contains this paragraph. Only the
+    # original, now hidden, multiline composer should match.
+    query = '두 번째 단락'
+    click('.workspace-search:not([disabled])')
+    enter('.search-query', query)
+    expect('.search-draft', query)
+    expect('.search-task', absent=True)
+    ctl('key Escape')
+    expect('.desk-dialog', absent=True)
+    pinned_file(expect, filename)
+    ctl('key Control+k')
+    enter('.search-query', query)
+    choose_draft(ctl, expect, query, draft)
+    expect(target + '.chosen')
+    expect('.outgoing', filename)
+    if panes() != identity:
+        raise AssertionError('Review search switched the draft to a different conversation')
+
+    review_file(ctl, expect, filename, resume=True)
+    # Restore the paragraph while the board is frozen. The subsequent
+    # input-wait badge signals that the peer has emitted the revision.
+    emit(b'changed')
     emit(b'waiting')
     badge = expect('.attention-count', '1')
     if badge['text'] != '1':
         raise AssertionError(f'Expected one newly waiting conversation: {badge}')
-    expect(file + '.chosen')
-    expect(review + ' .file-info', filename)
-    expect(review + ' .document .preview')
+    pinned_file(expect, filename)
+    click('.workspace-search:not([disabled])')
+    enter('.search-query', query)
+    expect('.search-task', (child_title, query))
+    expect('.search-draft', query)
+    pinned_file(expect, filename)
+
+    # The same key and title can outlive a reply. A stale selection must
+    # keep the preview, not silently open different content.
+    enter('.search-query', child_title)
+    expect('.search-task', child_title)
+    expect('.search-draft', absent=True)
+    expect('.attention-count', '1')
+    emit(b'fresh')
+    emit(b'idle')
+    expect('.attention-count', absent=True)
+    pinned_file(expect, filename)
+    click('.search-task')
+    expect('.desk-dialog', absent=True)
+    expect('.notice', '다시 선택해 주세요.')
+    expect('.results-title', absent=True)
+    pinned_file(expect, filename)
+    ctl('key Control+k')
+    enter('.search-query', child_title)
+    expect('.search-task', child_title)
+    # A state-only change is just as significant as a changed reply.
+    emit(b'state:failed')
+    emit(b'waiting')
+    expect('.attention-count', '1')
+    click('.search-task')
+    expect('.desk-dialog', absent=True)
+    expect('.notice', '다시 선택해 주세요.')
+    pinned_file(expect, filename)
+    emit(b'state:done')
+    emit(b'idle')
+    expect('.attention-count', absent=True)
+    ctl('key Control+k')
+    enter('.search-query', child_title)
+    expect('.search-task', child_title)
+    click('.search-task')
+    expect('.desk-dialog', absent=True)
+    expect(review, absent=True)
+    expect('.results-title', child_title)
+    click(PLAIN_VIEW)
+    expect('.results-body .results-plain', '보드에서 읽는 하위 결과.')
+    expect('.results-body .results-plain', query, absent=True)
+    if panes() != identity:
+        raise AssertionError('Review search jumped to the original terminal instead of task details')
+
+    review_file(ctl, expect, filename, resume=True)
+    emit(b'waiting')
+    expect('.attention-count', '1')
+    pinned_file(expect, filename)
     ctl('click .attention-open')
     expect('.inbox-leave-review', '파일 검토를 나가고 새로고침')
     expect(inbox, absent=True)
-    expect(file + '.chosen')
+    pinned_file(expect, filename)
     if panes() != identity:
         raise AssertionError('An arriving attention notice changed the focused pane')
 
@@ -698,6 +847,7 @@ def check_review_and_history(ctl, expect, panes, emit, filename, draft):
 
     # Load the retained burst before asking the peer to become idle; the
     # resulting attention clear is observed after the TSP frames are emitted.
+    emit(b'partial')
     emit(b'history')
     emit(b'idle')
     expect('.attention-count', absent=True)
@@ -706,7 +856,6 @@ def check_review_and_history(ctl, expect, panes, emit, filename, draft):
     expect(editor, value=draft)
     # Reselect through another already open chat to take a fresh transcript
     # snapshot. History insertion intentionally leaves the last reply intact.
-    target = f'.choices .flat[title="{ATTACH_DRAFT}"]'
     expect(target + '.chosen')
     other = '.choices .flat:not(.chosen):not([disabled])'
     expect(other)
@@ -1273,9 +1422,9 @@ def exercise(scratch, mode=''):
         check_desktop(scratch, ctl, expect, panes, deliveries)
         deliveries(2, 4, config=('models-open', 'models-select', 'models-activate',
                                  'agents-open', 'agents-toggle', 'agents-close'))
-        print('PASS: project paths and identity, independent drafts, attachments and native drop, '
-              'settings, keyboard search, child recap and revisions, clipboard and unsent feedback, '
-              'attention during file review, and older conversation history')
+        print('PASS: compact project identity, independent drafts, attachments and native drop, '
+              'settings, message and draft search, child recap and revisions, clipboard and unsent feedback, '
+              'pinned review search, project switching, explicit inbox exit and older conversation history')
         print('PASS: live board map, sheet and sidebar pins, keyboard and IME, '
               'fresh state cues, changed and partial evidence, bounded tools and stale turn suppression, '
               'camera return, source replacement and task removal')

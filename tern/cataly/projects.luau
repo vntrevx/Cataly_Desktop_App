@@ -16,7 +16,7 @@ local CHECK_MS = 4000
 -- Focus moves with the tab at once; allow a few checks before calling it lost.
 local SETTLE_MS, SETTLE_TRIES, FOCUS_TRIES = 300, 27, 3
 
-local UNAVAILABLE = "로컬 Tern 세션에서 파일 검토와 설정 창을 닫은 뒤 폴더를 열 수 있어요."
+local UNAVAILABLE = "지금은 프로젝트를 열 수 없어요. 로컬 세션과 작업 상태를 확인해 주세요."
 local BUSY = "폴더를 여는 중이에요. 끝나거나 취소한 뒤 다시 시도해 주세요."
 local BAD_PATH = "/로 시작하는 전체 폴더 경로를 입력해 주세요. 제어 문자는 사용할 수 없어요."
 local NOT_FOLDER = "열 수 있는 폴더가 아니에요. 경로와 권한을 확인해 주세요."
@@ -54,10 +54,11 @@ local function stop()
     if job.dialog then chooser.cancel(job.dialog) end
 end
 
--- The shown board, with no file review, paused updates, settings sheet
--- or chat lock. A native chooser also belongs to the root it opened from.
+-- Navigation may leave a settled review, never a pending file operation.
+-- Both the native chooser and typed paths belong to the original root.
 local function owns(board, session, origin)
-    return board and board.localHost and not (board.reviewing or board.paused or board.picker or chat.locked())
+    return board and board.localHost and not (board.paused or board.picker or chat.locked())
+        and (not board.reviewing or (board.files and not board.files.busy))
         and (not session or board.session == session) and (not origin or board.root == origin.root)
 end
 
@@ -187,8 +188,8 @@ local function check(value, session, origin)
             local out = result.stdout
             local path = result.status == 0 and #out <= MAX_PATH + 1 and out:sub(-1) == "\n"
                 and normalize(out:sub(1, -2))
-            local here = (path or origin) and scope.view(cx2)
-            if here and not live(cx2, session, here, origin) then P.error = SCOPE
+            local here = scope.view(cx2)
+            if not live(cx2, session, here, origin) then P.error = SCOPE
             elseif not path then P.error = NOT_FOLDER
             else activate(cx2, here, path, typed, session) end
             again(cx2)
@@ -272,7 +273,8 @@ local function handle(cx, board, key, ev, value, refresh)
             P.error = UNAVAILABLE
         else
             P.error = nil
-            if ev == "browse" then browse(board.session, board.root) else check(value, board.session) end
+            if ev == "browse" then browse(board.session, board.root)
+            else check(value, board.session, { root = board.root }) end
         end
     end
     board.projects = view(if board.projects then board.projects.items else {})

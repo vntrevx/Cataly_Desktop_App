@@ -63,7 +63,7 @@
     outline-offset: -2px;
 }
 .halo .results-page { gap: 18px; }
-.halo .results-hero { display: flex; flex-direction: column; gap: 10px; }
+.halo .results-hero { display: flex; flex-direction: column; gap: 8px; }
 .halo .results-topline .glyph { color: var(--signal); }
 .halo .results-kicker {
     color: var(--quiet);
@@ -79,12 +79,17 @@
 }
 .halo .results-title {
     margin: 0;
-    font-size: clamp(25px, 3.6vw, 38px);
-    line-height: 1.24;
+    font-size: clamp(20px, 2vw, 24px);
+    line-height: 1.3;
     font-weight: 650;
-    letter-spacing: -.046em;
+    letter-spacing: -.03em;
     user-select: text;
+    word-break: keep-all;
     overflow-wrap: anywhere;
+}
+.halo .results-hero .results-title {
+    overflow: hidden;
+    line-clamp: 2;
 }
 .halo .results-sheet {
     display: flex;
@@ -111,7 +116,7 @@
 .halo .proof-passed { color: var(--positive); }
 .halo .proof-failed { color: var(--signal); }
 .halo .proof-running { color: var(--pulse); }
-.halo .proof-unknown { color: var(--amber); }
+.halo .proof-unknown, .halo .proof-approval { color: var(--amber); }
 .halo .results-toolbar { justify-content: space-between; gap: 10px; }
 .halo .results-toolbar .flat, .halo .results-copy, .halo .results-mark { min-height: 38px; }
 .halo .results-toolbar .chosen { color: var(--signal); background: var(--signal-haze); }

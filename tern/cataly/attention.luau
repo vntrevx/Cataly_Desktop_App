@@ -68,6 +68,12 @@ local function describe(n, chat)
     end
     if fresh and n.dialog == 'approval' then return '승인 대기', '원본에서 사용자 승인을 기다리고 있어요.' end
     if fresh and n.dialog == 'question' then return '질문 대기', '원본에서 질문에 대한 답을 기다리고 있어요.' end
+    local observed = fresh and n.turn and n.proof and not n.gap
+    if observed then
+        for _, event in n.events do
+            if event.state == 'approval' then return '승인 대기', '원본에서 도구 승인을 기다리고 있어요.' end
+        end
+    end
     if n.state == 'waiting' then return '확인 필요', '원본에서 사용자 입력을 기다리고 있어요.' end
     if chat and chat.origin == n.key and chat.recoveryKind then
         return recoveryLabels[chat.recoveryKind], chat.recovery
@@ -77,6 +83,12 @@ local function describe(n, chat)
     if not n.source then return nil, '원본 화면을 읽지 못했어요.' end
     if fresh and n.proof and n.proof.status == 'failed' then
         return '검사 실패', '실패한 검사가 있어요. 작업 결과에서 확인하세요.'
+    end
+    if observed then
+        local last = n.events[#n.events]
+        local outcome = last and last.state
+        if outcome == 'denied' then return '승인 거절', '도구 요청이 거절됐어요. 원본에서 확인하세요.' end
+        if outcome == 'reported' then return '거절 보고', '도구 기록에 거절 메시지가 있어요. 원본에서 확인하세요.' end
     end
     if n.deliveryPending then return nil, 'OMP 대기열에서 다음 지시를 기다리고 있어요.' end
     if n.state == 'pending' then return nil, '작업 시작을 기다리고 있어요.' end

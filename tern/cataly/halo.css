@@ -76,8 +76,8 @@
 .halo .waiting, .halo .failed { color: var(--signal); }
 .halo .working { color: var(--pulse); }
 .halo .done { color: var(--positive); }
-.halo .unknown { color: var(--amber); }
-.halo .pending, .halo .idle, .halo .exited { color: var(--quiet); }
+.halo .unknown, .halo .approval { color: var(--amber); }
+.halo .pending, .halo .idle, .halo .exited, .halo .denied, .halo .reported { color: var(--quiet); }
 .halo .dot { width: 6px; height: 6px; flex: none; background: currentColor; border-radius: 50%; }
 .halo .flat, .halo .quiet, .halo .primary, .halo .sheet { min-height: 34px; padding: 6px 12px; font-size: 13px; gap: 7px; font-weight: 530; }
 .halo .flat { background: var(--fill-2); }
@@ -319,6 +319,9 @@
 .halo .attach-remove .glyph, .halo .attach-remove svg { width: 14px; height: 14px; }
 .halo .attach-issue { display: block; padding: 2px 4px; color: var(--signal); }
 .halo .chat-actions { gap: 9px; padding: 14px 0 0 4px; color: var(--quiet); }
+.halo .chat-project-path, .halo .file-bar .ellipsis, .halo .desk-project-chip .desk-row-detail {
+    -stencil-ellipsis-at: path;
+}
 .halo .chat-actions .flat { font-size: 13px; border-radius: 14px; background: var(--fill-1); color: var(--ink); }
 .halo .chat-actions .model-name { max-width: 33%; flex-direction: row-reverse; padding: 6px 10px 6px 14px; background: var(--fill-2); }
 .halo .model-name .glyph { color: var(--signal); }
@@ -390,7 +393,9 @@
     .halo .send-keys { display: none; }
     .halo .chat-page { padding-bottom: 12px; }
     .halo .chat-form { padding: 16px 12px 12px; }
-    .halo .chat-actions { gap: 4px; }
+    .halo .chat-actions { gap: 4px; flex-wrap: wrap; }
+    .halo .chat-project-path { order: -1; flex: 0 0 100%; }
+    .halo .agent-settings { margin-left: auto; }
     .halo .chat-actions .flat { font-size: 12px; padding: 4px 7px; gap: 4px; }
     .halo .agent-settings .glyph { display: none; }
     .halo .threads { gap: 6px; }

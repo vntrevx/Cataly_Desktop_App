@@ -15,9 +15,9 @@ from __future__ import annotations
 from pathlib import Path
 import shutil
 import time
-from typing import Final
+from typing import Final, cast
 
-from control_session import EDITOR, RECORD, ControlSession, effects, emit, isolate_speech
+from control_session import EDITOR, RECORD, ControlSession, Element, Node, effects, emit, isolate_speech
 
 FIRST: Final = '빌드 점검'
 AFTER: Final = '받아쓴 문장 @검토'
@@ -26,6 +26,15 @@ SWITCH: Final = '프로젝트전환'
 OTHER: Final = 'PRIVATE_PROMPT'
 LOST: Final = '결과 미도착'
 PICKER_TURN: Final = '일정점검'
+
+
+class TitleBox(Node):
+    rect: list[float]
+
+
+class TitleStyle(Element):
+    visible: bool
+    opacity: str
 
 
 def stage_control(scratch: Path) -> None:
@@ -277,6 +286,82 @@ class ControlCases(ControlSession):
         emit(self.project, b'answered')
         self.expect('.model-name:not([disabled])')
 
+    def check_states(self) -> None:
+        # Inspect both views of the same snapshot. Only the peer advances the
+        # tool and dismisses the dialog; no input goes to the approval surface.
+        def observe(event: bytes, proof: str, state: str) -> None:
+            def check(summary: str, row: str, header: str, actions: str) -> None:
+                label = self.expect(summary, proof)['text']
+                self.expect(row + ' .status', state)
+                if event in (b'check-dialog', b'bash-dialog'):
+                    self.expect(header + ' .status', '승인 대기')
+                if event == b'check-ask':
+                    guarded = ' button[aria-keyshortcuts="Space"]:not([disabled]):not([aria-disabled])'
+                    self.expect(actions + guarded, '원본에서 확인')
+                    self.expect(actions + ' .results-note', 'Space 키')
+                text = self.expect(row)['text']
+                forbidden = ('PRIVATE_ARGUMENT', 'Tool call denied', '진행 중', '실행 중', '명령 성공')
+                if event == b'nonzero':
+                    self.expect(row, '종료 코드 1')
+                    forbidden += ('거절',)
+                else:
+                    forbidden += ('종료 코드', '명령 실패', '오류')
+                if any(term in label or term in text for term in forbidden):
+                    raise AssertionError(f'Unexpected tool claims for {event}: {label}, {text}')
+
+            emit(self.project, event)
+            self.click('.desktop-refresh')
+            if event == b'bash-dialog':
+                self.expect('.results-title', '테스트 명령 승인 검토')
+            elif event == b'write-long':
+                self.expect('.results-request .results-plain', '작성 전 승인 필요')
+                self.expect('.results-title', '작성 전 승인 필요', absent=True)
+            check('.proof-summary', '.results-step', '.results-topline', '.results-context')
+            self.expect('.results-context', '관측된 도구 사용', absent=True)
+            self.shot('results-' + event.decode())
+            self.ctl('key Escape')
+            check('.inspector-proof', '.inspector-event', '.inspector-meta', '.inspector-actions')
+            self.shot('inspector-' + event.decode())
+            self.click('.inspector-details:not([disabled])')
+            self.expect('.proof-summary', proof)
+
+        observe(b'check-ask', '검사 승인 대기', '승인 대기')
+        observe(b'check-denied', '검사 승인 거절', '승인 거절')
+        observe(b'check-dialog', '검사 결과 미확인', '확인 필요')
+        observe(b'bash-dialog', '검사 결과 미확인', '확인 필요')
+        observe(b'stock-bash', '검사 거절 보고', '거절 보고')
+        observe(b'stock-write', '검사 근거 없음', '거절 보고')
+        observe(b'write-long', '검사 결과 미확인', '거절 보고')
+        observe(b'nonzero', '검사 명령 실패', '오류')
+
+    def result_title(self) -> None:
+        # Measure a real one-line heading at each breakpoint, not the font
+        # size or a hard-coded line-height. Native line boxes round to pixels.
+        def box(selector: str, text: str) -> list[float]:
+            return cast(TitleBox, self.expect(selector, text))['rect']
+
+        sizes = ((720, 600), (1080, 740))
+        lines: dict[int, float] = {}
+        for width, height in sizes:
+            self.ctl(f'size {width} {height} 1')
+            lines[width] = box('.results-title', '새 요청')[3]
+
+        emit(self.project, b'headline')
+        self.click('.desktop-refresh')
+        title = self.expect('.results-request .results-plain', ('ReleaseCandidate', '보고서로 정리해 주세요'))['text']
+        selector = f'.results-hero h1.results-title[aria-label="{title}"][title="{title}"]'
+        for width, height in sizes:
+            self.ctl(f'size {width} {height} 1')
+            x, y, w, h = box(selector, title)
+            element, = self.ctl('dump .halo .results-hero .results-title')['elements']
+            style = cast(TitleStyle, element)
+            if not style['visible'] or float(style['opacity']) <= 0:
+                raise AssertionError(f'Hidden result heading at {width}: {style}')
+            if not (0 <= x < x + w <= width and 0 <= y < y + h <= height
+                    and lines[width] - 1 <= h <= 2 * lines[width] + 1):
+                raise AssertionError(f'Heading outside viewport or line budget: {width=} {x=} {y=} {w=} {h=} {lines=}')
+            self.shot(f'result-title-{width}')
+
     def proof(self) -> None:
         self.ctl('key Control+3')
         self.expect('.live-board .map')
@@ -311,9 +396,11 @@ class ControlCases(ControlSession):
         child = '.results-context .task-row'
         observe(b'fail', '검사 명령 실패')
         self.expect(child, '오프라인 하위 작업')
+        self.check_states()
         observe(b'plain', '검사 근거 없음')
         self.expect('.results-hero .results-badge', '새 결과')
         self.expect('.results-mark:not([aria-disabled])')
+        self.result_title()
         observe(b'truncated', '검사 결과 미확인')
         self.expect('.results-hero .results-badge', '새 결과', absent=True)
         self.expect('.results-mark', absent=True)
@@ -339,4 +426,5 @@ class ControlCases(ControlSession):
         print('PASS: native motion pause and restoration, busy steering and passive dictation, '
               'queued vs new echo, follow-up preview, original editor restoration, '
               'idle-only model and effort, cancel, project switch, read-only loss recovery, '
-              'typed input waits, current-turn verification and silent cross-project briefing')
+              'typed input waits, approval and check evidence, responsive result headings, '
+              'current-turn verification and silent cross-project briefing')

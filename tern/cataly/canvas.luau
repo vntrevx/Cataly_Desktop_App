@@ -10,17 +10,23 @@ local SAFE_W, SAFE_H = 460, 290
 local SLIM_W, SHALLOW_H = 640, 190
 local states = {
     working = { '진행 중', '--pulse' }, waiting = { '입력 대기', '--signal' },
+    approval = { '승인 대기', '--amber' }, denied = { '승인 거절', '--quiet' }, reported = { '거절 보고', '--quiet' },
     pending = { '시작 대기', '--quiet' }, idle = { '대기 중', '--quiet' },
     done = { '완료', '--positive' }, failed = { '오류', '--signal' },
     unknown = { '확인 필요', '--amber' }, exited = { '종료', '--quiet' },
 }
 local function state(row)
     if row.stale then return '이전 관측', '--quiet' end
+    if row.dialog == 'approval' or row.attention == '승인 대기' then return table.unpack(states.approval) end
     return table.unpack(states[row.state] or states.unknown)
 end
 
 local function activity(n)
     local e = n.events[#n.events]
+    if e and (e.state == 'approval' or e.state == 'denied' or e.state == 'reported' or e.state == 'unknown') then
+        if n.cached or n.stale or n.unread or not n.proof then return '최신 상태 미확인' end
+        return e.tool .. '  ·  ' .. state(e)
+    end
     if e then return e.tool .. (if e.target ~= '' then '  ' .. e.target else '  ·  ' .. state(e)) end
     if n.reply then return n.reply:match('^[^\r\n]+') end
     return n.model or (if n.kind == 'task' then '도구 기록 없음' else '원본에서 확인')

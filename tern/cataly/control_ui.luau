@@ -44,15 +44,21 @@ local phases = {
 local function phase(parent, chat, current, sending, ctx, live)
     local state = chat.phase
     local title = if sending then '요청 확인 중' else phases[state]
-    if not title then return end
-    if not sending and not live and current and (state == 'working' or state == 'waiting') then
+    local alert = current and current.attention
+    local decision = not sending and not live and (state == 'working' or state == 'waiting' or state == 'ready')
+        and (alert == '승인 대기' or alert == '승인 거절' or alert == '거절 보고')
+    if decision then
+        title = alert .. ' · ' .. current.waitReason
+    elseif not sending and not live and current and (state == 'working' or state == 'waiting') then
         title = current.waitReason or current.attention or title
     end
+    if not title then return end
     local row = el(parent, 'phase', 'div', {class = 'row chat-state'})
-    el(row, 'dot', 'span', {class = 'dot ' .. state})
+    local tone = if not decision then state elseif alert == '승인 대기' then 'waiting' else 'idle'
+    el(row, 'dot', 'span', {class = 'dot ' .. tone})
     ctx.label(row, 'status', 'small grow', title)
     if not current or sending or chat.pending or current.delivery then return end
-    if state == 'waiting' or state == 'setup' then
+    if state == 'waiting' or state == 'setup' or (decision and alert == '승인 대기') then
         local setup = state == 'setup'
         ctx.handoff(row, 'original', 'quiet', if setup then 'OMP 설정 열기' else '원본에서 확인',
             '원본에서 확인', function(ui) ctx.join(ui, current, setup) end, ctx.blocked())

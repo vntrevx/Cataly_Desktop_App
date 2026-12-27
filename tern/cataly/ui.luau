@@ -6,6 +6,7 @@ local view = kit.view()
 local symbols = require('symbols')
 local map = require('canvas')
 local results = require('results')
+local identity = require('result_identity')
 local drafts = require('composer')
 local MAX_PROMPT = require('omp_input').maxPrompt
 -- Tern's initialization deadline includes module compilation. Load secondary
@@ -25,6 +26,7 @@ local fileEmbed, resultEmbed, transcript
 local pin, mapKey, sheetTrack, inspectorKey
 local inspectorFocus = false
 local dialog, reviewSelection, reviewFocus, uiNotice
+local reviewSearch = 0
 local seenAttachment, attachmentAck, seenClose, seenExcerpt
 local reportedDirty = false
 local byKey = {}
@@ -45,11 +47,16 @@ local function button(parent, key, class, name, glyph, run, disabled)
     if not compact then label(b, 'label', 'btn-label', name) end
     return b
 end
+local function displayState(n)
+    if n.stale then return 'idle' end
+    if n.dialog == 'approval' or n.attention == '승인 대기' then return 'approval' end
+    return n.state
+end
 local function status(parent, n)
     if n.delivery then
         label(parent, 'status', 'status waiting', if n.delivery == 'queued' then '전달 확인 중' else '전달 미확인')
     else
-        label(parent, 'status', 'status ' .. (if n.stale then 'idle' else n.state), map.state(n))
+        label(parent, 'status', 'status ' .. displayState(n), map.state(n))
     end
 end
 local function ring(parent)
@@ -94,6 +101,10 @@ local function blocked()
     return sending or opening or pickerRequest or data.picker or data.choosing or voiceRequest or data.voice
 end
 
+local function navigationLocked()
+    return blocked() or data.paused or data.error or (data.reviewing and (not data.files or data.files.busy))
+end
+
 local function linuxExitKey(ev)
     return data.shortcut == 'Alt+Shift+Y' and ev.alt and ev.shift and not ev.primary and not ev.secondary
         and ev.value:lower() == 'y'
@@ -106,7 +117,7 @@ end
 -- The pinned card, only while the same session, root and node hold it.
 local function inspected()
     local n = pin and byKey[pin.key]
-    if n and pin.session == data.session and pin.root == data.root and results.sameNode(pin, n) then return n end
+    if n and pin.session == data.session and pin.root == data.root and identity.sameNode(pin, n) then return n end
 end
 
 -- The card the board marks: a pinned one that is gone marks none, so a reused
@@ -152,9 +163,8 @@ end
 local function choose(ui, node)
     if not isCurrent(node) or blocked() then return end
     if data.reviewing then
-        -- Do not open a stale node while the file reviewer pauses snapshots.
-        uiNotice = '파일 검토를 나왔어요. 최신 목록에서 작업을 다시 선택해 주세요.'
-        leaveReview(ui)
+        -- The window must recheck the selected task against the live pane.
+        if not navigationLocked() then ui.send('review', 'select', node.key) end
         return
     end
     if page ~= 5 then previous = page end
@@ -282,7 +292,7 @@ local function rail(parent, underlay)
         local class = 'recent' .. (if n.key == mark and page ~= 1 then ' chosen' else '') .. (if n.owner then ' child' else '')
         local row = el(list, n.key, 'button', { class = class, title = n.title, motion = { flip = 210 },
             on = { click = function(ui) inspect(ui, n) end } })
-        el(row, 'dot', 'span', { class = 'dot ' .. (if n.stale then 'idle' else n.state) })
+        el(row, 'dot', 'span', { class = 'dot ' .. displayState(n) })
         label(row, 'text', 'grow ellipsis', pageName(n))
         local badge = results.badge(n)
         if badge then label(row, 'badge', 'small result-tag', badge) end
@@ -320,10 +330,10 @@ local function header(parent)
     if data.localHost then
         if page ~= 2 then
             button(bar, 'search', 'icon workspace-search', '대화와 작업 검색', 'search',
-                function(ui) showPanel(ui, 'search') end, blocked() or data.reviewing)
+                function(ui) showPanel(ui, 'search') end, navigationLocked())
         end
         button(bar, 'projects', 'icon project-open', '프로젝트 열기', 'folder',
-            function(ui) showPanel(ui, 'projects') end, blocked() or data.reviewing or data.paused)
+            function(ui) showPanel(ui, 'projects') end, navigationLocked())
         local count = data.attentionCount or 0
         local name = if count == 0 then '확인이 필요한 작업' else '확인이 필요한 작업 ' .. count .. '건'
         local attention = button(bar, 'inbox', 'icon attention-open', name, 'bell',
@@ -491,13 +501,13 @@ local function caption(parent, node, inspecting)
         ['--zoom'] = string.format('%.4f', zoom),
     })
     local head = el(card, 'head', 'div', { class = 'row' })
-    el(head, 'dot', 'span', { class = 'dot ' .. (if node.stale then 'idle' else node.state) })
+    el(head, 'dot', 'span', { class = 'dot ' .. displayState(node) })
     label(head, 'name', 'bold grow ellipsis', node.name)
     status(head, node)
     label(card, 'title', 'caption-title ellipsis', node.title)
     if not compact then
         label(card, 'activity', 'muted ellipsis', map.activity(node))
-        if node.tools then label(card, 'tools', 'small caption-count', '도구 ' .. node.tools .. '회') end
+        if node.tools then label(card, 'tools', 'small caption-count', '도구 요청 ' .. node.tools .. '건') end
     end
 end
 
@@ -1059,8 +1069,8 @@ end
 
 showPanel = function(ui, kind, state)
     if blocked() then return end
-    if (kind == 'projects' or kind == 'attach' or kind == 'preview') and
-        (not data.localHost or data.reviewing or data.paused) then return end
+    if (kind == 'projects' or kind == 'search') and (not data.localHost or navigationLocked()) then return end
+    if (kind == 'attach' or kind == 'preview') and (not data.localHost or data.reviewing or data.paused) then return end
     if kind == 'attach' and (not data.chat or not canAttach(data.chat)) then return end
     if not clearDialog(ui) then render(ui); return end
     state = state or {}
@@ -1069,6 +1079,11 @@ showPanel = function(ui, kind, state)
     if kind == 'preview' then uiNotice = nil end
     dialog = state
     if kind == 'settings' then ui.send('workspace', 'preferences', '') end
+    if kind == 'search' and data.reviewing then
+        reviewSearch += 1
+        state.reviewSearch = tostring(reviewSearch)
+        ui.send('review', 'search', state.reviewSearch)
+    end
     render(ui)
 end
 
@@ -1148,6 +1163,10 @@ local dialogControls = {
     deskFrame = deskFrame, deskHeading = deskHeading, current = function(state) return dialog == state end,
     choose = choose, openChat = openChat, navigate = navigate, copy = copy, theme = toggleTheme,
     show = showPanel, jump = jump, switchPicker = switchPicker, leaveReview = leaveReview,
+    draft = function(ui, c)
+        if sameChat(c) and editor then ui.focus(editor)
+        elseif data.chat == c and not c.visible and c.root == data.root then openChat(ui, 'show') end
+    end,
 }
 
 -- Arrow keys step the board only while focus is outside the inspector, so its
@@ -1209,7 +1228,7 @@ render = function(ui)
     local priorFile, priorResult, modalFocus = fileEmbed, resultEmbed, nil
     -- Query edits and voice levels only change the modal. A fresh host
     -- snapshot must still update the transcript and its scroll anchors.
-    local underlay = if data.voice or (page == 2 and dialog and dialog.kind == 'search') then data else nil
+    local underlay = if data.voice or (dialog and dialog.kind == 'search' and (page == 2 or data.reviewing)) then data else nil
     view.render(ui, '', nil, function(root)
         local keys = {escape = 'back', ['ctrl+b'] = 'side', ['cmd+b'] = 'side', ['ctrl+3'] = 'board', ['cmd+3'] = 'board',
             ['ctrl+k'] = 'search', ['cmd+k'] = 'search'}
@@ -1366,6 +1385,10 @@ local function update(ui, model)
     if activated then
         dialog, selected, opening, uiNotice, pin = nil, nil, nil, nil, nil
         page, focusEditor, follow = 2, true, false
+    elseif old and old.reviewing and page == 4 and not model.reviewing and model.reviewResult then
+        previous, page, selected, follow = 4, 5, model.reviewResult, false
+        uiNotice = nil
+        ui.focus('app')
     elseif dialog and dialog.cancelling then
         if not model.projects or not model.projects.busy then dialog = nil end
     elseif dialog and dialog.kind ~= 'discard' and (model.picker or not model.localHost

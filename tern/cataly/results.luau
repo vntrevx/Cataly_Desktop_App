@@ -9,21 +9,8 @@ local data, session, root, reading
 local tick, version, marked, pending = 0, 0, 0, 0
 local markOrder = 0
 
-local function sameNode(a, b)
-    return a.id == b.id and a.pane == b.pane and a.kind == b.kind and a.source == b.source
-end
-
-local function matches(a, b)
-    if a.state ~= b.state or a.reply ~= b.reply or a.prompt ~= b.prompt or a.turn ~= b.turn
-        or a.dialog ~= b.dialog or (a.proof and a.proof.status) ~= (b.proof and b.proof.status)
-        or #a.events ~= #b.events then return false end
-    for i, e in a.events do
-        local other = b.events[i]
-        if e.tool ~= other.tool or e.check ~= other.check or e.exit ~= other.exit or e.state ~= other.state
-            or e.target ~= other.target then return false end
-    end
-    return true
-end
+local identity = require('result_identity')
+local sameNode, matches = identity.sameNode, identity.matches
 
 local function indicator(r)
     if not r or not r.reviewable then return nil end
@@ -245,7 +232,7 @@ local function detail(parent, n, ctx)
     else ctx.label(topline, 'status', 'status idle', '이전 관측') end
     local mark = badge(n)
     if mark then ctx.label(topline, 'mark', 'results-badge', mark) end
-    heading(hero, 'title', 'h1', 'results-title', n.title)
+    el(hero, 'title', 'h1', {class = 'results-title', text = n.title, title = n.title, ['aria-label'] = n.title})
     reading.notice, reading.formatted = unavailable(r), data.resultKey == n.key
     local proof = require('proof_ui')
     proof.response(content, r, reading)
@@ -293,5 +280,5 @@ end
 
 return {
     sync = sync, detail = detail, recap = recap, badge = badge, count = function() return pending end,
-    sameNode = sameNode, observe = observe, cue = cue, origin = origin, current = current, notice = notice,
+    observe = observe, cue = cue, origin = origin, current = current, notice = notice,
 }

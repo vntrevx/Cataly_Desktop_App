@@ -25,6 +25,7 @@ from offline_fixture import EDITOR, PICKER, Fixture, add, main, node, status
 
 Json: TypeAlias = str | bool | int | float | None | list['Json'] | dict[str, 'Json']
 EDIT: Final = 'queue.edit.row'
+DENIAL: Final = 'Tool call denied by user: bash'
 
 
 class ControlPeer(Fixture):
@@ -137,6 +138,41 @@ class ControlPeer(Fixture):
             props['exit'] = 1
         self.frame(add(f'a{self.turn}', node(f'check.{self.turn}.{failed}', 'tool', props)))
 
+    def bash_run(self) -> None:
+        # OMP 19.8.15 emits a collapsed tool beside the assistant, not a
+        # typed ask. Its approval title identifies a tool, not a call ID.
+        key = f'run.{self.turn}'
+        run = node(key, 'col', {'role': 'omp.run', 'gap': 'none'}, [
+            node(key + '/input', 'shell', {'role': 'omp.tool.bash.command', 'lang': 'bash',
+                                           'presentation': {'rows': [], 'output': '', 'executing': True}}),
+            node(key + '/foot', 'row', {'role': 'omp.run.foot'}, [
+                node(key + '/state', 'text', {'role': 'omp.run.state', 'spans': [{'t': 'Running'}], 'tone': 'pending'}),
+                node(key + '/time', 'elapsed', {'role': 'omp.run.time', 'age': 1, 'format': 'short'}),
+            ]),
+        ])
+        self.frame(add('main', node(key + '/tool', 'tool', {
+            'role': 'omp.tool.bash', 'name': 'bash', 'title': 'Bash', 'status': 'running',
+            'command': 'pytest test_demo.py', 'collapsed': True, 'collapsible': True, 'preview': 'children',
+        }, [run])))
+
+    def bash_error(self, *, nonzero: bool) -> None:
+        # Identical output in both cases. Only the ordinary failure has
+        # actual exit evidence. The stock footer says Failed in either case.
+        key = f'run.{self.turn}'
+        props: dict[str, Json] = {'status': 'error', 'took': 6}
+        if nonzero:
+            props['exit'] = 1
+        self.frame(
+            ['set', key + '/tool', props],
+            add(key, node(key + '/output', 'ansi', {
+                'role': 'omp.tool.bash.output', 'text': DENIAL, 'follow': True, 'preview': {'lines': 10},
+            }), key + '/foot'),
+            ['set', key, {'tone': 'error'}],
+            ['set', key + '/input', {'presentation': {'rows': [], 'output': DENIAL, 'executing': True}}],
+            ['set', key + '/state', {'spans': [{'t': 'Failed'}], 'tone': 'error'}],
+            ['set', key + '/time', {'age': 6, 'stopped': 6}],
+        )
+
     def peer_event(self, event: bytes) -> None:
         if event == b'consume' and self.queued:
             self.start(self.queued.removeprefix('=> '), ['del', 'queue'],
@@ -149,12 +185,63 @@ class ControlPeer(Fixture):
         elif event == b'lose' and self.queued:
             self.queued, self.running = None, False
             super().peer_event(b'replace')
-        elif event == b'approval':
-            card = node('request', 'card', {'role': 'omp.approval'}, [
-                node('choice', 'list', {'role': 'omp.approval.choices'}),
+        elif event == b'check-ask':
+            self.start('테스트 승인 확인')
+            self.frame(add(f'a{self.turn}', node('approval-check', 'tool', {
+                'role': 'omp.tool.bash', 'name': 'bash', 'status': 'ask',
+                'command': 'pytest tests/PRIVATE_ARGUMENT.py',
+            })))
+        elif event == b'check-denied':
+            self.frame(['set', 'approval-check', {'status': 'error', 'approved': 'denied'}])
+            self.finish(False)
+        elif event in (b'approval', b'check-dialog'):
+            tool = 'bash'
+            if event == b'check-dialog':
+                # A different approval may be ahead of the displayed Bash
+                # request. Its running status still does not prove execution.
+                tool = 'write'
+                self.start('테스트 요청 검토')
+                self.bash_run()
+            card = node('request', 'col', {'role': 'omp.approval'}, [
+                node('term', 'col', {'role': 'omp.approval.term'}, [
+                    node('bar', 'row', {'role': 'omp.approval.bar'}, [
+                        node('bar/icon', 'icon', {'role': 'omp.approval.icon', 'name': 'tool.' + tool}),
+                        node('bar/title', 'text', {'role': 'omp.approval.title', 'text': tool}),
+                    ]),
+                ]),
             ])
             self.frame(add('dock', node('dialog', 'col', {'role': 'omp.dock.dialog'}, [card]), 'composer'))
             super().peer_event(b'waiting')
+        elif event == b'bash-dialog':
+            # Change the prompt in the same frame so both views can positively
+            # identify this revision even though the neutral labels stay put.
+            self.frame(['set', 'bar/icon', {'name': 'tool.bash'}],
+                       ['set', 'bar/title', {'text': 'bash'}],
+                       ['set', f'u{self.turn}.text', {'text': '테스트 명령 승인 검토'}])
+        elif event == b'stock-bash':
+            self.bash_error(nonzero=False)
+            self.frame(['del', 'dialog'])
+            self.finish(False)
+        elif event == b'stock-write':
+            self.turn += 1
+            self.echo('파일 작성 요청 검토', settled='complete')
+            self.frame(add('main', node('write', 'tool', {
+                'role': 'omp.tool.write', 'name': 'write', 'status': 'error', 'tone': 'error',
+                'target': 'sandbox-note.txt', 'targetKind': 'path', 'collapsed': True, 'collapsible': True,
+            }, [
+                node('write/error', 'text', {'role': 'omp.tool.error', 'wrap': 'word',
+                                             'spans': [{'s': 'error', 't': 'Tool call denied by user: write'}]}),
+            ])))
+        elif event == b'write-long':
+            # Clip only the heading, not the full prompt or the tool subtree.
+            title = ('파일 작성 요청 검토: ' + '검토 대상과 변경 이유를 항목별로 정리하고 근거를 남겨 주세요. ' * 4
+                     + '마지막 확인 사항: 작성 전 승인 필요')
+            self.frame(['set', f'u{self.turn}.text', {'text': title}])
+        elif event == b'nonzero':
+            self.turn += 1
+            self.echo('실패한 테스트 검토', settled='complete')
+            self.bash_run()
+            self.bash_error(nonzero=True)
         elif event == b'question':
             # The same blocked PTY state; only the typed native prompt changes.
             self.frame(['del', 'request'], add('dialog', node('ask', 'card', {'role': 'omp.ask.card'}, [
@@ -175,6 +262,11 @@ class ControlPeer(Fixture):
             self.turn += 1
             self.echo('새 요청', settled='complete')
             self.evidence('echo pytest')
+        elif event == b'headline':
+            title = ('배포 전 검토 요청입니다. ReleaseCandidateIntegrationVerificationPipeline에서 확인한 '
+                     '모바일과 데스크톱 환경의 접근성 문제를 비교하고 이전 배포와 달라진 점, '
+                     '확인이 필요한 항목과 판단 근거를 한글 보고서로 정리해 주세요')
+            self.frame(['set', f'u{self.turn}.text', {'text': title}])
         elif event == b'truncated':
             self.frame(['set', f'a{self.turn}', {'truncated': True}])
         elif event == b'gap':

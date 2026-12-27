@@ -120,6 +120,8 @@ local function response(content, r, selected)
     if not n.reply then
         local line = if r.delivery then '이 요청의 응답은 아직 확인되지 않았어요'
             elseif not r.current then '최신 응답을 확인할 수 없어요'
+            elseif n.dialog == 'approval' or n.attention == '승인 대기' then '원본에서 도구 승인을 기다리고 있어요'
+            elseif n.attention == '승인 거절' or n.attention == '거절 보고' then n.waitReason
             elseif n.state == 'working' then '작업은 진행 중이고, 표시할 응답은 아직 없어요'
             elseif n.state == 'pending' then '작업이 시작을 기다리고 있어요'
             elseif n.state == 'waiting' then '원본에서 추가 입력을 기다리고 있어요'
@@ -184,7 +186,8 @@ local function originAction(parent, r, view)
     local function join(ui)
         if records[n.key] == r and (not owner or records[owner.key] == origin) then ctx.join(ui, r.node) end
     end
-    if n.state == 'waiting' or (owner and (owner.state == 'waiting' or owner.dialog)) then
+    if n.state == 'waiting' or n.attention == '승인 대기'
+        or (owner and (owner.state == 'waiting' or owner.dialog or owner.attention == '승인 대기')) then
         -- Opening the approval context requires Space or a deliberate click.
         local original = el(parent, 'original-' .. r.version, 'button', {class = 'flat',
             keys = {enter = 'stay', ['shift+enter'] = 'stay'}, ['aria-keyshortcuts'] = 'Space', on = {click = join}})
@@ -219,7 +222,7 @@ local function context(content, r, selected)
         end)
     end
     if n.model then ctx.label(meta, 'model', 'results-note', n.model) end
-    if n.tools then ctx.label(meta, 'tools', 'results-note', '관측된 도구 사용 ' .. n.tools .. '회') end
+    if n.tools then ctx.label(meta, 'tools', 'results-note', '관측된 도구 기록 ' .. n.tools .. '건') end
     if n.prompt then
         local request = el(source, 'request', 'section', {class = 'results-request', ['aria-label'] = '요청 발췌'})
         heading(request, 'title', 'h3', 'results-kicker', '요청 발췌')

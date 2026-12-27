@@ -1,6 +1,7 @@
 -- These sheets own presentation and unsubmitted input only. Host effects use
 -- the workspace and chat routes; a search result never enters an original pane.
 local input = require('omp_input')
+local drafts = require('composer')
 local el = tern.kit.el
 local checkEnter = {enter = 'no-enter', ['ctrl+enter'] = 'no-enter', ['cmd+enter'] = 'no-enter'}
 local modes = {
@@ -11,7 +12,7 @@ local modes = {
     preview = {'보낼 메시지 확인', '첨부 경로를 포함해 아래 내용 그대로 OMP에 보냅니다.', 'paperclip'},
     discard = {'작성한 내용 버리기', '작업 공간을 닫으면 아직 보내지 않은 메시지, 메모와 첨부가 사라집니다.', 'x'},
     clean = {'Tern으로 돌아가기', '작성 중인 내용은 없어요. Cataly 작업 공간을 닫고 Tern으로 돌아갑니다.', 'terminal'},
-    search = {'검색', '현재 작업과 대화 화면에 불러온 메시지만 검색해요.', 'search'},
+    search = {'검색', '현재 작업, 작성 중인 초안과 대화에 불러온 메시지를 검색해요.', 'search'},
 }
 local titleId, descId = 'cataly-desk-title', 'cataly-desk-description'
 
@@ -33,6 +34,11 @@ end
 
 local function canAct(frame)
     return localScope(frame) and not frame.data.reviewing
+end
+
+local function canNavigate(frame)
+    local data = frame.data
+    return localScope(frame) and (not data.reviewing or (data.files and not data.files.busy))
 end
 
 local function dismiss(ui, frame, ctx)
@@ -101,7 +107,7 @@ local function projects(body, frame, ctx)
     local data = frame.data
     local project = data.projects
     local function available()
-        return canAct(frame) and project and not project.busy
+        return canNavigate(frame) and project and not project.busy
     end
     local entry = el(body, 'path-entry', 'div', {class = 'desk-group'})
     local function open(ui, path)
@@ -331,7 +337,7 @@ local function searchField(head, frame, ctx, count)
     ctx.icon(well, 'search')
     local field = el(well, 'query', 'input', {
         type = 'text', autocomplete = 'off', class = 'desk-input search-query', value = frame.state.query or '',
-        placeholder = '작업 이름, 대화 내용…', ['aria-label'] = '작업과 대화 검색',
+        placeholder = '작업 이름, 초안, 대화 내용…', ['aria-label'] = '작업과 대화 검색',
         on = {input = function(ui, ev)
             if not active(frame) or frame.state.query == ev.value then return end
             frame.state.query = ev.value
@@ -367,6 +373,25 @@ local function searchMessages(body, frame, ctx, search)
     return count
 end
 
+-- Only the current composer's text, never attachment paths or another
+-- project's hidden drafts. Opening a hit uses its original binding.
+local function searchDraft(body, frame, ctx, search)
+    local c = frame.data.chat
+    if not c or not c.draftKey or c.phase == 'exited'
+        or (not c.visible and (not c.root or c.root ~= frame.data.root)) then return 0 end
+    local d = drafts.draft(c.draftKey)
+    local item = d and hit(d.text, search)
+    if not item then return 0 end
+    local edit = d.edit
+    local group = section(body, 'draft', '작성 중인 초안')
+    row(group, c.draftKey, 'search-result search-draft', 'chat', excerpt(d.text, item), nil, ctx, function(ui)
+        if not canNavigate(frame) or frame.data.chat ~= c or drafts.draft(c.draftKey) ~= d or d.edit ~= edit then return end
+        dismiss(ui, frame, ctx)
+        ctx.draft(ui, c)
+    end, false, '미전송')
+    return 1
+end
+
 local function searchResults(body, frame, ctx)
     local search = tern.kit.slot(body)
     local raw = frame.state.query or ''
@@ -381,9 +406,9 @@ local function searchResults(body, frame, ctx)
         text(body, 'empty', 'desk-empty', '찾을 이름이나 내용을 입력하세요.', 'status')
         return
     end
-    if not canAct(frame) then
+    if not canNavigate(frame) or frame.state.reviewSearch ~= frame.data.reviewSearch then
         table.clear(search)
-        text(body, 'blocked', 'desk-empty', if frame.data.reviewing then '파일 검토를 나온 뒤 검색할 수 있어요.'
+        text(body, 'blocked', 'desk-empty', if frame.data.reviewing then '작업을 확인하고 있어요…'
             else '현재 작업 공간에서는 검색할 수 없어요.', 'status')
         return
     end
@@ -394,7 +419,7 @@ local function searchResults(body, frame, ctx)
         search.query = query
         search.folded = if query:find('[a-zA-Z]') then query:lower() else nil
     end
-    local group, count = nil, 0
+    local group, count = nil, searchDraft(body, frame, ctx, search)
     for _, n in frame.data.nodes do
         if n.stale then continue end
         local detail = taskMatch(n, search)
@@ -403,7 +428,7 @@ local function searchResults(body, frame, ctx)
         group = group or section(body, 'tasks', '작업')
         local glyph = if kindLabel[n.kind] then n.kind else 'task'
         row(group, n.key, 'search-result search-task', glyph, n.title or n.name, detail, ctx, function(ui)
-            if not canAct(frame) then return end
+            if not canNavigate(frame) then return end
             dismiss(ui, frame, ctx)
             ctx.choose(ui, n)
         end, false, kindLabel[n.kind])
@@ -436,10 +461,12 @@ local function render(app, _ui, data, state, ctx)
     if kind == 'search' then
         local c = data.chat
         if not c or not c.visible or not c.pane then
-            description = '현재 작업만 검색해요. 메시지는 대화를 연 뒤 검색하세요.'
+            description = '현재 작업과 작성 중인 초안을 검색해요. 메시지는 대화를 연 뒤 검색하세요.'
         elseif c.partial then
-            description = '현재 작업과 메시지에 표시된 부분만 검색해요. 전체 기록은 원본 OMP에서 확인하세요.'
+            description = '현재 작업, 초안과 메시지에 표시된 부분만 검색해요. 전체 기록은 원본 OMP에서 확인하세요.'
         end
+    elseif kind == 'projects' and data.reviewing then
+        description = '다른 폴더를 열면 파일 검토가 끝나고 비교 기준이 해제돼요.'
     end
     el(head, 'description', 'p', {id = descId, class = 'desk-description', text = description})
     local focus

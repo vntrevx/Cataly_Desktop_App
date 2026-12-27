@@ -84,7 +84,7 @@ local function readAgent(cx, root, taskLimit, allowDock)
         rows[ref], origins[ref] = row, ownerPrompt
     end
     if tree.more then node.partial = true end
-    local prompt = proof.main(source, tree, remember)
+    local tools, prompt, reply = observation.turn(tree.main, node, remember)
     -- Tree-level `more` counts whole omitted regions, not a missing turn.
     -- A dock can still carry a live dialog even when the main tail was cut.
     local liveDialog = source.live and node.surface and node.name == "OMP"
@@ -105,6 +105,7 @@ local function readAgent(cx, root, taskLimit, allowDock)
         return node, usedDock
     end
     node.title = (node.prompt and excerpt(node.prompt:match("^[^\r\n]+"), 160, node)) or NO_SUMMARY
+    proof.main(source, tools, prompt, reply)
     if not refs then return node, usedDock end
     local prefix, emitted = string.format("task:%.0f:", root.pane), {}
     local function emit(ref)
@@ -117,7 +118,7 @@ local function readAgent(cx, root, taskLimit, allowDock)
         local task = { id = prefix .. ref, parent = parent, pane = root.pane, kind = "task", events = {} }
         task.name = excerpt(ref, 48, task) or "하위 작업"
         local current = node.name == "OMP" and prompt and origins[ref] == prompt
-        proof.task(current and source, task, rows[ref])
+        proof.task(current and source, task, rows[ref], node.dialog == "approval")
         emitted[ref] = task.id
         node.tasks[#node.tasks + 1] = task
         return task.id

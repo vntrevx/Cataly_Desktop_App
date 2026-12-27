@@ -74,6 +74,51 @@ local function private(node, p)
         or role == "omp.user.time" or role:sub(1, 11) == "omp.notice." or role == "omp.agent.out"
 end
 
+-- OMP 19.8.15 omits `approved`. Its wrapper error is only a report: even
+-- this exact string can be printed by a command. Never search its arguments,
+-- surrounding text, other jobs or descendants for a plausible explanation.
+local function visible(n, role)
+    local p = n.p
+    return p and p.role == role and not private(n, p) and not n.more
+        and not (p.partial or p.truncated or p.interrupted or p.stream or p.expired or p.note)
+        and p.exit == nil
+end
+
+local function singleSpan(n, role)
+    if n.k ~= "text" or not visible(n, role) or n.c or n.p.text ~= nil then return nil end
+    local spans = n.p.spans
+    if type(spans) == "table" and #spans == 1 and type(spans[1]) == "table" then return spans[1] end
+end
+
+local function reportedDenial(row)
+    local p, children = row.p, row.c
+    if not children or #children ~= 1 or not visible(row, "omp.tool." .. p.name)
+        or p.access or (p.tone and p.tone ~= "error") then return false end
+    local body, text = children[1], nil
+    if p.name == "bash" then
+        -- Exactly the stock run box. A source, nested dispatch, extra output,
+        -- exit-code footer or job facts belong to a different kind of result.
+        if body.k ~= "col" or not visible(body, "omp.run") or body.p.tone ~= "error"
+            or not body.c or #body.c ~= 3 then return false end
+        local input, output, foot = body.c[1], body.c[2], body.c[3]
+        if (input.k ~= "shell" and input.k ~= "code") or not visible(input, "omp.tool.bash.command") or input.c
+            or output.k ~= "ansi" or not visible(output, "omp.tool.bash.output") or output.c or output.p.spans
+            or foot.k ~= "row" or not visible(foot, "omp.run.foot") or not foot.c
+            or #foot.c < 1 or #foot.c > 2 then return false end
+        local state, time = foot.c[1], foot.c[2]
+        local span = singleSpan(state, "omp.run.state")
+        if not span or span.t ~= "Failed" or state.p.tone ~= "error" then return false end
+        if time and (time.k ~= "elapsed" or not visible(time, "omp.run.time") or time.c
+            or type(time.p.stopped) ~= "number") then return false end
+        text = output.p.text
+    else
+        local span = singleSpan(body, "omp.tool.error")
+        if not span or span.s ~= "error" then return false end
+        text = span.t
+    end
+    return text == "Tool call denied by user: " .. p.name or text == "Tool call denied by extension: " .. p.name
+end
+
 local function part(p)
     if p.chatPart ~= nil then return p.chatPart end
     if p.role == "omp.user" then return "prompt" end
@@ -208,4 +253,5 @@ local function chrome(root, node, remember)
     return visit(root)
 end
 
-return { excerpt = excerpt, body = body, private = private, word = word, turn = turn, chrome = chrome }
+return { excerpt = excerpt, body = body, private = private, word = word, turn = turn, chrome = chrome,
+    reportedDenial = reportedDenial }

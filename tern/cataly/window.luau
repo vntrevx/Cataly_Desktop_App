@@ -8,6 +8,7 @@ local files = require("./files")
 local picker = require("./picker_session")
 local projects = require("./projects")
 local projection = require("./projection")
+local identity = require("./result_identity")
 local scope = require("./scope")
 local voice = require("./voice")
 local mount = "workspace"
@@ -25,7 +26,6 @@ local carried
 local MAX_EXCERPT = 3072
 local REVIEW_STALE = '표시된 파일이 바뀌었거나 아직 불러오는 중이에요. 다시 확인해 주세요.'
 local NOT_TEXT = '이 파일은 텍스트로 발췌할 수 없어요.'
-local PROJECT_LOCKED = '파일 검토나 모델 설정을 닫은 뒤 폴더를 열 수 있어요.'
 local LOST_DRAFT = '작업 공간이 닫히면서 보내지 않은 초안과 첨부가 사라졌어요. 저장하지 않았어요.'
 local LOST_SESSION = '세션이 바뀌어 작업 공간을 닫았어요. 보내지 않은 초안과 첨부는 저장하지 않았어요.'
 local LOST_PIN = '작업 폴더가 바뀌어 고정한 파일 비교를 해제했어요.'
@@ -80,15 +80,18 @@ local function close()
     tern.ui.unmount(mount)
 end
 
+local function nodeAt(key)
+    for _, n in board.nodes do
+        if n.key == key then return n end
+    end
+end
+
 -- Only the active node with the same source and an observed reply backs the
 -- result sheet's rich view; never its parent or a review preview.
 local function projectResult(leaves)
     board.resultKey = nil
     if not resultTarget then return leaves end
-    local node
-    for _, n in board.nodes do
-        if n.key == resultTarget.key then node = n; break end
-    end
+    local node = nodeAt(resultTarget.key)
     if not node or node.pane ~= resultTarget.pane or node.kind ~= resultTarget.kind
         or node.source ~= resultTarget.source then
         resultTarget = nil
@@ -168,8 +171,8 @@ local changedFolder = '세션이나 작업 폴더가 바뀌어 파일 검토를 
 
 -- One session read per refresh: the projects and the sheet reuse the view
 -- the board was built from, within this handler only.
-local function snapshot(cx)
-    local fresh, here, byPane = projection.collect(cx, chat.pane(), board)
+local function snapshot(cx, priority)
+    local fresh, here, byPane = projection.collect(cx, priority or chat.pane(), board)
     roots = byPane
     fresh.shortcut, fresh.sendShortcut = shortcut, sendShortcut
     projects.update(cx, fresh, here)
@@ -182,17 +185,21 @@ local function snapshot(cx)
     return fresh, here
 end
 
-refresh = function(cx, briefEvent)
-    local fresh, here = snapshot(cx)
-    board = fresh
+local function finishRefresh(cx, here, briefEvent)
     if not voice.model() and not next(paused) then picker.update(cx, here) end
     publish(briefEvent)
-    if fresh.working or fresh.unread or (here and here.pendingActivity) or chat.busy() or picker.pending() then
+    if board.working or board.unread or (here and here.pendingActivity) or chat.busy() or picker.pending() then
         schedule(900)
-    elseif pending and not urgent and not fresh.error then
+    elseif pending and not urgent and not board.error then
         -- An explicit refresh already settled the work behind this poll.
         stopTimer()
     end
+end
+
+refresh = function(cx, briefEvent)
+    local here
+    board, here = snapshot(cx)
+    finishRefresh(cx, here, briefEvent)
 end
 
 local function notice(message)
@@ -204,8 +211,7 @@ end
 -- the owning pane again after the click, not the pane in the same position
 -- in the next snapshot. No key injection, send, resume or clipboard.
 local function enter(cx, key, setup)
-    local chosen, original
-    for _, n in board.nodes do if n.key == key then chosen = n; break end end
+    local chosen, original = nodeAt(key)
     if not chosen then return end
     -- An unresolved send to this owner stays here: never a second path to it.
     local c = board.chat
@@ -293,14 +299,55 @@ local function capture(cx, op, value)
 end
 
 local function chooseResult(key)
-    resultTarget = nil
-    if key == 'workspace' then return end
-    for _, n in board.nodes do
-        if n.key == key then
-            resultTarget = { key = key, pane = n.pane, kind = n.kind, source = n.source }
+    local n = nodeAt(key)
+    resultTarget = n and { key = key, pane = n.pane, kind = n.kind, source = n.source }
+end
+
+-- A stable pane key alone does not identify a turn or its evidence.
+local function sameResult(old, n)
+    if not old or not n or old.stale or n.stale or n.unread or n.cached
+        or old.name ~= n.name or old.title ~= n.title or old.delivery ~= n.delivery
+        or old.partial ~= n.partial or not identity.sameNode(old, n) then return false end
+    -- Elapsed time changes on every read. Command boundaries below
+    -- invalidate the old row even when an identical command restarts.
+    if n.kind == 'terminal' and n.state == 'working' then return old.state == 'working' end
+    return (n.source or n.kind == 'terminal') and identity.matches(old, n)
+end
+
+-- A review search reads the board once, without resuming polling or
+-- applying a model reservation. Only a verified selection leaves review.
+local function reviewNavigation(cx, op, value)
+    local selected = op == 'select' and nodeAt(value)
+    local here
+    board, here = snapshot(cx, selected and selected.pane)
+    if reader then
+        if op == 'select' and sameResult(selected, nodeAt(value)) then
+            releaseUnpinned()
+            chooseResult(value)
+            board.reviewResult = value
+        else
+            board.reviewing = true
+            if op == 'search' then board.reviewSearch = value
+            else board.notice = '작업이 바뀌었거나 최신 상태를 확인하지 못했어요. 다시 선택해 주세요.' end
+            publish()
             return
         end
     end
+    finishRefresh(cx, here)
+end
+
+local function projectRefresh(cx)
+    if not board.reviewing then refresh(cx); return end
+    local changed, here = board.projects.changed
+    board, here = snapshot(cx)
+    if reader and board.projects.changed == changed then
+        -- A cancelled chooser or an invalid path keeps the exact preview.
+        board.reviewing = true
+        publish()
+        return
+    end
+    releaseUnpinned()
+    finishRefresh(cx, here)
 end
 
 local function review(cx, op, value)
@@ -318,9 +365,9 @@ local function review(cx, op, value)
             return
         end
         stopTimer()
+        if reader and (reader.snap.disconnected or readingRoot ~= value) then disconnect() end
         board.reviewing = true
-        if not reader or reader.snap.disconnected or readingRoot ~= value then
-            disconnect()
+        if not reader then
             readingRoot, readingSession = value, here.session
             reader = files.open(value, publish)
         end
@@ -329,6 +376,10 @@ local function review(cx, op, value)
         refresh(cx)
         return
     elseif reader and board.reviewing and not reader.snap.busy then
+        if op == 'search' or op == 'select' then
+            if not next(paused) and not board.projects.busy then reviewNavigation(cx, op, value) end
+            return
+        end
         local state = reader.snap
         local arg
         if op == 'up' then
@@ -414,12 +465,7 @@ local function handle(ev, cx)
         chooseResult(ev.key)
         publish()
     elseif ev.key == 'projects' then
-        -- Cancelling a pending chooser is always allowed.
-        if ev.ev ~= 'cancel' and (not board.localHost or board.reviewing or picker.active() or chat.locked()) then
-            board.notice = PROJECT_LOCKED
-        else
-            projects.handle(cx, board, ev.key, ev.ev, ev.value, refresh)
-        end
+        projects.handle(cx, board, ev.key, ev.ev, ev.value, projectRefresh)
         publish()
     -- Under an open sheet nothing reaches the original panes or files.
     elseif picker.active() and (ev.ev == 'join' or ev.key == 'review') then publish()
@@ -475,6 +521,37 @@ if tern.getenv('CATALY_DESKTOP') == '1' then
     -- Reserve the corresponding side only while the workspace is visible.
     -- The native controls retain Tern's platform actions and close guard.
     tern.css('workspace-chrome', [[
+        /* OMP's approval belongs to the pane, not to a specific tool id.
+           Keep the command and choices intact; don't time it as running. */
+        @scope (#panel .tn-pane:has(.sf-col[data-role="omp.approval"]:not(.sf-hidden))) {
+            :scope .sf-work-head.working .sf-work-label {
+                font-size: 0 !important;
+                animation: none !important;
+            }
+            :scope .sf-work-head.working .sf-work-label::before {
+                content: "작업 내역";
+                font: 500 13px/1.4 var(--sans);
+                color: var(--t2);
+            }
+            :scope .sf-row[data-role="omp.approval.bar"]::before {
+                content: "승인 대기";
+                flex: none;
+                font: 600 12px/1 var(--sans);
+                color: var(--t1);
+            }
+            :scope .sf-row[data-role="omp.working"] > :is(.sf-spinner, [data-role="omp.working.sep"], [data-role="omp.working.label"]),
+            :scope .sf-tool.st-running > .sf-tool-head .sf-tool-time,
+            :scope .sf-tool.st-running [data-role="omp.run.state"][data-tone="pending"],
+            :scope .sf-tool.st-running [data-role="omp.run.state"][data-tone="pending"] + [data-role="omp.run.time"] {
+                display: none !important;
+            }
+            :scope .sf-tool.st-running > .sf-tool-head > .sf-tool-ic {
+                color: var(--t3) !important;
+            }
+            :scope .sf-tool.st-running > .sf-tool-head > .sf-tool-ic .ico {
+                animation: none !important;
+            }
+        }
         @scope (html:has(.plugin-mount[data-plugin="cataly"][data-mount="workspace"])) {
             :scope.csd .csd-ctl { top: 19px !important; right: 12px !important; left: auto !important; }
             :scope.csd .halo .bar { padding-right: 106px !important; }
@@ -536,9 +613,17 @@ for _, name in { 'agent_state', 'agent_finished', 'pane_created', 'pane_closed',
     'session_ended', 'command_started', 'command_finished', 'cwd', 'title' } do
     local scopeEvent = name == 'focus' or name == 'cwd' or name == 'session_ended' or name == 'pane_closed'
     local live = name == 'agent_state' or name == 'pane_closed'
+    local command = name == 'command_started' or name == 'command_finished'
     tern.on(name, function(ev, cx)
         local changed = live and desktop.observe(name, ev, cx)
         if not (reader or board) then return end
+        -- A frozen terminal entry belongs to one invocation. Invalidate it
+        -- without retaining private command lines or resuming board polling.
+        if command and board and board.reviewing then
+            for _, n in board.nodes do
+                if n.kind == 'terminal' and n.pane == ev.pane then n.stale = true; break end
+            end
+        end
         local session = scope.session(cx)
         if reader and scopeEvent and not inProject(cx, session) then
             if not board and reader.snap.pin then carried = LOST_PIN end
