@@ -12,7 +12,7 @@ OMP에 코딩 작업을 맡기고 변경 사항을 검토하는 네이티브 데
 
 ## Tern 데스크톱 실행
 
-Cataly 데스크톱은 [Tern](https://github.com/stencil-hq/tern)과 본체에 포함된 [Tern SDK](https://github.com/stencil-hq/tern/tree/main/sdk)를 기반으로 한 네이티브 앱입니다. [PR #1](https://github.com/vntrevx/Cataly_Desktop_App/pull/1)의 Electron 기반 Halo 화면은 디자인 시안이며 실행에 필요하지 않습니다.
+Cataly 데스크톱은 [Tern](https://github.com/stencil-hq/tern)과 본체에 포함된 [Tern SDK](https://github.com/stencil-hq/tern/tree/main/sdk)를 기반으로 한 네이티브 앱입니다.
 
 이전 독립형 Rust 백엔드와 GTK 앱은 지원을 종료했습니다. 현재 앱의 Rust 프로그램 `cataly-tern`은 파일 검토 전용 읽기 워커입니다. 별도로 실행하거나 설치할 필요가 없으며 OMP를 실행하지 않습니다.
 
