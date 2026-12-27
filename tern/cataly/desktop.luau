@@ -3,6 +3,7 @@
 -- Nothing here reads file contents, saves state or reaches an agent.
 local chooser = require('./chooser')
 local scope = require('./scope')
+local attention = require('./attention')
 local preferences = {
     attention = 'agents.notify_needs_attention',
     finished = 'agents.notify_turn_finished',
@@ -25,8 +26,6 @@ local settings = {}
 -- user order until their checks finish; `receipts` are the finished ones
 -- the UI has not acknowledged yet, in delivery order.
 local fileDialog, queue, receipts, receiptScope, serial = nil, {}, {}, nil, 0
--- Tern agent state by pane, for panes of the current local session only.
-local attention, foreign, attentionSession = {}, {}, nil
 local current, publish
 
 local function bind(getBoard, update)
@@ -65,9 +64,7 @@ end
 
 local function reset()
     dropAll()
-    table.clear(attention)
-    table.clear(foreign)
-    attentionSession = nil
+    attention.reset()
 end
 
 -- Moves finished checks to receipts strictly in request order; a later
@@ -171,45 +168,6 @@ local function acknowledge(token, value)
     for i = #receipts, kept + 1, -1 do receipts[i] = nil end
 end
 
--- Seeds agent states from a fresh session-scoped snapshot.
-local function observeBlocks(board, blocks)
-    table.clear(attention)
-    table.clear(foreign)
-    attentionSession = if board.localHost then board.session else nil
-    if not attentionSession or not blocks then return end
-    for pane, info in blocks do attention[pane] = info.state end
-end
-
--- A pane this snapshot did not know, checked once against the current
--- local session: in one of its tabs, or an agent parked in its deck.
-local function inSession(cx, pane)
-    return scope.member(cx, attentionSession, pane, true) ~= nil
-end
-
--- Cheap live notices: an agent_state or pane_closed payload. Never reads a
--- transcript and never touches the board. True when the count may change.
-local function observe(name, ev, cx)
-    if not attentionSession or type(ev) ~= 'table' or type(ev.pane) ~= 'number' then return false end
-    local pane = ev.pane
-    if name == 'pane_closed' then
-        foreign[pane] = nil
-        if attention[pane] == nil then return false end
-        attention[pane] = nil
-        return true
-    end
-    if attention[pane] == nil then
-        if foreign[pane] then return false end
-        local ok, member = pcall(inSession, cx, pane)
-        if not ok or not member then
-            foreign[pane] = true
-            return false
-        end
-    end
-    local before = attention[pane]
-    attention[pane] = ev.new
-    return (before == 'waiting_input') ~= (ev.new == 'waiting_input')
-end
-
 local function project(board)
     chooser.reconcile(board)
     local scope = scopeOf(board)
@@ -233,14 +191,8 @@ local function project(board)
             flush()
         end
     end
-    local count = 0
-    if board.localHost and board.session == attentionSession then
-        for _, state in attention do
-            if state == 'waiting_input' then count += 1 end
-        end
-    end
     board.attachments, board.choosing, board.preferences = receipts, fileDialog ~= nil, settings
-    board.attentionCount = count
+    attention.project(board)
 end
 
 -- Attachment work the UI may not have reported yet: an open chooser, a check
@@ -292,5 +244,5 @@ end
 
 return {
     bind = bind, reset = reset, project = project, handle = handle,
-    observeBlocks = observeBlocks, observe = observe, staged = staged,
+    observeBlocks = attention.observeBlocks, observe = attention.observe, staged = staged,
 }

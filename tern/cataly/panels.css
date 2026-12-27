@@ -170,6 +170,15 @@
     color: var(--signal);
     background: var(--signal-haze);
 }
+.halo .inbox-actions { flex: none; }
+.halo .desk-inbox .desk-row-detail {
+    white-space: normal;
+    overflow-wrap: anywhere;
+    line-height: 1.5;
+}
+.halo .desk-inbox .desk-tag { white-space: nowrap; }
+.halo .desk-inbox .desk-group .desk-help { margin-top: 4px; }
+.halo .inbox-recovered { color: var(--positive); }
 .halo .desk-toggle-state, .halo .desk-theme-option {
     display: flex;
     align-items: center;

@@ -197,10 +197,11 @@ local function handle(cx, board, ev)
     if ev.ev == 'voice-open' and not sheet then
         if not c or not c.visible or not c.draftKey or not c.root or not chat.owns(ev.key)
             or not board.localHost or board.reviewing or board.paused or board.picker or board.choosing
-            or not (c.canSend or call) then return true end
+            or not (c.canSend or c.canDirect or call) then return true end
         serial += 1
         chat.notice(nil)
         local v = {id = 'voice-' .. serial, phase = 'choose', level = 0, root = c.root, token = c.token, key = c.draftKey}
+        v.dictationOnly = not c.canSend and not call
         sheet = {session = board.session, view = v}
         if call then
             v.phase = 'opening'
@@ -234,7 +235,7 @@ local function handle(cx, board, ev)
                 v.mode = 'dictate'
                 sheet.capture = dictation.start(v, captureValid, function() changed(v) end)
             end
-        elseif action == 'live' and v.phase == 'choose' then
+        elseif action == 'live' and v.phase == 'choose' and not v.dictationOnly then
             v.phase, v.mode, sheet.deadline = 'preparing', 'live', tern.now() + 30000
             boot(cx)
         end

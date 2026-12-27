@@ -204,12 +204,15 @@ local function settings(body, frame, ctx)
     shortcut('back', '이 화면 닫기', 'Esc')
 end
 
+local attentionUI
+local inboxControls = {text = text, row = row, section = section, canAct = canAct, dismiss = dismiss}
+
 local function inbox(body, frame, ctx)
     local data = frame.data
     if data.reviewing then
         text(body, 'review', 'desk-callout',
-            if (data.attentionCount or 0) > 0 then tostring(data.attentionCount) .. '건이 확인을 기다려요. 파일 검토 중에는 작업 상세를 새로 읽지 않아요.'
-            else '파일 검토 중에는 작업 상세를 새로 읽지 않아요.', 'status')
+            if (data.attentionCount or 0) > 0 then tostring(data.attentionCount) .. '건이 입력을 기다려요. 파일 검토 중에는 작업 상세를 새로 읽지 않아요.'
+            else '파일 검토 중에는 입력 대기 알림만 갱신해요. 작업 상세는 검토를 나가면 다시 읽어요.', 'status')
         local actions = el(body, 'actions', 'div', {class = 'desk-actions'})
         ctx.button(actions, 'leave', 'flat desk-button inbox-leave-review', '파일 검토를 나가고 새로고침', 'refresh', function(ui)
             if localScope(frame) and data.reviewing then
@@ -220,37 +223,13 @@ local function inbox(body, frame, ctx)
         return
     end
     if not currentScope(frame) then
-        text(body, 'unavailable', 'desk-callout', '현재 작업 상태를 확인할 수 없어요.', 'status')
+        text(body, 'unavailable', 'desk-callout', if data.paused then '업데이트가 일시 중단됐어요. 다시 연결되면 새로고침하세요.'
+            else '현재 작업 상태를 확인할 수 없어요.', 'status')
         return
     end
-    local list = section(body, 'requests', '작업 상태')
-    local waiting, delivery = false, false
-    for _, n in data.nodes do
-        if n.kind ~= 'agent' then continue end
-        if n.delivery then
-            delivery = true
-            row(list, n.key, 'desk-attention-result', 'chat', n.title or n.name, n.name, ctx,
-                nil, false, if n.delivery == 'queued' then '전달 확인 중' else '전달 여부 미확인')
-        elseif n.state == 'waiting' and not n.stale and not n.cached and not n.unread then
-            waiting = true
-            row(list, n.key, 'desk-attention-result', 'chat', n.title or n.name, n.name, ctx, function(ui)
-                if not canAct(frame) then return end
-                dismiss(ui, frame, ctx)
-                ctx.choose(ui, n)
-            end, not canAct(frame), '확인 필요')
-        end
-    end
-    if not (waiting or delivery) then
-        text(list, 'empty', 'desk-empty', if (data.attentionCount or 0) > 0
-            then '확인을 기다리는 작업이 있지만 지금 열 수 있는 작업 상세는 없어요.'
-            else '지금 확인할 작업이 없어요.', 'status')
-    end
-    if delivery then
-        text(body, 'delivery', 'desk-callout', '메시지가 이미 전달됐을 수 있어요. 같은 메시지를 다시 보내지 마세요.', 'status')
-    end
-    if waiting then
-        text(body, 'policy', 'desk-help', '승인이나 답변이 필요하면 작업의 원본에서 직접 확인하세요.')
-    end
+    attentionUI = attentionUI or require('attention_ui')
+    frame.ctx = ctx
+    attentionUI.render(body, frame, inboxControls)
 end
 
 -- Match the file-reference syntax before a typed submission dismisses the
@@ -308,7 +287,8 @@ local function confirm(footer, frame, ctx, ready)
         end} else nil,
     })
     if not discard then ctx.icon(send, if leaving then 'terminal' else 'up', 'glyph tiny') end
-    ctx.label(send, 'label', 'btn-label', if discard then '버리고 닫기' elseif leaving then 'Tern으로 돌아가기' else '메시지 보내기')
+    ctx.label(send, 'label', 'btn-label', if discard then '버리고 닫기' elseif leaving then 'Tern으로 돌아가기'
+        elseif state.intent == 'steer' then '지금 전달' elseif state.intent == 'after' then '다음에 전달' else '메시지 보내기')
     return cancel.key
 end
 

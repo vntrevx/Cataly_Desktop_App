@@ -281,8 +281,10 @@ class Fixture:
         }
 
     def open_picker(self, kind):
-        if self.running or self.picker:
-            return
+        if not self.running and not self.picker:
+            self.show_picker(kind)
+
+    def show_picker(self, kind: str, level: dict[str, str | list[dict[str, str]]] | None = None) -> None:
         self.picker = kind
         self.counts.write(f"{kind}-open\n")
         if kind == "models":
@@ -292,6 +294,8 @@ class Fixture:
                 "items": [{"id": item, "label": label} for item, label in MODELS.items()],
                 "current": [self.model], "selected": self.selected_model,
             }
+            if level is not None:
+                props["level"] = level
         else:
             props = {"title": "Agents", "noun": "agents", "layout": "rows", "selected": AGENT, **self.agent_props()}
         self.frame(add("layer", node(PICKER, "picker", props)))
@@ -611,7 +615,7 @@ class Fixture:
             self.tick(now)
 
 
-def main():
+def main(peer: type[Fixture] = Fixture) -> None:
     scratch = Path(__file__).resolve().parent
     home = scratch / "home"
     if (not scratch.name.startswith("cataly-chat-") or Path("/tmp") not in scratch.parents
@@ -635,7 +639,7 @@ def main():
         settings = termios.tcgetattr(0)
         tty.setraw(0)
         try:
-            Fixture(counts, revisions, Path(path).with_suffix(".sock")).run()
+            peer(counts, revisions, Path(path).with_suffix(".sock")).run()
         finally:
             termios.tcsetattr(0, termios.TCSANOW, settings)
 

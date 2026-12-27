@@ -1,15 +1,17 @@
 -- A window owns one ephemeral board. Neither the model nor drafts are saved
 -- into Tern's daemon, the agent's transcript or a project file.
 local activity = require("./activity")
+local briefing = require("./briefing")
 local chat = require("./chat")
 local desktop = require("./desktop")
 local files = require("./files")
 local picker = require("./picker_session")
 local projects = require("./projects")
+local projection = require("./projection")
 local scope = require("./scope")
 local voice = require("./voice")
 local mount = "workspace"
-local board, pending, urgent, reader, readingRoot, readingSession
+local board, roots, pending, urgent, reader, readingRoot, readingSession
 local paused = {}
 -- What the user chose in this window, kept across board refreshes: the
 -- result sheet's node, a review excerpt with the view it came from, how
@@ -54,6 +56,8 @@ end
 -- the modal; the sheet stops reading until it shows again.
 local function hide()
     stopTimer()
+    briefing.hide()
+    roots = nil
     voice.hide()
     releaseUnpinned()
     activity.clear()
@@ -104,6 +108,7 @@ local function decorate()
     board.voice, board.livePending = voice.model(), voice.pending()
     board.liveOrigin = voice.origin(board)
     board.picker = if board.localHost then picker.model() else nil
+    board.reservation = if board.localHost then picker.reservation(board.chat) else nil
     board.files = if reader then reader.snap else nil
     local file = board.files and board.files.view
     if board.files and not board.reviewing then
@@ -126,98 +131,23 @@ local function decorate()
     -- A deliberately opened folder starts at its fresh composer.
     local changed = board.projects and board.projects.changed
     if changed ~= activated then
-        if activated ~= nil and changed ~= nil then resultTarget = nil end
+        if activated ~= nil and changed ~= nil then
+            resultTarget = nil
+            briefing.hide()
+        end
         activated = changed
     end
     board.nativeLeaves = projectResult(board.nativeLeaves)
     board.closeRequest = if closeRequests > 0 then closeRequests else nil
     desktop.project(board)
+    briefing.project(board, roots)
 end
 
-local function publish()
+local function publish(briefEvent)
     if not board then releaseUnpinned(); return end
     decorate()
+    if briefEvent then briefing.handle(board, briefEvent) end
     tern.ui.update(mount, board)
-end
-
--- While OMP shows its own settings screens for the open sheet, the chat's
--- pane keeps its last projection and base surface: the same keys, model and
--- tasks, never a new conversation.
-local function keepHeld(data, old)
-    local pane, surface = picker.held()
-    if not pane then return end
-    local agent
-    for _, node in data.nodes do
-        if node.kind == 'agent' and node.pane == pane then agent = node; break end
-    end
-    if not agent or agent.surface == surface then return end
-    agent.surface = surface
-    local prev = old[agent.id]
-    if not prev then return end
-    agent.name, agent.title, agent.prompt, agent.reply = prev.name, prev.title, prev.prompt, prev.reply
-    agent.events, agent.tools, agent.model = prev.events, prev.tools, agent.model or prev.model
-    agent.gap = prev.gap
-    if agent.gap then agent.partial = true end
-    local nodes, placed = {}, false
-    local function place()
-        placed = true
-        for _, node in board.nodes do
-            if node.kind == 'task' and node.pane == pane then nodes[#nodes + 1] = table.clone(node) end
-        end
-    end
-    for _, node in data.nodes do
-        if not placed and node.kind == 'terminal' then place() end
-        if not (node.kind == 'task' and node.pane == pane) then nodes[#nodes + 1] = node end
-    end
-    if not placed then place() end
-    data.nodes = nodes
-end
-
--- Stable UI keys, even when the host reorders its tabs. Never expose a
--- transcript ID as a DOM key, command name, selector or path.
--- Returns the board model and, apart from it, the agent blocks by pane and
--- the session view (scope.view) they were read from.
-local function collect(cx, priority)
-    local ok, data, here = pcall(activity.snapshot, cx, priority)
-    if not ok then
-        return { nodes = {}, name = "Tern", error = "작업 정보를 읽지 못했어요. 새로고침해 주세요." }
-    end
-    local blocks = data.blocks
-    data.blocks = nil
-    local old, keys, owners, rank = {}, {}, {}, -1
-    data.serial = if board then board.serial or 0 else 0
-    if board and board.session == data.session then
-        for _, node in board.nodes do old[node.id] = node end
-        keepHeld(data, old)
-    end
-    for _, node in data.nodes do
-        local prev = old[node.id]
-        if node.kind == 'agent' then owners[node.pane] = node end
-        -- A restarted agent can reuse a pane and the same task names.
-        local owner = owners[node.pane]
-        node.source = owner and owner.surface
-        if prev and prev.pane == node.pane and prev.kind == node.kind and prev.source == node.source then
-            node.key = prev.key
-        else
-            data.serial += 1
-            node.key = 'n' .. data.serial
-        end
-        keys[node.id] = node.key
-        node.owner = if node.parent then keys[node.parent] else nil
-        -- Preserve a tie so sampling order cannot steal an explicit selection.
-        if node.unread then data.unread = true end
-        local score = if node.stale then 0 elseif node.state == 'waiting' then 8
-            elseif node.state == 'working' then (if node.kind == 'task' then 6 else 4)
-            elseif node.kind == 'agent' then 2 else 0
-        if node.state == 'working' and not node.stale then data.working = true end
-        if node.pane == data.focused then score += .25 end
-        if board and board.focus == node.key then score += .5 end
-        if score > rank then rank, data.focus = score, node.key end
-    end
-    data.shortcut = shortcut
-    data.sendShortcut = sendShortcut
-    data.checked = os.date('%H:%M:%S')
-    return data, blocks, here
 end
 
 local refresh
@@ -239,9 +169,11 @@ local changedFolder = '세션이나 작업 폴더가 바뀌어 파일 검토를 
 -- One session read per refresh: the projects and the sheet reuse the view
 -- the board was built from, within this handler only.
 local function snapshot(cx)
-    local fresh, blocks, here = collect(cx, chat.pane())
+    local fresh, blocks, here = projection.collect(cx, chat.pane(), board)
+    roots = projection.roots(fresh)
+    fresh.shortcut, fresh.sendShortcut = shortcut, sendShortcut
     projects.update(cx, fresh, here)
-    chat.update(cx, fresh, blocks)
+    chat.update(cx, fresh, blocks, voice.model() ~= nil)
     desktop.observeBlocks(fresh, blocks)
     if reader and (not fresh.localHost or fresh.session ~= readingSession or fresh.root ~= readingRoot) then
         disconnect()
@@ -250,12 +182,12 @@ local function snapshot(cx)
     return fresh, here
 end
 
-refresh = function(cx)
+refresh = function(cx, briefEvent)
     local fresh, here = snapshot(cx)
     board = fresh
-    picker.update(cx, here)
-    publish()
-    if fresh.working or fresh.unread or chat.busy() then schedule(900) end
+    if not voice.model() and not next(paused) then picker.update(cx, here) end
+    publish(briefEvent)
+    if fresh.working or fresh.unread or chat.busy() or picker.pending() then schedule(900) end
 end
 
 local function notice(message)
@@ -281,7 +213,7 @@ local function enter(cx, key, setup)
         notice(UNRESOLVED)
         return
     end
-    local fresh = collect(cx, chosen.pane)
+    local fresh = projection.collect(cx, chosen.pane, board)
     if setup then
         local target = chat.setup(cx)
         if not target or chosen.kind ~= 'agent' or target.session ~= board.session
@@ -295,12 +227,13 @@ local function enter(cx, key, setup)
         local matched = chosen.kind == 'terminal'
         for _, n in fresh.nodes do
             if original and n.kind == 'agent' and n.pane == original.pane and n.surface == original.surface
-                and n.model == original.model and (n.surface or chosen.kind == 'agent') then
+                and n.model == original.model and (setup or (n.surface and not n.cached and not n.unread)) then
                 matched = true
             end
         end
         for _, row in fresh.nodes do
-            if matched and row.key == key and row.state ~= 'exited' and not row.stale then
+            if matched and row.key == key and row.state ~= 'exited' and not row.stale
+                and (setup or not (row.unread or row.cached)) then
                 local focused = pcall(function() cx.layout:focus(row.pane) end)
                 local ok, now = pcall(cx.session.focused, cx.session)
                 if not focused or not ok or now ~= row.pane then
@@ -436,6 +369,13 @@ local function handle(ev, cx)
         return
     end
     board.notice = nil
+    if ev.ev == 'brief-start' or ev.ev == 'brief-stop' then
+        local brief = board.brief
+        if not brief or brief.token ~= ev.key then return end
+        if ev.ev == 'brief-stop' then publish(ev)
+        elseif not brief.speaking and not board.reviewing and not next(paused) then refresh(cx, ev) end
+        return
+    end
     if voice.handle(cx, board, ev) then
         if voice.model() then publish() else refresh(cx) end
         return
@@ -446,7 +386,8 @@ local function handle(ev, cx)
         return
     end
     if ev.ev == 'close' then close()
-    elseif ev.ev == 'refresh' then refresh(cx)
+    elseif ev.ev == 'refresh' then
+        if not board.reviewing and not next(paused) and not picker.active() then refresh(cx) end
     elseif desktop.handle(ev, cx) then publish()
     elseif ev.ev == 'result' then
         chooseResult(ev.key)
@@ -464,8 +405,8 @@ local function handle(ev, cx)
     elseif ev.ev == 'join' then enter(cx, ev.key, ev.value == 'setup')
     elseif ev.key == 'review' then review(cx, ev.ev, ev.value)
     elseif chat.handle(cx, board, ev.key, ev.ev, ev.value) then
-        publish()
-        if chat.busy() then schedule(250) end
+        if ev.ev == 'recheck' and not board.reviewing and not next(paused) then refresh(cx) else publish() end
+        if chat.busy() or picker.pending() then schedule(250) end
     end
 end
 
@@ -500,6 +441,7 @@ local function show(cx)
 end
 
 desktop.bind(function() return board end, publish)
+briefing.bind(publish)
 -- Meter ticks never collect the board or serialize the conversation.
 voice.bind(function(view, cx)
     if board and cx and view.phase == 'setup' then refresh(cx)

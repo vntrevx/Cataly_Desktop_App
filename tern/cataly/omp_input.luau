@@ -32,4 +32,29 @@ local function liveCommand(text)
     return false
 end
 
-return {possibleReference = possibleReference, liveCommand = liveCommand}
+-- Match the edges OMP drops, not internal whitespace: a different message
+-- must never confirm delivery. Always submit the unmodified preview text.
+local function trim(text)
+    local first, last = 1, #text
+    while first <= last and whitespace(utf8.codepoint(text, first)) do
+        first = utf8.offset(text, 2, first)
+    end
+    while first <= last do
+        local pos = utf8.offset(text, 0, last)
+        if not whitespace(utf8.codepoint(text, pos)) then break end
+        last = pos - 1
+    end
+    if first == 1 and last == #text then return text end
+    return text:sub(first, last)
+end
+
+-- The two busy controls submit instructions only. Do not let a command,
+-- shell/code mode or another queue shorthand override the selected route.
+local bare = {live=true, quit=true, exit=true, q=true, clear=true, agents=true, model=true, switch=true, queue=true, compact=true}
+local function instruction(text)
+    local body = trim(text)
+    return body ~= '' and not body:find('^[/!$%%>#:|]') and not body:find('^[=-]>')
+        and not bare[body:lower()]
+end
+
+return {possibleReference = possibleReference, liveCommand = liveCommand, trim = trim, instruction = instruction}

@@ -46,8 +46,12 @@ local function render(app, v, ctx, add, original, hasOwner)
         local speech = option('dictate', '받아쓰기', 'OMP 설정에 따라 음성이 외부로 전송되거나 비용이 발생할 수 있어요. 확인한 내용만 초안 뒤에 추가하고 자동으로 보내지 않아요.')
         ctx.button(speech, 'start', 'flat desk-button voice-dictate', '받아쓰기 시작', nil,
             function(ui) send(ui, 'dictate') end)
-        local call = option('live', 'Live 음성 대화', '현재 대화의 최근 내용과 마이크 음성을 OMP의 음성 제공자와 공유할 수 있어요. 대화가 OMP에 기록되고 작업이 실행되거나 비용이 발생할 수 있어요. 초안과 첨부는 보내지 않아요.')
-        ctx.button(call, 'start', 'flat desk-button voice-live', 'Live 시작', nil, function(ui) send(ui, 'live') end)
+        if v.dictationOnly then
+            hint('busy', '작업 중에는 받아쓰기만 사용할 수 있어요. Live는 응답이 끝난 뒤 시작하세요.')
+        else
+            local call = option('live', 'Live 음성 대화', '현재 대화의 최근 내용과 마이크 음성을 OMP의 음성 제공자와 공유할 수 있어요. 대화가 OMP에 기록되고 작업이 실행되거나 비용이 발생할 수 있어요. 초안과 첨부는 보내지 않아요.')
+            ctx.button(call, 'start', 'flat desk-button voice-live', 'Live 시작', nil, function(ui) send(ui, 'live') end)
+        end
         if last ~= v.id then
             last, previous = v.id, phase
             return close.key

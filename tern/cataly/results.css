@@ -96,6 +96,22 @@
     border-radius: 20px;
     box-shadow: var(--card-shadow);
 }
+.halo .proof-state {
+    margin: 0;
+    color: var(--quiet);
+    font-size: 13px;
+    font-weight: 610;
+    line-height: 1.4;
+    overflow-wrap: anywhere;
+}
+.halo .proof-summary {
+    padding-bottom: 10px;
+    border-bottom: 1px solid var(--edge);
+}
+.halo .proof-passed { color: var(--positive); }
+.halo .proof-failed { color: var(--signal); }
+.halo .proof-running { color: var(--pulse); }
+.halo .proof-unknown { color: var(--amber); }
 .halo .results-toolbar { justify-content: space-between; gap: 10px; }
 .halo .results-toolbar .flat, .halo .results-copy, .halo .results-mark { min-height: 38px; }
 .halo .results-toolbar .chosen { color: var(--signal); background: var(--signal-haze); }

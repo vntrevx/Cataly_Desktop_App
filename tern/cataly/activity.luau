@@ -1,10 +1,12 @@
 local scope = require("./scope")
+local observation = require("./observation")
+local proof = require("./proof")
+local excerpt, word, state = observation.excerpt, observation.word, proof.state
 
-local MAX_NODES, MAX_EVENTS = 32, 6
+local MAX_NODES = 32
 local MAIN_READS, ROTATION_READS = 4, 2
 local SURFACE = { nodes = 128, depth = 12, max_chars = 4800 }
 local DOCK = { root = "dock", nodes = 48, depth = 8, max_chars = 1200 }
-local EMPTY = {}
 local NO_SUMMARY = "작업 요약 없음"
 -- The board read only the start of a long chat: its latest part is unknown.
 local GAP = "대화가 길어 최근 내용을 읽지 못함"
@@ -18,224 +20,15 @@ local function clear()
     cachedSession, serial = nil, 0
 end
 
-local STATES = {
-    working = "working", running = "working", run = "working",
-    pending = "pending", queued = "pending",
-    waiting = "waiting", waiting_input = "waiting", ask = "waiting", blocked = "waiting",
-    idle = "idle", parked = "idle",
-    done = "done", ok = "done", failed = "failed", error = "failed", err = "failed",
-    expired = "failed", exited = "exited", stopped = "exited", aborted = "exited", cancelled = "exited",
-}
-
-local function state(value)
-    return STATES[value] or "unknown"
-end
-
--- Bound copies at a codepoint boundary, including styled TSP spans.
-local function appendText(buf, value)
-    if type(value) ~= "string" or value == "" then return end
-    local after = utf8.offset(value, buf.left + 1)
-    if after and after <= #value then
-        value = value:sub(1, after - 1)
-        buf.cut = true
-    end
-    buf.left -= utf8.len(value)
-    if value ~= "" then buf[#buf + 1] = value end
-end
-
-local function append(buf, value)
-    if type(value) ~= "table" then
-        appendText(buf, value)
-        return
-    end
-    local spans = type(value.spans) == "table" and value.spans or value
-    for i = 1, math.min(#spans, 256) do
-        local span = spans[i]
-        appendText(buf, type(span) == "table" and span.t or span)
-        if buf.cut then return end
-    end
-    if #spans > 256 then buf.cut = true end
-end
-
-local function finish(buf, node, singleLine)
-    if buf.cut then node.partial = true end
-    if #buf == 0 then return nil end
-    local text = table.concat(buf):gsub("[%z\1-\8\11\12\14-\31\127]", "")
-    if singleLine then text = text:gsub("%s+", " ") end
-    text = text:match("^%s*(.-)%s*$")
-    return text ~= "" and text or nil
-end
-
-local function excerpt(value, limit, node)
-    local buf = { left = limit }
-    append(buf, value)
-    return finish(buf, node, true)
-end
-
-local function private(node, p)
-    local role = type(p.role) == "string" and p.role or ""
-    return p.hidden == true or node.k == "trace" or p.chatPart == "thought"
-        or p.chatPart == "note" or p.chatPart == "notice" or p.chatPart == "welcome"
-        or p.chatPart == "system" or role == "omp.system" or role == "system"
-        or role:sub(1, 12) == "omp.thinking" or role:sub(1, 13) == "omp.user.tool"
-        or role == "omp.user.time" or role:sub(1, 11) == "omp.notice."
-end
-
-local function part(p)
-    if p.chatPart ~= nil then return p.chatPart end
-    if p.role == "omp.user" then return "prompt" end
-    if p.role == "omp.assistant" then return "reply" end
-end
-
-local function messageText(n, p)
-    if n.k == "md" or n.k == "text" or n.k == "message" then return p.spans or p.text end
-end
-
-local function bodyHidden(n, p)
-    return private(n, p) or n.k == "tool" or n.k == "agent"
-        or p.role == "omp.agent.out" or (type(p.role) == "string" and p.role:sub(1, 9) == "omp.tool.")
-end
-
--- Presence is measured before trimming: a whitespace reply replaces the
--- previous one, while an empty shell around tools or private text does not.
-local function body(root, limit, node)
-    local buf, present = { left = limit }, false
-    local function visit(n)
-        local p = n.p or EMPTY
-        if bodyHidden(n, p) then return end
-        if n.more then node.partial = true end
-        local text = messageText(n, p)
-        if text then
-            if text ~= "" then present = true end
-            if #buf > 0 then appendText(buf, "\n") end
-            if not buf.cut then append(buf, text) end
-        end
-        for _, child in ipairs(n.c or EMPTY) do
-            if buf.cut then break end
-            visit(child)
-        end
-    end
-    visit(root)
-    return finish(buf, node, false), present
-end
-
-local function word(value)
-    if type(value) == "string" and #value <= 80 and value:match("^[%w_][%w_.+-]*$") then
-        return value
-    end
-end
-
--- Tool targets are often literal shell commands or search arguments. Retain
--- typed file paths, and only path-shaped metadata from the untyped task tail.
-local FILE_TOOLS = { read = true, edit = true, write = true }
-local function target(tool, value, kind, node)
-    if not FILE_TOOLS[tool] then return "" end
-    if kind == "path" then return excerpt(value, 140, node) or "" end
-    if kind == nil and type(value) == "string" and #value <= 560 and value:match("^[%w_./-][%w_./:%-]*$")
-        and (value:find("/", 1, true) or value:find(".", 2, true)) then
-        return excerpt(value, 140, node) or ""
-    end
-    return ""
-end
-
--- Task rows arrive oldest first; the main turn is read newest first. Never
--- project an older discarded target: clipping it would mark this turn partial.
-local function event(node, tool, where, kind, status, newestFirst)
-    local events = node.events
-    if #events == MAX_EVENTS then
-        node.trimmed = true
-        if newestFirst then return end
-        table.remove(events, 1)
-    end
-    table.insert(events, if newestFirst then 1 else #events + 1, {
-        tool = tool, target = target(tool, where, kind, node), state = state(status),
-    })
-end
-
--- An assembled record whose events were trimmed is partial; `eventsOnly`
--- when that rolling window is its only gap.
-local function markTrimmed(node, trimmed)
-    if not trimmed then return end
-    node.eventsOnly = not node.partial or nil
-    node.partial = true
-end
-
-local function walk(root, owner, visit, inTool)
-    if not root then return end
-    local p = root.p or EMPTY
-    if private(root, p) then return end
-    if root.more then owner.partial = true end
-    if visit(root, p, inTool) == false then return end
-    for _, child in ipairs(root.c or EMPTY) do walk(child, owner, visit, inTool or root.k == "tool") end
-end
-
--- Whether the read of `main` stopped before its end. A capped node keeps its
--- first children, so only a cap on the path of last children can hide a later
--- prompt, reply or tool of the agent itself. Nodes `readAgent` reads no further
--- for those (private ones, child agents, tools and prompts) end that path.
-local function tailCut(n)
-    while n do
-        if n.more then return true end
-        local c = n.c or EMPTY
-        n = c[#c]
-        if n then
-            local p = n.p or EMPTY
-            if private(n, p) or n.k == "agent" or n.k == "tool" or part(p) == "prompt" then return false end
-        end
-    end
-    return false
-end
-
-local function taskNode(row, ref, parent, pane, prefix)
-    local p = row.p
-    local node = {
-        id = prefix .. ref, parent = parent, pane = pane, kind = "task", state = state(p.status), events = {},
-    }
-    node.name = excerpt(ref, 48, node) or "하위 작업"
-    node.title = excerpt(p.task, 160, node)
-    node.model = excerpt(p.model, 100, node)
-    if type(p.stats) == "table" and type(p.stats.tools) == "number" then node.tools = p.stats.tools end
-    walk(row, node, function(n, q)
-        if n ~= row and (n.k == "agent" or n.k == "tool" or q.role == "omp.agent.out") then return false end
-        if q.role == "omp.task.assignment" then
-            node.prompt = body(n, 1200, node)
-            return false
-        elseif part(q) == "reply" then
-            node.reply = body(n, 3000, node) or node.reply
-            return false
-        elseif q.role == "omp.agent.ev" then
-            local tool, where
-            for _, child in ipairs(n.c or EMPTY) do
-                local prop = child.p or EMPTY
-                if child.k == "text" and not private(child, prop) then
-                    if tool == nil then tool = word(prop.text) or ""
-                    else where = prop.text; break end
-                end
-            end
-            if tool and tool ~= "" then event(node, tool, where, nil, q.state) end
-            return false
-        end
-    end)
-    local hover = p.hovercard
-    if not node.prompt and type(hover) == "table" and hover.p and hover.p.role == "omp.task.assignment" then
-        node.prompt = body(hover, 1200, node)
-    end
-    local active = type(p.tool) == "table" and word(p.tool.name)
-    local last = node.events[#node.events]
-    if node.state == "working" and active and not (last and last.tool == active and last.state == "working") then
-        event(node, active, p.tool.intent, nil, "working")
-    end
-    node.title = node.title or (node.prompt and excerpt(node.prompt, 160, node)) or NO_SUMMARY
-    local trimmed = node.trimmed
-    node.trimmed = nil
-    markTrimmed(node, trimmed)
-    return node
+local function project(path)
+    if type(path) == "string" and #path <= 4096 and path:sub(1, 1) == "/" and not path:find("%c")
+        and not path:find("\194[\128-\159]") and not path:find("\239\191\189", 1, true) then return path end
 end
 
 local function agentRoot(pane, info)
     local node = {
         id = string.format("agent:%.0f", pane.pane), pane = pane.pane, kind = "agent",
-        name = word(pane.program) or "에이전트", title = NO_SUMMARY,
+        name = word(pane.program) or "에이전트", title = NO_SUMMARY, project = project(pane.cwd) or project(info and info.cwd),
         state = info and state(info.state) or (pane.busy and "working" or "unknown"), events = {},
     }
     if type(pane.error) == "string" or (type(pane.exited) == "number" and pane.exited ~= 0) then
@@ -248,7 +41,10 @@ local function agentRoot(pane, info)
 end
 
 local function readAgent(cx, root, taskLimit, allowDock)
-    local node = { events = {}, tasks = {} }
+    local node = { events = {}, tasks = {}, turns = {} }
+    local prior = cache[root.pane]
+    local source = { detail = node, old = prior and prior.detail, serial = serial,
+        live = root.state ~= "failed" and root.state ~= "exited" }
     local tree = cx.session:surface(root.pane, SURFACE)
     local surface = tree and type(tree.surface) == "table" and tree.surface
     if surface then
@@ -259,77 +55,40 @@ local function readAgent(cx, root, taskLimit, allowDock)
             else node.partial = true end
         end
     end
-    local refs, rows, usedDock, cut = {}, {}, false, false
-    local function remember(ref, row, replace)
+    local refs, rows, origins = {}, {}, {}
+    local usedDock, prompt = false, nil
+    local function remember(ref, row, ownerPrompt)
         if type(ref) ~= "string" then return end
         if #ref > 256 or ref:find("[%c]") then node.partial = true; return end
         if not ref:find("%S") then return end
         ref = ref:gsub(">", ".")
         if not rows[ref] then refs[#refs + 1] = ref
-        elseif not replace then return end
-        rows[ref] = row
+        elseif row.k ~= "agent" then return end
+        rows[ref], origins[ref] = row, ownerPrompt
     end
     if tree then
         if tree.more then node.partial = true end
-        -- Tern's flattened transcript loses child ownership and hidden flags.
-        -- Keep only references into this bounded read, never in the cache.
-        local prompt, turn = nil, {}
-        walk(tree.main, node, function(n, p, inTool)
-            if n.k == "agent" then
-                remember(p.name, n, true)
-                return false
-            elseif inTool then
-                return
-            elseif n.k == "tool" and word(p.name) then
-                turn[#turn + 1] = n
-            elseif part(p) == "prompt" then
-                prompt = n
-                table.clear(turn)
-                return false
-            elseif n.k ~= "tool" and part(p) == "reply" then
-                turn[#turn + 1] = n
-            end
-        end)
-        -- The last prompt, reply and tools of a capped read may be stale, never
-        -- shown as the latest. Child agents read there are kept: each is
-        -- identified by its own row.
-        cut = tailCut(tree.main)
-        if cut then
-            node.gap, node.partial = true, true
-        else
-            if prompt then node.prompt = body(prompt, 1200, node) end
-            local found = false
-            for i = #turn, 1, -1 do
-                local n = turn[i]
-                if n.k == "tool" then
-                    local p = n.p
-                    node.tools = (node.tools or 0) + 1
-                    event(node, p.name, p.target, p.targetKind or "text", p.status, true)
-                elseif not found then
-                    node.reply, found = body(n, 3000, node)
-                end
-            end
-        end
+        prompt = proof.main(source, tree, remember)
         local dock = tree.dock
-        if not dock and tree.more and allowDock then
+        if not dock and tree.more and allowDock and node.surface then
             usedDock = true
             local extra = cx.session:surface(root.pane, DOCK)
-            dock = extra and extra.main
-        end
-        walk(dock, node, function(n, p)
-            if p.role == "omp.tray" then
-                for _, card in ipairs(n.c or EMPTY) do
-                    local q = card.p or EMPTY
-                    if not private(card, q) and q.role == "omp.tray.card" and q.item == "agent" then
-                        remember(q.ref, card, false)
-                    end
-                end
-                return false
+            if extra and extra.surface and extra.surface.id == node.surface and extra.surface.role == surface.role then
+                dock = extra.main
             end
-        end)
+        end
+        local dialog = observation.chrome(dock, node, remember)
+        if source.live and node.surface and node.name == "OMP" then
+            node.dialog = observation.chrome(tree.layer, node, remember) or dialog
+        end
     end
-    node.title = if cut then GAP
-        else (node.prompt and excerpt(node.prompt:match("^[^\r\n]+"), 160, node)) or NO_SUMMARY
+    if node.gap then
+        -- Dock dialogs are independently observable; tray references cannot
+        -- be attributed to a turn whose end we did not read.
+        node.title = GAP
+        return node, usedDock
+    end
+    node.title = (node.prompt and excerpt(node.prompt:match("^[^\r\n]+"), 160, node)) or NO_SUMMARY
     local prefix, emitted = string.format("task:%.0f:", root.pane), {}
     local function emit(ref)
         if emitted[ref] then return emitted[ref] end
@@ -338,7 +97,10 @@ local function readAgent(cx, root, taskLimit, allowDock)
         if not parentRef then parent = root.id
         elseif rows[parentRef] and #node.tasks < taskLimit then parent = emit(parentRef) end
         if #node.tasks == taskLimit then node.partial = true; return nil end
-        local task = taskNode(rows[ref], ref, parent, root.pane, prefix)
+        local task = { id = prefix .. ref, parent = parent, pane = root.pane, kind = "task", events = {} }
+        task.name = excerpt(ref, 48, task) or "하위 작업"
+        local current = node.name == "OMP" and prompt and origins[ref] == prompt
+        proof.task(current and source, task, rows[ref])
         emitted[ref] = task.id
         node.tasks[#node.tasks + 1] = task
         return task.id
@@ -422,16 +184,20 @@ local function refreshAgents(cx, result, entries, visible, paneToPrioritize)
             root.title, root.prompt, root.reply = detail.title, detail.prompt, detail.reply
             root.events, root.tools, root.gap = detail.events, detail.tools, detail.gap
             root.partial = root.partial or detail.partial
-            markTrimmed(root, detail.trimmed)
+            if not cached then root.turn, root.dialog = detail.turn, detail.dialog end
+            root.trimmed, root.incomplete = detail.trimmed, detail.incomplete
             for _, task in ipairs(detail.tasks) do
                 if #result.nodes == MAX_NODES then result.truncated = true; break end
                 if cached then
                     task = table.clone(task)
                     task.cached, task.partial, task.stale, task.eventsOnly = true, true, stale or nil, nil
+                    task.turn, task.proof = nil, nil
                 end
+                task.project = root.project
                 result.nodes[#result.nodes + 1] = task
             end
         end
+        proof.summarize(root)
     end
 end
 
@@ -447,7 +213,7 @@ local function terminal(pane)
     end
     return {
         id = string.format("terminal:%.0f", pane.pane), pane = pane.pane, kind = "terminal",
-        name = name, title = run and "실행 중인 명령" or "마지막 명령", state = status,
+        name = name, title = run and "실행 중인 명령" or "마지막 명령", state = status, project = project(pane.cwd),
         events = { { tool = "명령", target = detail, state = status } },
     }
 end

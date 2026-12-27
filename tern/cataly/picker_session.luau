@@ -5,6 +5,7 @@
 -- surface of the pane the chat is bound to, after a fresh read matches what
 -- the user saw.
 local adapter = require("./picker")
+local reservation = require("./reservation")
 local chat = require("./chat")
 local scope = require("./scope")
 
@@ -86,17 +87,23 @@ local function inspect(cx)
         or (snap.mode ~= "inline" and snap.mode ~= "screen") then
         return nil, READ_FAILED
     end
+    if P.defer or P.auto then
+        local valid, allowed = pcall(reservation.inspect, snap, P)
+        if not valid or not allowed then return nil, reservation.unsafe end
+        snap.reserving = true
+    end
     return snap, nil
 end
 
 -- The same session, local host and chat pane the sheet was opened for.
 -- `here` is the board refresh's scope.view; without it Tern is read now.
-local function inScope(cx, here)
+local function inScope(cx, here, target)
     local current, host
+    target = target or P
     if here then current, host = here.current, here.host else current, host = scope.current(cx) end
-    if not current or current.id ~= P.session then return false end
-    if not P.pane then return true end
-    return chat.pane() == P.pane and scope.hosts(host, P.pane)
+    if not current or current.id ~= target.session then return false end
+    if not target.pane then return true end
+    return chat.pane() == target.pane and scope.hosts(host, target.pane)
 end
 
 -- Projects `snap`; a token stands for one projection, so a changed one
@@ -160,8 +167,9 @@ local function waitBoot()
     arm(P.wait)
 end
 
--- Binds (or starts) the chat's agent, waits until it idles at an empty
--- sendable composer with nothing over it, then sends the one open event.
+-- Only the temporary switcher may open on a running turn. Pin that mode
+-- before showing any controls; a change of state cannot promote a schedule
+-- confirmation into an immediate apply.
 local function boot(cx)
     local info, err, waiting = chat.openBase(cx, P)
     if not info then
@@ -170,6 +178,10 @@ local function boot(cx)
     end
     P.pane, P.base = info.pane, info.surface
     chat.lock(info.pane)
+    if P.kind == "switch" then
+        P.defer, P.model, P.effort, P.chip = info.working == true, info.model, info.effort, info.switch
+        if P.defer and not info.model then return fail(reservation.unsafe) end
+    end
     local event = opener(info, P.kind)
     if not event then return fail(NO_SWITCH) end
     if not pcall(cx.session.event, cx.session, info.pane, event) then return fail(OPEN_FAILED) end
@@ -180,7 +192,7 @@ end
 local function closeStep(cx, snap)
     local ok, event = pcall(adapter.close, snap)
     -- Nothing goes to a pane whose binding no longer holds: dropped here.
-    if not ok or type(event) ~= "table" or not chat.guard(cx, snap.surface) then return finish(cx, LEFT_OPEN) end
+    if not ok or type(event) ~= "table" or not chat.guard(cx, snap.surface, P.defer) then return finish(cx, LEFT_OPEN) end
     P.closing = P.closing or { seen = {}, sent = 0 }
     P.closing.seen[snap.identity] = true
     P.closing.sent += 1
@@ -196,11 +208,28 @@ local function closeStep(cx, snap)
     resample(STEPS)
 end
 
+-- The same sheet timer bounds every post-confirmation read. Never expose
+-- retry/close controls for an automatic step: even close may commit effort.
+local function automatic(cx, event)
+    if not event then return finish(cx) end
+    if event == "read" then
+        if nextStep() then return end
+    elseif pcall(cx.session.event, cx.session, P.pane, event) then
+        return resample(if P.stage == "opening" then OPEN_STEPS else STEPS)
+    end
+    reservation.stop()
+    finish(cx)
+end
+
 tick = function(cx, here)
-    if not inScope(cx, here) then return finish(cx, TARGET_CHANGED) end
+    if not inScope(cx, here) then
+        if P.auto then reservation.stop() end
+        return finish(cx, TARGET_CHANGED)
+    end
     local stage = P.stage
     if stage == "boot" then return boot(cx) end
     local snap, err = inspect(cx)
+    if P.auto then return automatic(cx, reservation.advance(cx, snap, err)) end
     if stage == "opening" then
         if snap then
             if not project(snap) then return end
@@ -260,9 +289,10 @@ tick = function(cx, here)
 end
 
 local function open(cx, board, kind)
-    if P or not KINDS[kind] or not board.localHost then return end
+    if P or reservation.pending() or not KINDS[kind] or not board.localHost then return end
+    reservation.clear()
     P = {
-        kind = kind, session = board.session, stage = "boot", message = STARTING, started = tern.now(),
+        kind = kind, session = board.session, draft = board.chat.draftKey, stage = "boot", message = STARTING, started = tern.now(),
         query = "", page = 1, lineage = {}, issued = {}, count = 0,
     }
     rotate()
@@ -340,9 +370,27 @@ local function dispatch(cx, id, confirmed)
         rotate()
         return
     end
-    -- The same session, tabbed local pane, command, folder and idle agent.
-    local held, denied = chat.guard(cx, snap.surface)
+    local held, denied, working, model, effort, chip = chat.guard(cx, snap.surface, P.defer)
     if not held then return fail(denied) end
+    if P.defer then
+        if not working or model ~= P.model or effort ~= P.effort or chip ~= P.chip then
+            return fail("작업 상태나 모델이 바뀌었어요. 설정을 닫고 다시 선택해 주세요.")
+        end
+        if not snap.plan or not P.snap.plan then return fail(reservation.unsafe) end
+        if event.ev == "activate" then
+            if not confirmed or not expect.reservation or snap.plan.reason or event.item ~= snap.selected.id then
+                return fail(reservation.unsafe)
+            end
+            P = reservation.begin(P, expect.reservation)
+            return automatic(cx, adapter.close(snap))
+        end
+        if not reservation.choose(snap, event) then P.notice = reservation.unsafe; rotate(); return end
+        if event.act == "level" then
+            P.notice = nil
+            if project(snap) then rotate() end
+            return
+        end
+    end
     if type(expect) == "table" then
         -- One chip change of any label only after an explicitly confirmed,
         -- persistent roles apply; otherwise only the exact expected label.
@@ -373,7 +421,8 @@ local function handle(cx, board, key, ev, value)
         return true
     end
     if type(ev) ~= "string" or string.sub(ev, 1, 7) ~= "picker-" then return false end
-    if not P then return true end
+    if ev == "picker-unschedule" then reservation.cancel(key); return true end
+    if not P or P.auto then return true end
     if not inScope(cx) then
         finish(cx, TARGET_CHANGED)
         return true
@@ -405,7 +454,7 @@ local function handle(cx, board, key, ev, value)
 end
 
 local function model()
-    if not P then return nil end
+    if not P or P.auto then return nil end
     local stage = P.stage
     local ready = (stage == "ready" or stage == "inflight") and P.view ~= nil
     local view = nil
@@ -431,18 +480,36 @@ end
 -- on each poll of other agents; it never rotates a token unless what the
 -- user sees changed. `here` is the refresh's scope.view, if it read one.
 local function update(cx, here)
-    if not P or timer then return end
+    if not P then
+        local target = reservation.waiting()
+        if not target then return end
+        -- A live binding is mandatory before openBase: it must never take
+        -- its other path of starting a new OMP for an unbound draft.
+        if not inScope(cx, here, target) then return reservation.stop() end
+        -- No editor reads or locks while OMP runs, stops, waits for input
+        -- or drains a follow-up. A listed idle alone is never permission.
+        local agent = scope.agent(cx, target.pane)
+        if agent and (agent.state == "working" or agent.state == "waiting_input") then return end
+        local info, _, waiting = chat.openBase(cx, target)
+        if waiting or not reservation.ready(info) then return end
+        P = target
+        chat.lock(P.pane)
+        return automatic(cx, opener(info, P.kind))
+    end
+    if timer then return end
     if not inScope(cx, here) then return finish(cx, TARGET_CHANGED) end
     if P.stage == "ready" and tern.now() - (P.readAt or 0) >= IDLE_READ_MS then tick(cx, here) end
 end
 
--- Hidden with the workspace: no reads. The sheet and its lock outlive it.
+-- An ordinary sheet can resume, a confirmed reservation cannot.
 local function hide()
     cancel()
+    reservation.stop()
 end
 
 local function resume(cx, here)
     if not P then return end
+    if P.auto then return finish(cx) end
     if not inScope(cx, here) then return finish(cx, TARGET_CHANGED) end
     local stage = P.stage
     if stage == "boot" then
@@ -465,5 +532,5 @@ end
 
 return {
     handle = handle, model = model, held = held, update = update, hide = hide, resume = resume,
-    bind = bind, active = active,
+    bind = bind, active = active, reservation = reservation.view, pending = reservation.pending,
 }

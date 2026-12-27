@@ -1,4 +1,5 @@
 local el = tern.kit.el
+local proof = require('proof_ui')
 local REPLY_BYTES, REPLY_LINES = 600, 8
 local kinds = { agent = '에이전트', task = '하위 작업', terminal = '터미널' }
 
@@ -36,7 +37,8 @@ local function activity(parent, node, ctx)
         local event = node.events[i]
         local step = el(rail, i, 'li', {class = 'inspector-event ' .. event.state})
         el(step, 'dot', 'span', {class = 'inspector-dot', ['aria-hidden'] = 'true'})
-        el(step, 'tool', 'span', {class = 'inspector-tool', text = event.tool, title = event.tool})
+        local name = proof.tool(event)
+        el(step, 'tool', 'span', {class = 'inspector-tool', text = name, title = name})
         ctx.status(step, event)
         -- Only the snapshot's already-projected target; never inspect raw tool input or output.
         if event.target ~= '' then
@@ -46,7 +48,7 @@ local function activity(parent, node, ctx)
 end
 
 local function response(parent, node, ctx)
-    local block, head = section(parent, 'response', '응답 발췌')
+    local block, head = section(parent, 'response', '에이전트 응답 발췌')
     if not node.reply then
         ctx.label(block, 'empty', 'inspector-empty', '관측된 응답이 없어요.')
         return
@@ -83,6 +85,8 @@ local function render(parent, node, ctx)
         ctx.status(meta, node)
     elseif not current then
         ctx.label(meta, 'status', 'status idle', '최신 상태 미확인')
+    elseif node.dialog then
+        ctx.label(meta, 'status', 'status waiting', if node.dialog == 'approval' then '승인 대기' else '답변 대기')
     elseif node.partial and (node.state == 'done' or node.state == 'failed' or node.state == 'exited') then
         ctx.label(meta, 'status', 'status unknown', '일부 기록')
     else
@@ -102,8 +106,9 @@ local function render(parent, node, ctx)
     if notice then
         el(content, 'notice', 'p', {class = 'inspector-observation', role = 'status', text = notice})
     end
+    proof.summary(content, current and node.proof, 'inspector-proof')
     local sections = el(content, 'sections', 'div', {class = 'inspector-sections'})
-    activity(sections, node, ctx)
+    if current then activity(sections, node, ctx) end
     response(sections, node, ctx)
 
     local actions = el(inner, 'actions', 'footer', {class = 'inspector-actions', ['aria-label'] = '작업 보기 옵션'})

@@ -1,0 +1,16 @@
+.halo .live-receipts { border-top: 1px solid var(--edge); padding: 8px 0 0; margin-top: 12px; }
+.halo .live-record { color: var(--quiet); padding: 4px 0; font-size: 14px; }
+.halo .live-kind, .halo .live-status { flex: none; font-weight: 560; }
+.halo .live-strip, .halo .live-actions { flex: none; padding: 5px 4px; gap: 8px; font-size: 14px; }
+.halo .live-strip { border-top: 1px solid var(--edge); }
+.halo .live-explain { color: var(--quiet); line-height: 1.45; }
+.halo .live-actions { padding: 0 4px; }
+.halo .live-actions button, .halo .live-strip button { font-size: 14px; min-height: 36px; }
+.halo .live-actions button:disabled, .halo .live-strip button:disabled { opacity: 1; color: var(--quiet); background: var(--fill-1); }
+.halo .model-reservation { color: var(--ink); }
+@media (max-width: 620px) {
+    .halo .live-actions { flex-wrap: wrap; justify-content: flex-end; }
+    .halo .live-actions .live-explain { flex: none; width: 100%; }
+    .halo .live-actions button, .halo .live-strip button { padding: 5px 9px; }
+    .halo .live-record { gap: 6px; }
+}

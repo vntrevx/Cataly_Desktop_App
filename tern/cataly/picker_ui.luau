@@ -331,7 +331,7 @@ local function confirm(parent, picker, controls)
     local card = el(screen, 'card', 'div', {class = 'picker-confirm-card'})
     local badge = el(card, 'badge', 'div', {class = 'picker-confirm-badge'})
     controls.ring(badge)
-    controls.label(badge, 'text', 'picker-caption', '변경 확인')
+    controls.label(badge, 'text', 'picker-caption', if picker.view.reserving then '예약 확인' else '변경 확인')
     el(card, 'title', 'h2', {id = confirmId, class = 'picker-confirm-title', text = pending.label})
     el(card, 'message', 'p', {id = confirmBodyId, class = 'picker-confirm-copy', text = pending.message})
     local buttons = el(card, 'actions', 'div', {class = 'picker-confirm-actions'})
@@ -339,7 +339,7 @@ local function confirm(parent, picker, controls)
         if confirmation == pending then cancel(ui, controls) end
     end)
     controls.button(buttons, 'apply', 'picker-action picker-apply picker-primary' .. (if pending.danger then ' picker-danger' else ''),
-        '적용', nil, function(ui)
+        if picker.view.reserving then '예약' else '적용', nil, function(ui)
             if confirmation ~= pending or live.token ~= pending.token or blocked(picker) then return end
             confirmation, focusRequest = nil, pending.source
             send(ui, picker, 'picker-apply', pending.id)

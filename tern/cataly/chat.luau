@@ -1,11 +1,12 @@
 -- Native composer over the installed OMP agent blocks of this window's local
--- session. Only an explicit send starts or asks an agent, and only an explicit
--- stop interrupts one. Nothing is saved: the conversation shown is a bounded
--- view of the agent's own chat, read once per selection, show or finished
--- turn, plus the reply streamed from the agent list. A prompt is never resent.
+-- session. The stock pane owns all work. Read its bounded history on entry,
+-- for outstanding receipts and on turn end. Stream the rest from the agent
+-- list. Only an explicit send or interruption writes; never replay a prompt.
 
 local scope = require("./scope")
 local input = require("./omp_input")
+local queue = require("./queue")
+local instructions = require("./instructions")
 
 -- The only program started and the only agent command a follow-up may reach.
 local COMMAND = "omp"
@@ -14,7 +15,7 @@ local MAX_REPLY = 3000
 local MAX_HELD = 8
 -- The first read shows HISTORY messages; each explicit `older` adds as many,
 -- up to MAX_HISTORY. A streamed reply may briefly add STREAM more.
-local HISTORY, MAX_HISTORY, STREAM, ECHO = 12, 48, 4, 4
+local HISTORY, MAX_HISTORY, STREAM = instructions.history, 48, 4
 -- Past this without an echo, a queued prompt's delivery is unknown.
 local QUEUE_MS = 120000
 local PROBE = { depth = 1, nodes = 1, max_chars = 64 }
@@ -42,9 +43,12 @@ local WORKPLANE = "Workplane에서는 열 수 없어요. 일반 탭을 선택해
 local LAUNCH_FAILED = "OMP를 시작하지 못했어요. 다시 시작하지 않았어요."
 local LAUNCH_UNKNOWN = "OMP가 시작됐는지 확인할 수 없어요. 새로 시작하지 않았어요. 잠시 후 다시 시도해 주세요."
 local LAUNCH_MISMATCH = "새로 열린 블록을 확인할 수 없어 연결하지 않았어요. 탭을 확인해 주세요."
-local OVERLAY = "원본 대화에 다른 창이 열려 있어요. 원본 대화에서 먼저 닫아 주세요."
 local NOT_SENDABLE = "OMP 입력창이 아직 준비되지 않았어요."
-local PANE_DRAFT = "원본 대화 입력창에 작성 중인 내용이 있어요. 원본 대화에서 먼저 정리해 주세요."
+local REPLACED = "원래 대화가 다른 대화로 바뀌었어요. 새 대상에는 보내지 않았어요."
+local NO_READ = "원래 대화의 기록을 읽지 못했어요. 연결을 다시 확인해 주세요."
+local NOT_WORKING = "응답 중인 원래 대화를 확인할 수 없어 지시를 보내지 않았어요."
+local NOT_PLAIN = "작업 중에는 일반 메시지만 보낼 수 있어요. 명령은 원본 OMP에서 확인해 주세요."
+local NO_WITHDRAW = "같은 대기 지시를 확인할 수 없어 회수하지 않았어요. 원본 OMP에서 확인해 주세요."
 local MODEL_CHANGED = "모델이 예상과 다르게 바뀌어 연결을 끊었어요. 대화를 다시 선택해 주세요."
 local PREPARED_FULL = "아직 보내지 않은 빈 OMP 대화가 이미 3개 있어요. 이전 대화를 선택해 이어 쓰거나 쓰지 않는 탭을 닫은 뒤 다시 시도해 주세요."
 local NO_OLDER = "이전 대화를 불러올 수 없어요. 대화를 다시 선택해 주세요."
@@ -54,8 +58,6 @@ local MAX_PREPARED = 3
 local LAUNCH_HOLD_MS, ADOPT_MS = 60000, 3000
 -- After a settings screen, OMP may report no model for a moment.
 local MODEL_GRACE_MS = 3000
-local DOCK = { root = "dock", nodes = 240, depth = 16, max_chars = 64 }
-local LAYER = { root = "layer", depth = 1, nodes = 4, max_chars = 16 }
 local EMPTY = {}
 
 -- One chat per window VM. `target` is nil for a new conversation; `held`
@@ -149,7 +151,7 @@ local function stash()
     local t = S.target
     S.target = nil
     if t then settleModel(t) end
-    if not t or t.lost or not t.pane then return end
+    if not t or not t.pane or (t.lost and not t.surface) then return end
     S.serial += 1
     t.stashed = S.serial
     S.held[t.pane] = t
@@ -169,9 +171,6 @@ local function clip(text, limit)
     return text, cut
 end
 
-local function trim(text)
-    return string.match(text, "^%s*(.-)%s*$")
-end
 
 local function outgoing(text)
     if type(text) ~= "string" or #text > MAX_PROMPT or not string.find(text, "%S")
@@ -210,78 +209,14 @@ local function surfaceId(cx, pane)
     end
 end
 
-local function inline(surface, id)
-    return type(surface) == "table" and surface.id == id and surface.mode == "inline" and surface.role == "omp.session"
-end
-
--- Nothing, neither a settings sheet nor another dialog, over surface `id`.
-local function layerFree(cx, pane, id)
-    local ok, tree = pcall(cx.session.surface, cx.session, pane, LAYER)
-    if not ok or type(tree) ~= "table" or not inline(tree.surface, id) then return false end
-    local root = tree.main
-    if root == nil then return true end
-    return type(root) == "table" and not (type(root.c) == "table" and #root.c > 0)
-        and not ((tonumber(root.more) or 0) > 0)
-end
-
-local function walk(node, visit, effort)
-    if type(node) ~= "table" then return end
-    local p = if type(node.p) == "table" then node.p else EMPTY
-    if p.hidden == true then return end
-    visit(node, p, effort)
-    if type(node.c) == "table" then
-        effort = effort or p.role == "omp.composer.effort"
-        for _, child in ipairs(node.c) do walk(child, visit, effort) end
-    end
-end
-
--- One read of the base composer: its sendable editors (`editors`, the last
--- `editor` id, `typed` when it holds text), the model chip's status.model
--- node (`switch`, `switches`) and the thinking effort the chip shows.
-local function composer(cx, pane, id)
-    local ok, tree = pcall(cx.session.surface, cx.session, pane, DOCK)
-    if not ok or type(tree) ~= "table" or not inline(tree.surface, id) or type(tree.main) ~= "table" then return nil end
-    local c = { editors = 0, switches = 0 }
-    walk(tree.main, function(n, p, inEffort)
-        -- Tern leaves the editor mounted underneath in-place dialogs.
-        if (n.more or 0) > 0 then c.incomplete = true end
-        if p.role == "omp.composer.mode" or p.role == "omp.composer.to" or p.role == "omp.composer.focus" then
-            c.redirected = true
-        end
-        if p.role == "omp.dock.dialog" or p.role == "omp.app.live"
-            or (p.role == "omp.composer.dictation" and (p.tone == "pending" or p.tone == "error")) then
-            c.covered = true
-        end
-        if (n.k == "editor" or n.k == "input") and p.sendable == true and p.readonly ~= true and p.disabled ~= true
-            and str(n.id) then
-            c.editors += 1
-            c.editor, c.typed = n.id, type(p.text) == "string" and p.text ~= ""
-        end
-        local actions = p.actions
-        if p.role == "omp.composer.model" and type(actions) == "table" and actions.click == "status.model" and str(n.id) then
-            c.switches += 1
-            c.switch = n.id
-        end
-        if n.k == "effort" and (inEffort or p.role == "omp.composer.model.effort") and str(p.level) and not c.effort then
-            c.effort = (clip(p.level, 32))
-        end
-    end)
-    return c
-end
-
 local function idle(block)
     return block and block.state == "idle" and not str(block.delivery_error)
 end
 
--- Tern would queue behind a sheet or a typed draft. Require the same idle
--- inline surface and one empty editor for both settings and a prompt.
-local function sendable(cx, pane, block, id, mode, notIdle)
-    if not idle(block) then return nil, notIdle end
-    if mode ~= "inline" or not layerFree(cx, pane, id) then return nil, OVERLAY end
-    local c = composer(cx, pane, id)
-    if c and c.covered then return nil, OVERLAY end
-    if not c or c.editors ~= 1 then return nil, NOT_SENDABLE end
-    if c.typed then return nil, PANE_DRAFT end
+local function editable(cx, pane, id)
+    local c = queue.base(cx, pane, id)
+    local issue = queue.issue(c, false)
+    if issue then return nil, issue end
     return c
 end
 
@@ -383,7 +318,7 @@ local function setup(cx)
     local sf = ok and type(tree) == "table" and tree.surface
     if type(sf) ~= "table" or sf.mode ~= "screen" or sf.role ~= "omp.app.setup" or not str(sf.id) then return end
     local scene = false
-    walk(tree.main, function(_, p)
+    queue.walk(tree.main, function(_, p)
         if p.role == "omp.setup.scene" then scene = true end
     end)
     if not scene or not boundAgent(cx, t) then return end
@@ -391,62 +326,25 @@ local function setup(cx)
     return { session = t.session, pane = t.pane, surface = sf.id }
 end
 
-local function lose(t)
-    t.lost = true
-    if t.pending then t.unknown = true end
+local function lose(t, kind)
+    t.lost, t.lossKind = true, kind or "missing"
+    t.directEditor, t.dequeue, t.edit, t.stopping = nil, nil, nil, nil
+    settleModel(t)
+    instructions.abandon(t)
 end
 
 -- Binds a prepared block's surface once it idles inline, free and sendable.
 local function confirm(cx, t)
     local block, id, mode = fresh(cx, t)
-    local c = sendable(cx, t.pane, block, id, mode)
+    local c = idle(block) and mode == "inline" and editable(cx, t.pane, id)
     if c then t.surface, t.effort = id, c.effort or t.effort end
 end
 
--- How many messages at the end of `window` follow the send-time `before`
--- tail: the longest consistent overlap wins, so repeated history counts as old.
-local function arrived(before, window)
-    if #before == 0 then return #window end
-    for m = #window, 0, -1 do
-        local overlaps = true
-        for j = 1, math.min(m, #before) do
-            if not same(window[m - j + 1], before[#before - j + 1]) then overlaps = false; break end
-        end
-        if overlaps then return #window - m end
-    end
-    return #window
-end
-
-local function findEcho(t, window)
-    for i = #window - arrived(t.before, window) + 1, #window do
-        local m = window[i]
-        if m.role == "user" and #m.text <= 2 * MAX_PROMPT and trim(m.text) == t.want then return i end
-    end
-end
-
--- `unknown` is only a label: a late echo still settles the prompt.
-local function settle(t)
-    t.lastUser = t.want
-    t.pending, t.want, t.before, t.sentAt = nil, nil, nil, nil
-    t.echoed, t.unknown, t.delivery = true, nil, nil
-end
-
--- Whether the window's last user message is still this chat's prompt.
-local function ownsTurn(t, window)
-    for i = #window, 1, -1 do
-        local m = window[i]
-        if m.role == "user" then
-            return t.lastUser ~= nil and #m.text <= 2 * MAX_PROMPT and trim(m.text) == t.lastUser
-        end
-    end
-    return false
-end
-
--- Replace the view with the agent's own last S.limit messages, keeping the
--- ids of those still shown; settles an echo too.
-local function reload(cx, t, block)
-    local window, total = read(cx, t.pane, S.limit)
-    t.stale = nil
+-- Rebuild only from the original transcript. Reuse the same fresh read
+-- when a receipt or the end of a turn also requires a visible update.
+local function reload(cx, t, block, window, total)
+    if not window then window, total = read(cx, t.pane, S.limit) end
+    t.stale, t.unread = nil, not window or nil
     if not window then
         S.partial = true
         return nil
@@ -464,7 +362,10 @@ local function reload(cx, t, block)
     for i, item in list do item.id = first + i - 1 end
     S.messages, S.first, S.partial = list, first, partial
     S.more = full and S.limit < MAX_HISTORY
-    if t.pending and findEcho(t, window) then settle(t) end
+    if t.pending and not t.delivery and not t.failed then instructions.pending(t, window) end
+    -- A new user turn invalidates a preview, even on the same pane. A
+    -- passive voice sheet is exclusive and has no live gesture to revoke.
+    if not t.pending and instructions.remember(t, window) and not S.capture then S.token = newToken() end
     if block then t.lastSeen = str(block.last_message) end
     -- Only a running turn's trailing reply is the one the list streams.
     t.replied = t.state == "working" and tailIsReply() or nil
@@ -488,7 +389,8 @@ local function retire(cx, t, block)
     t.state, t.delivery = "idle", nil
     local window = reload(cx, t, block)
     if window and t.pending then
-        t.pending, t.want, t.before, t.sentAt, t.unknown = nil, nil, nil, nil, nil
+        instructions.abandon(t)
+        t.unknown = nil
         endTurn(t)
         S.error = UNKNOWN
     end
@@ -503,8 +405,9 @@ end
 -- An unresolved send, shown or held: queued until its echo, unconfirmed
 -- once its delivery is unknown. Never an approval, never resent.
 local function deliveryOf(t, n, now)
-    if not t or t.lost or not t.pending then return nil end
-    if t.surface and n.surface and not n.cached and n.surface ~= t.surface then return nil end
+    if not t or t.lost then return nil end
+    if t.surface and n.surface and n.surface ~= t.surface then return nil end
+    if not t.pending then return instructions.delivery(t) end
     if t.delivery or t.unknown or n.state == "exited" or now - t.sentAt > QUEUE_MS then return "unconfirmed" end
     return "queued"
 end
@@ -521,9 +424,56 @@ local function mark(board)
     local now, t = tern.now(), S.target
     for _, n in board.nodes do
         if n.kind == "agent" then
-            n.delivery = deliveryOf(if t and t.pane == n.pane then t else S.held[n.pane], n, now)
+            local target = if t and t.pane == n.pane then t else S.held[n.pane]
+            n.delivery, n.deliveryPending = deliveryOf(target, n, now)
         end
     end
+end
+
+-- Reuse a read the caller already made. While the exact verified pills are
+-- still present there's no need to sample the transcript on every tick.
+-- The picker owns the layer while locked, not the queue underneath it.
+local function reconcile(cx, t, b, dock, window)
+    if not t.live and not t.barrier then return end
+    if not window and dock and not dock.issue and not instructions.guard(t, dock) then return end
+    local total
+    if not window then window, total = read(cx, t.pane, S.limit) end
+    t.unread = not window or nil
+    local changed = instructions.observe(t, {
+        dock = dock, window = window, now = tern.now(), idle = idle(b),
+        release = t.barrier and idle(b) and not S.locked,
+    })
+    if window and total and (changed or not instructions.sameTurn(t, window)) then reload(cx, t, b, window, total) end
+end
+
+-- Only observe a live handoff on its own visible binding. Never keep a
+-- dock snapshot for a later write; the editor and action ids are guards.
+local function sample(cx, t, b, window)
+    t.directEditor, t.directSwitch, t.dockIssue, t.dequeue, t.edit, t.covered = nil, nil, nil, nil, nil, nil
+    if not t.surface or t.pending or t.lost then return end
+    local working = b.state == "working"
+    if not working and not t.live and not t.barrier then return end
+    if t.failed or b.state == "exited" or t.delivery then
+        if t.live then instructions.abandon(t) end
+        if t.delivery then t.dockIssue = UNKNOWN end
+        return
+    end
+    if b.state == "waiting_input" or (t.barrier and not t.live and not idle(b)) then return end
+    local c = queue.base(cx, t.pane, t.surface)
+    if c and c.covered then
+        t.covered = true
+        if not c.request then t.dockIssue = queue.issue(c, working) end
+        return
+    end
+    if c and c.effort then t.effort = c.effort end
+    reconcile(cx, t, b, c, window)
+    t.dockIssue = queue.issue(c, working)
+    if not working or t.stopping or t.dockIssue or t.unread or instructions.guard(t) then return end
+    if not t.turn then t.dockIssue = NO_READ; return end
+    if not t.model or str(b.model) ~= t.model then t.dockIssue = "원래 대화의 모델을 확인할 수 없어요."; return end
+    t.directEditor = c.editor
+    t.directSwitch = c.switches == 1
+    t.dequeue, t.edit = instructions.withdrawal(t, c)
 end
 
 local function track(cx, board, blocks)
@@ -540,9 +490,9 @@ local function track(cx, board, blocks)
     -- The sheet's own checks own the pane's surface while it holds it.
     local held = S.hold == t.pane
     if b.command ~= COMMAND or b.cwd ~= t.cwd or board.session ~= t.session
-        or not modelOk(t, model)
+        or (type(b.session) == "number" and b.session ~= t.session) or not modelOk(t, model)
         or (not held and t.surface and node.surface and not node.cached and node.surface ~= t.surface) then
-        lose(t)
+        lose(t, "replaced")
         return
     end
     -- A started agent may report its model only once it is up.
@@ -557,6 +507,11 @@ local function track(cx, board, blocks)
         end
     end
     observe(t, b, node)
+    if held then return end
+    if t.surface and (not node.surface or node.cached or t.pending or t.live) and surfaceId(cx, t.pane) ~= t.surface then
+        lose(t, "unreadable")
+        return
+    end
     local state = b.state
     if state ~= "working" then t.stopping = nil end
     -- This refresh's successful full read of the chat. A rebuild settles an
@@ -568,7 +523,7 @@ local function track(cx, board, blocks)
         if state == "working" then t.sawWorking = true end
         local ended = t.sawWorking and state ~= "working"
         -- `working` alone is no evidence: only the echo settles a prompt.
-        if S.visible and not t.delivery then
+        if S.visible and t.surface and not t.delivery and not t.failed and state ~= "exited" then
             -- Retired only on a later visible refresh, never on the one that labelled it.
             if wasUnknown and state == "idle" then
                 local _retired
@@ -576,21 +531,32 @@ local function track(cx, board, blocks)
             end
             -- A finished turn is rebuilt in full anyway.
             if not window and ended then window = reload(cx, t, b) end
-            if not window then
-                local tail = read(cx, t.pane, ECHO)
-                if tail and findEcho(t, tail) then
-                    -- One rebuild from the agent's chat, never an appended copy;
-                    -- a finished turn's follows below.
-                    settle(t)
-                    if not ended then window = reload(cx, t, b) end
+            if not window and t.pending and t.prompt.before then
+                local tail, total = read(cx, t.pane, S.limit)
+                t.unread = not tail or nil
+                if tail and instructions.pending(t, tail) then
+                    window = reload(cx, t, b, tail, total)
                 end
             end
         end
-        if t.pending and (state == "exited" or tern.now() - t.sentAt > QUEUE_MS
+        if t.pending and (t.delivery or t.failed or state == "exited") then
+            t.prompt.before, t.unknown = nil, true
+        end
+        if t.pending and (tern.now() - t.sentAt > QUEUE_MS
             or (ended and S.visible)) then
             t.unknown = true
         end
-        if t.pending then return end
+        if t.pending then
+            if t.unknown or t.delivery then t.prompt.view.state = "unknown" end
+            return
+        end
+    end
+    if S.visible then
+        if not window and ((not t.sawWorking and state == "working")
+            or (t.sawWorking and state ~= "working" and (not t.live or state ~= "waiting_input"))) then
+            window = reload(cx, t, b)
+        end
+        sample(cx, t, b, window)
     end
     if state == "working" then t.sawWorking = true end
     local last = str(b.last_message)
@@ -609,11 +575,11 @@ local function track(cx, board, blocks)
     end
     if t.sawWorking and state ~= "working" then
         endTurn(t)
-        if not S.visible then t.stale = true elseif not window then reload(cx, t, b) end
+        if not S.visible then t.stale = true end
     end
 end
 
-local function update(cx, board, blocks)
+local function update(cx, board, blocks, capture)
     if not board.localHost then return end
     if S.session ~= board.session then reset(board.session, board.root, board.focused) end
     if not S.target and not S.root then S.root, S.newPane = board.root, board.focused end
@@ -625,14 +591,25 @@ local function update(cx, board, blocks)
             n.chat = true
         end
     end
+    S.capture = capture
     track(cx, board, blocks)
+    S.capture = nil
+    for pane, held in S.held do
+        local b, node = blocks[pane], agentNode(board, pane)
+        if not b or not node then
+            lose(held)
+        elseif b.command ~= COMMAND or b.cwd ~= held.cwd or not modelOk(held, str(b.model))
+            or (held.surface and node.surface and not node.cached and node.surface ~= held.surface) then
+            lose(held, "replaced")
+        end
+    end
     mark(board)
 end
 
 local function originKey(board, t)
     if not t or t.lost then return nil end
     local n = agentNode(board, t.pane)
-    return n and n.key
+    return n and (not t.surface or n.surface == t.surface) and n.key or nil
 end
 
 local function model(board)
@@ -640,11 +617,14 @@ local function model(board)
     if S.session ~= board.session then reset(board.session, board.root, board.focused) end
     local t = S.target
     local phase, err, canSend, canInterrupt = "draft", nil, false, false
+    local recovery, recoveryKind
     if not t then
         canSend = S.root ~= nil
         if not S.root then err = NO_ROOT end
     elseif t.lost then
-        phase, err = "unavailable", if t.unknown then UNKNOWN else LOST
+        phase, recoveryKind = "unavailable", t.lossKind or "missing"
+        recovery = if recoveryKind == "replaced" then REPLACED elseif recoveryKind == "unreadable" then NO_READ else LOST
+        err = if t.unknown or t.barrier then UNKNOWN else recovery
     elseif t.pending then
         if t.delivery then
             phase, err = "unconfirmed", UNDELIVERED .. " (" .. clip(t.delivery, 160) .. ")"
@@ -660,17 +640,25 @@ local function model(board)
         phase = "setup"
     elseif t.state == "working" then
         phase = if t.stopping then "stopping" else "working"
-        canInterrupt = t.echoed == true and not t.stopping
+        canInterrupt = t.echoed ~= nil and not t.stopping and not t.covered
     elseif t.state == "waiting_input" then
         phase = "waiting"
     elseif t.state == "idle" then
-        phase, canSend = "ready", t.surface ~= nil
+        phase, canSend = "ready", t.surface ~= nil and not t.live and not t.barrier and not t.unread
     elseif t.state == "exited" then
         phase = "exited"
     else
         phase = "unavailable"
     end
+    if t and not t.lost then
+        if t.unread then recovery, recoveryKind = NO_READ, "unreadable"
+        elseif t.failed then recovery = "원래 대화의 오류를 확인해 주세요."
+        elseif t.state == "exited" then recovery = "원래 대화가 종료됐어요. 새 대화를 시작해 주세요."
+        elseif phase == "unconfirmed" or t.barrier then recovery = UNKNOWN
+        elseif phase ~= "waiting" then recovery = t.dockIssue end
+    end
     if S.locked then canSend, canInterrupt = false, false end
+    local direct = phase == "working" and S.visible and not S.locked and t.directEditor ~= nil and not t.unread
     local key = draftKey(t)
     return {
         draftKey = key,
@@ -680,20 +668,22 @@ local function model(board)
         partial = S.partial or nil, error = S.error or err, canSend = canSend,
         canInterrupt = canInterrupt, pending = t and t.pending, accepted = S.accepted,
         rejected = S.rejected, origin = originKey(board, t),
+        canDirect = direct, canSwitch = canSend or (direct and t.directSwitch == true),
+        records = t and t.records or EMPTY, dequeue = if direct then t.dequeue else nil,
+        recovery = recovery, recoveryKind = recoveryKind,
         prepared = t and not t.lost and t.prepared or nil,
         effort = t and not t.lost and t.effort or nil,
     }
 end
 
--- Every explicit send consumes its token: accepted or rejected, never both.
-local function accept()
-    S.consumed[S.token] = true
-    S.accepted, S.token = S.token, newToken()
-end
-
-local function reject()
-    S.consumed[S.token] = true
-    S.rejected, S.token = S.token, newToken()
+-- Tokens never recur. Keep just the recent answers so duplicate clicks can
+-- be ignored silently; older tokens are stale and cannot perform an action.
+local function respond(accepted, token)
+    token = token or S.token
+    if #S.consumed == 16 then table.remove(S.consumed, 1) end
+    S.consumed[#S.consumed + 1] = token
+    if accepted then S.accepted = token else S.rejected = token end
+    if token == S.token then S.token = newToken() end
 end
 
 -- Rebinds a conversation switched away from only if its exact binding holds;
@@ -709,8 +699,13 @@ local function restore(cx, t, node)
     S.target = t
     local window
     if not (t.pending and t.unknown and retire(cx, t, block)) then window = reload(cx, t, block) end
+    if t.lost and window then
+        t.lost, t.lossKind, t.unknown = nil, nil, nil
+        S.token = newToken()
+    end
     -- A turn someone else started meanwhile is not this chat's to stop.
-    if t.echoed and not (window and ownsTurn(t, window)) then t.echoed, t.stopping = nil, nil end
+    if t.echoed and not (window and instructions.ownsTurn(t, window)) then t.echoed, t.stopping = nil, nil end
+    sample(cx, t, block, window)
     return true
 end
 
@@ -731,7 +726,7 @@ local function select(cx, board, key)
     local held = node and S.held[node.pane]
     if held then
         S.held[node.pane] = nil
-        if node.chat and restore(cx, held, node) then return end
+        if node.chat and node.surface == held.surface and restore(cx, held, node) then return end
     end
     t = { pane = node and node.pane, session = board.session, surface = node and node.surface }
     S.target = t
@@ -743,11 +738,14 @@ local function select(cx, board, key)
         return
     end
     t.cwd, t.model, t.surface, t.observed = block.cwd, str(block.model), id, true
-    local c = composer(cx, t.pane, id)
-    t.effort = c and c.effort
     observe(t, block, node)
     t.sawWorking = block.state == "working" or nil
-    reload(cx, t, block)
+    local window = reload(cx, t, block)
+    if t.sawWorking then sample(cx, t, block, window)
+    else
+        local c = queue.read(cx, t.pane, id)
+        t.effort = c and c.effort
+    end
 end
 
 -- The new conversation's folder must still be the focused local pane's cwd.
@@ -758,17 +756,17 @@ local function focusedRoot(cx, host)
     return str(p.cwd), p
 end
 
--- The settings sheet needs this target as it is: fresh, idle, holding
--- nothing, its inline surface free and its composer sendable and empty.
+-- The inline base must be unobstructed with an empty composer. Only a
+-- temporary model switch or passive dictation can also use a working one.
 -- Returns its pane, surface, editor and model chip ids; else nil and why,
 -- or nil, nil and true while a block started for the sheet is still coming
 -- up: its surface is bound only once all of this holds, never the first
 -- one seen. No target at all is nil, nil, false: the caller may prepare one.
-local function base(cx)
+local function base(cx, allowWorking, auto)
     local t = S.target
     if not t then return nil, nil, false end
     if t.lost then return nil, (if t.unknown then UNKNOWN else LOST), false end
-    if t.pending then return nil, HELD, false end
+    if t.pending or t.stopping or t.unread or t.failed or instructions.guard(t) then return nil, HELD, false end
     local starting = t.prepared and not t.surface
     local block, id, mode = fresh(cx, t)
     if not block then
@@ -776,29 +774,53 @@ local function base(cx)
         lose(t)
         return nil, LOST, false
     end
-    local c, why = sendable(cx, t.pane, block, id, mode, NOT_IDLE)
-    if not c then
+    local working = block.state == "working"
+    if not idle(block) and not (allowWorking and working and not starting and not str(block.delivery_error)) then
         if starting and not str(block.delivery_error) then return nil, nil, true end
+        return nil, NOT_IDLE, false
+    end
+    local c = mode == "inline" and queue.base(cx, t.pane, id)
+    local why = queue.issue(c, working)
+    if why then
+        if starting and not str(block.delivery_error) then return nil, nil, true end
+        -- OMP can momentarily report idle between draining follow-ups.
+        -- Only a fully verified queue (and no other obstacle) is waitable.
+        if auto and not working and not queue.issue(c, true) and not instructions.guard(t, c) then
+            return nil, nil, true
+        end
         return nil, why, false
     end
-    if c.incomplete then return nil, NOT_SENDABLE, false end
-    if c.redirected then return nil, "원본 OMP에서 기본 대화 입력창으로 돌아와 주세요.", false end
+    if instructions.guard(t, c) then return nil, HELD, false end
+    if working and (not t.model or str(block.model) ~= t.model or c.editor ~= t.directEditor) then return nil, STALE, false end
     t.surface, t.model, t.effort = id, t.model or str(block.model), c.effort or t.effort
     observe(t, block, nil)
     return { pane = t.pane, surface = id, prepared = t.prepared == true, editor = c.editor,
+        working = working, model = str(block.model), effort = c.effort,
         switch = if c.switches == 1 then c.switch else nil }
 end
 
 -- Before each settings event: the held target's exact binding (session,
 -- local tabbed pane, command, folder) on the surface the sheet just read,
--- idle with no delivery error. Returns true, else nil and why.
-local function guard(cx, surface)
+-- idle by default. A switch also verifies the still-mounted base composer
+-- and returns the live model, effort and (only when unique) chip identity.
+local function guard(cx, surface, allowWorking)
     local t = S.target
     if not t or t.lost or t.pane ~= S.hold then return nil, LOST end
-    local block = fresh(cx, t, surface)
+    local block, id, mode = fresh(cx, t, surface)
     if not block then return nil, LOST end
-    if not idle(block) then return nil, NOT_IDLE end
-    return true
+    local working = block.state == "working"
+    if not idle(block) and not (allowWorking and working and not str(block.delivery_error)) then return nil, NOT_IDLE end
+    if allowWorking == nil then return true, nil, false end
+    if id ~= t.surface or mode ~= "inline" or t.pending or t.failed or t.unread then return nil, STALE end
+    local c = queue.read(cx, t.pane, id)
+    local why = queue.issue(c, working)
+    if why then return nil, why end
+    -- Tracking pauses under the sheet. A missing pill may have been
+    -- consumed, but only a new, unique transcript echo clears that guard.
+    if t.live and not t.barrier then reconcile(cx, t, block, c) end
+    why = instructions.guard(t, c)
+    if why then return nil, why end
+    return true, nil, working, str(block.model), c.effort, if c.switches == 1 then c.switch else nil
 end
 
 -- Binds the one block `prepare` started: a new, focused, tabbed local agent
@@ -908,7 +930,12 @@ end
 -- Settings and Live both open from a checked, empty composer. A slow launch
 -- may only be adopted, never repeated by a timer.
 local function openBase(cx, sheet)
-    local info, err, waiting = base(cx)
+    if sheet.auto then
+        if not S.target or sheet.pane ~= S.target.pane or sheet.session ~= S.target.session
+            or sheet.base ~= S.target.surface then return nil, STALE, false end
+        return base(cx, true, true)
+    end
+    local info, err, waiting = base(cx, sheet.kind == "switch")
     if info or err or waiting then return info, err, waiting end
     local status
     if sheet.launched then
@@ -918,13 +945,14 @@ local function openBase(cx, sheet)
         status, err = prepare(cx, sheet.session)
     end
     if status ~= "bound" then return nil, err, status == "wait" end
-    return base(cx)
+    return base(cx, sheet.kind == "switch")
 end
 
 -- Dictation must never prepare a chat or touch an original editor.
 local function canCapture(cx, session)
     if S.target then
-        local info, err = base(cx)
+        if S.locked or S.target.session ~= session then return false, STALE end
+        local info, err = base(cx, true)
         return info ~= nil, err or NOT_SENDABLE
     end
     local current, host = scope.current(cx)
@@ -940,7 +968,7 @@ local function liveDock(cx, call)
     local block, id, mode = fresh(cx, t)
     if not block or mode ~= "inline" or block.state == "exited" then return end
     local tree = cx.session:surface(t.pane, {root = "dock", nodes = 320, depth = 20, max_chars = 1024})
-    if tree and inline(tree.surface, id) then return tree.main end
+    if tree and queue.inline(tree.surface, id) then return tree.main end
 end
 
 local function afterLive(cx, call)
@@ -950,13 +978,70 @@ local function afterLive(cx, call)
     reload(cx, t, nil)
 end
 
--- Sets S.error and returns false when nothing was sent.
-local function send(cx, board, value)
-    local text = outgoing(value)
-    if not text then S.error = BAD_TEXT; return false end
+-- Validate again at dispatch: a previously published action is not a
+-- capability to write after a draft, turn or stock queue has changed.
+local function liveAction(cx, t, action)
+    if not t or t.lost or not t.surface or not t.directEditor or t.state ~= "working"
+        or t.pending or t.stopping or t.failed or t.unread then S.error = NOT_WORKING; return false end
+    local block, id, mode = fresh(cx, t)
+    if not block then lose(t); S.error = LOST; return false end
+    if mode ~= "inline" or block.state ~= "working" or str(block.delivery_error)
+        or not t.model or str(block.model) ~= t.model then S.error = NOT_WORKING; return false end
+    local c = queue.base(cx, t.pane, id)
+    local problem = queue.issue(c, true)
+    if problem then S.error = problem; return false end
+    if c.editor ~= t.directEditor then S.error = STALE; return false end
+    local before, total = read(cx, t.pane, S.limit)
+    if not before then S.error = NO_HISTORY; return false end
+    if not instructions.sameTurn(t, before) then
+        -- The original pane may have advanced since the last publication.
+        -- Show the new turn, retain the draft and consume only the gesture.
+        reconcile(cx, t, block, c, before)
+        reload(cx, t, block, before, total)
+        t.directEditor, t.dequeue, t.edit = nil, nil, nil
+        S.error = STALE
+        return false
+    end
+    local event, receipt = nil, action.id
+    if action.kind == "withdraw" then
+        local record, edit = instructions.withdrawal(t, c, before)
+        if not record or record ~= t.dequeue or edit ~= t.edit or action.text ~= record then
+            S.error = NO_WITHDRAW
+            return false
+        end
+        receipt = record
+        local a = t.watch[record]
+        a.view.state, a.at = "restoring", tern.now()
+        event = { sf = id, ev = "action", id = edit, act = "queue.edit" }
+    else
+        local issue = instructions.problem(t, action.text, c)
+        if issue then S.error = issue; return false end
+        -- Only OMP interprets queue shorthand (including ordered lists).
+        local wire = if action.kind == "after" then "=> " .. action.text else action.text
+        event = { sf = id, ev = "send", id = c.editor, text = wire }
+        action.editor = c.editor
+        instructions.begin(t, action, before)
+    end
+    t.dequeue, t.edit, t.directEditor, t.dockIssue = nil, nil, nil, nil
+    if not pcall(cx.session.event, cx.session, t.pane, event) then
+        instructions.failed(t, receipt)
+        S.error = UNKNOWN
+        return false
+    end
+    return true
+end
+
+local function send(cx, board, action)
+    local t = S.target
+    if action.kind == "withdraw" then return liveAction(cx, t, action) end
+    local text = outgoing(action.text)
+    if not text or (action.kind == "after" and #text + 3 > MAX_PROMPT) then S.error = BAD_TEXT; return false end
     -- Never put an audio toggle in Tern's regular prompt queue.
     if input.liveCommand(text) then S.error = "마이크 버튼에서 안내를 확인한 뒤 Live를 시작해 주세요."; return false end
-    local t = S.target
+    if action.kind ~= "prompt" then
+        if not input.instruction(text) then S.error = NOT_PLAIN; return false end
+        return liveAction(cx, t, action)
+    end
     if not t then
         if not S.root then S.error = NO_ROOT; return false end
         local current, host = scope.current(cx)
@@ -969,27 +1054,28 @@ local function send(cx, board, value)
             { prompt = text, cwd = S.root, command = COMMAND, how = "tab" })
         if not ok or type(pane) ~= "number" then S.error = START_FAILED; return false end
         -- Bound at once: another click asks this pane, never starts a second agent.
-        S.target = {
-            pane = pane, session = current.id, cwd = S.root, pending = text, want = trim(text),
-            before = {}, sentAt = tern.now(), inherit = takeNewKey(),
-        }
+        S.target = { pane = pane, session = current.id, cwd = S.root, inherit = takeNewKey() }
+        instructions.begin(S.target, action, EMPTY)
         return true
     end
     if t.lost then S.error = LOST; return false end
-    if t.pending then S.error = HELD; return false end
+    if t.pending or t.live or t.unread then S.error = HELD; return false end
+    local problem = instructions.problem(t, text)
+    if problem then S.error = problem; return false end
     local block, id, mode = fresh(cx, t)
     -- A send ends any change window the sheet left open, adopted or not.
     settleModel(t)
     if not block then lose(t); S.error = LOST; return false end
-    local c, why = sendable(cx, t.pane, block, id, mode, NOT_READY)
+    if not idle(block) or mode ~= "inline" then S.error = NOT_READY; return false end
+    local c, why = editable(cx, t.pane, id)
     if not c then S.error = why; return false end
     t.effort = c.effort or t.effort
-    local before = read(cx, t.pane, ECHO)
+    local before = read(cx, t.pane, HISTORY)
     if not before then S.error = NO_HISTORY; return false end
     if not pcall(cx.agents.ask, cx.agents, t.pane, text) then S.error = ASK_FAILED; return false end
     t.surface, t.state, t.prepared = id, block.state, nil
     S.prepared[t.pane] = nil
-    t.pending, t.want, t.before, t.sentAt = text, trim(text), before, tern.now()
+    instructions.begin(t, action, before)
     t.lastSeen, t.unknown, t.delivery = str(block.last_message), nil, nil
     endTurn(t)
     return true
@@ -1000,9 +1086,13 @@ local function interrupt(cx)
     if not t or t.lost or t.pending or not t.echoed or t.stopping then S.error = NO_STOP; return end
     local block = fresh(cx, t)
     if not block then lose(t); S.error = LOST; return end
-    if block.state ~= "working" or str(block.delivery_error) then S.error = NO_STOP; return end
+    if block.state ~= "working" or str(block.delivery_error) or t.covered then S.error = NO_STOP; return end
+    -- A disabled editor is normal during an answer. A covering dialog,
+    -- however, must never receive an interrupt meant for the original turn.
+    local dock = queue.base(cx, t.pane, t.surface)
+    if not dock or dock.covered then S.error = NO_STOP; return end
     local window = read(cx, t.pane, HISTORY)
-    if not (window and ownsTurn(t, window)) then
+    if not (window and instructions.ownsTurn(t, window)) then
         t.echoed = nil
         S.error = NO_STOP
         return
@@ -1022,47 +1112,73 @@ local function older(cx)
     if not reload(cx, t, nil) then S.error = NO_OLDER end
 end
 
+-- Reading is the only recovery effect. A successor in the same pane is
+-- never adopted. After a loss, abandon() has revoked all old write rights.
+local function recheck(cx, board)
+    local t = S.target
+    if not t or not t.surface or not t.cwd or t.session ~= board.session then S.error = LOST; return end
+    local node = agentNode(board, t.pane)
+    if node and node.surface and not node.cached and node.surface ~= t.surface then
+        lose(t, "replaced")
+        S.error = REPLACED
+        return
+    end
+    if not restore(cx, t, node) then
+        lose(t, t.lossKind)
+        S.error = LOST
+        return
+    end
+    if t.unread then S.error = NO_READ; return end
+    mark(board)
+end
+
+local writes = { send = "prompt", steer = "steer", after = "after", withdraw = "withdraw" }
+
 -- Returns true for a chat event; the caller publishes once afterwards.
 local function handle(cx, board, key, ev, value)
     local own = key == "chat" and (ev == "new" or ev == "select" or ev == "show" or ev == "hide")
-    if not own and ev ~= "send" and ev ~= "interrupt" and ev ~= "older" then return false end
+    local kind = writes[ev]
+    if not own and not kind and ev ~= "interrupt" and ev ~= "older" and ev ~= "recheck" then return false end
     if not board.localHost then return true end
     if S.session ~= board.session then reset(board.session, board.root, board.focused) end
+    if not own and key ~= S.token then
+        if not table.find(S.consumed, key) then S.error = STALE end
+        return true
+    end
     S.error = nil
     if ev == "hide" then
         S.visible = false
         return true
     end
     -- Nothing reaches or replaces the agent while the settings sheet is open.
-    if S.locked and ev ~= "show" then
-        S.error = LOCKED
-        if ev == "send" and key == S.token then reject() end
+    if (S.locked and ev ~= "show") or (not own and (board.paused or board.reviewing or board.choosing or board.error)) then
+        S.error = if S.locked then LOCKED else STALE
+        if kind then respond(false) end
         return true
     end
     if not own then
-        -- A consumed token repeats an already answered send: ignore it.
-        if key ~= S.token then
-            if not S.consumed[key] then S.error = STALE end
-            return true
-        end
-        S.visible = true
-        if ev == "older" then
+        if ev == "recheck" then
+            recheck(cx, board)
+        elseif not S.visible or (kind and (board.livePending or not board.chat or board.chat.token ~= key
+            or (kind == "prompt" and not board.chat.canSend) or (kind ~= "prompt" and not board.chat.canDirect))) then
+            S.error = STALE
+            if kind then respond(false) end
+        elseif ev == "older" then
             older(cx)
         elseif ev == "interrupt" then
             interrupt(cx)
-        elseif send(cx, board, value) then
-            accept()
         else
-            reject()
+            local action = {id = key, kind = kind, text = value, at = tern.now()}
+            respond(send(cx, board, action), key)
+            mark(board)
         end
         return true
     end
     S.visible = true
     if ev == "show" then
         local t = S.target
-        if t and not t.lost and not (t.pending and t.unknown and retire(cx, t))
-            and (t.stale or t.pending or #S.messages == 0) then
-            reload(cx, t, nil)
+        if t and not t.lost and t.surface and (t.stale or t.pending or t.live or t.state == "working" or #S.messages == 0) then
+            recheck(cx, board)
         end
     elseif ev == "new" then
         stash()
@@ -1084,7 +1200,7 @@ local function busy()
     local t = S.target
     return S.visible and t ~= nil and not t.lost
         and ((t.pending ~= nil and not t.unknown and not t.delivery)
-            or t.state == "working" or t.observed ~= true)
+            or t.state == "working" or t.live == true or t.observed ~= true)
 end
 
 local function hide()
@@ -1139,7 +1255,7 @@ local function release(cx)
         S.error = LOST
         return
     end
-    local c = composer(cx, t.pane, id)
+    local c = queue.read(cx, t.pane, id)
     if c and c.effort then t.effort = c.effort end
 end
 

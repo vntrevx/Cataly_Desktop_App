@@ -1,5 +1,14 @@
 #!/usr/bin/env python3
-"""xvfb-run -a python3 scripts/check-tern-chat.py target/Cataly [--voice]
+# /// script
+# requires-python = ">=3.10"
+# dependencies = []
+# ///
+
+# ─── How to run ───
+# xvfb-run -a python3 -I scripts/check-tern-chat.py target/Cataly [--voice | --control]
+# ──────────────────
+
+"""xvfb-run -a python3 scripts/check-tern-chat.py target/Cataly [--voice | --control]
 
 Exercise the native workspace against a local TSP peer, never a provider.
 The installation supplies only the launcher and binaries; use the source UI.
@@ -25,7 +34,7 @@ def quoted(text):
     return json.dumps(str(text), ensure_ascii=False)
 
 
-def stage(bundle, scratch):
+def stage(bundle, scratch, control_only=False):
     workspace = scratch / 'workspace'
     workspace.mkdir()
     shutil.copy(bundle / 'cataly', scratch)
@@ -43,7 +52,9 @@ def stage(bundle, scratch):
         raise RuntimeError('Cannot safely bind the offline agent executable')
     chat = chat.replace(command, f'local COMMAND = "{peer}"')
     # Exercise a late acknowledgement without a two-minute test.
-    (workspace / 'chat.luau').write_text(chat.replace('local QUEUE_MS = 120000', 'local QUEUE_MS = 100'))
+    if not control_only:
+        chat = chat.replace('local QUEUE_MS = 120000', 'local QUEUE_MS = 100')
+    (workspace / 'chat.luau').write_text(chat)
     for path in source.iterdir():
         if path.is_file() and path.name != 'chat.luau':
             if path.name == 'voice.luau':
@@ -936,8 +947,9 @@ def check_late_idle(project, ctl, expect, deliveries, draft):
     settled()
 
 
-def exercise(scratch, voice_only=False):
-    project, control = scratch / 'project', scratch / 'control.sock'
+def exercise(scratch, mode=''):
+    project = scratch / ('가 프로젝트' if mode == '--control' else 'project')
+    control = scratch / 'control.sock'
     profile = scratch / 'profile'
     env = {k: os.environ[k] for k in ('DISPLAY', 'XAUTHORITY') if k in os.environ}
     home = scratch / 'home'
@@ -965,6 +977,7 @@ def exercise(scratch, voice_only=False):
         return result
 
     def expect(selector, text='', timeout=6, *, absent=False, value=None, value_parts=()):
+        parts = (text,) if isinstance(text, str) else text
         deadline = time.monotonic() + timeout
         nodes = []
         while time.monotonic() < deadline:
@@ -972,7 +985,7 @@ def exercise(scratch, voice_only=False):
                 raise RuntimeError('Cataly closed unexpectedly')
             if control.is_socket():
                 nodes = ctl('tree .halo ' + selector)['nodes']
-                matches = [node for node in nodes if text in node.get('text', '')
+                matches = [node for node in nodes if all(part in node.get('text', '') for part in parts)
                            and (value is None or node.get('value') == value)
                            and all(part in node.get('value', '') for part in value_parts)]
                 if absent and not matches:
@@ -1018,7 +1031,10 @@ def exercise(scratch, voice_only=False):
         ctl('click .empty .primary')
         if not expect('.compose .message').get('focused'):
             raise AssertionError('Typing would not reach the Cataly composer')
-        if voice_only:
+        if mode == '--control':
+            ControlCases(project, ctl, expect, *controls(ctl, expect)).run()
+            return
+        if mode == '--voice':
             ctl('size 720 600 1')
             check_voice(project, ctl, expect, panes, deliveries, *controls(ctl, expect))
             return
@@ -1164,8 +1180,15 @@ def exercise(scratch, voice_only=False):
 
 
 if __name__ == '__main__':
-    if len(sys.argv) < 2 or sys.argv[2:] not in ([], ['--voice']) or not os.environ.get('DISPLAY'):
+    if len(sys.argv) < 2 or sys.argv[2:] not in ([], ['--voice'], ['--control']) or not os.environ.get('DISPLAY'):
         sys.exit(__doc__)
+    mode = sys.argv[2] if len(sys.argv) == 3 else ''
     with tempfile.TemporaryDirectory(prefix='cataly-chat-', dir='/tmp') as folder:
-        stage(Path(sys.argv[1]).resolve(), Path(folder))
-        exercise(Path(folder), voice_only='--voice' in sys.argv)
+        scratch = Path(folder)
+        stage(Path(sys.argv[1]).resolve(), scratch, control_only=mode == '--control')
+        if mode == '--control':
+            sys.dont_write_bytecode = True
+            sys.path.insert(0, str(HERE))  # python3 -I omits the script's own directory.
+            from control_cases import ControlCases, stage_control
+            stage_control(scratch)
+        exercise(scratch, mode)

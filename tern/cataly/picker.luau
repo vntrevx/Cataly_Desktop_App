@@ -123,6 +123,7 @@ local function identify(s, task)
     s.subtitle, s.stripLabel = plain(p.subtitle), plain(strip and strip.label)
     s.confirmText = if confirm then plain(confirm.text or confirm.label,220) else ''
     s.selectedLabel = if selected then plain(selected.label) else ''
+    s.price = plain(selected and selected.facts and selected.facts.price)
     local selectedDisabled = if selected then plain(selected.disabled) else ''
 
     -- IDs, not just row positions: the same ordinal can denote another
@@ -130,7 +131,8 @@ local function identify(s, task)
     local parts = {s.surface .. '\n' .. s.mode .. '\n' .. s.node.id,
         p.noun or '',s.subtitle,p.scope or '',p.tab or '',p.selected or '',p.focus or '',p.state or '',
         p.level and p.level.value or '',strip and strip.selected or '',s.stripLabel,
-        confirm and plain(confirm.act) or '',s.confirmText,table.concat(p.current or EMPTY, '\0')}
+        confirm and plain(confirm.act) or '',s.confirmText,table.concat(p.current or EMPTY, '\0'),s.price,
+        p.level and p.level.disabled and '-'..plain(p.level.disabled) or '',p.level and plain(p.level.detail) or ''}
     for _, item in s.rows do parts[#parts+1] = item.id end
     local assign, pick, back
     for _, list in {p.scopes or EMPTY,p.tabs or EMPTY,p.actions or EMPTY,
@@ -269,7 +271,8 @@ end
 local function view(s,query,page)
     local p,kind = s.node.p,s.kind
     local quick,agent,child = kind=='switch',kind=='agents',s.mode=='screen'
-    local isTask = s.isTask
+    local isTask, plan = s.isTask, s.plan
+    local level = if plan then plan.level elseif p.level and not p.level.disabled then p.level.value else nil
     local role = if kind=='roles' then s.subtitle:match('^Assigning (.+)$') else nil
     local display = if kind=='roles' then nodeWith(s.node,'omp.picker.title') else nil
     local displayName = if display then plain(display.p.text or display.p.spans) else nil
@@ -278,6 +281,9 @@ local function view(s,query,page)
     local v = {title=titles[kind],subtitle=sub,query=query or '',placeholder=if agent and not child then '에이전트 검색' else '모델, 제공자 또는 @역할 검색',
         busy=s.busy,rows={},scopes={},tabs={},strip={},steps={},actions={},details={},
         empty=if s.busy then '목록을 불러오는 중…' elseif p.state=='error' then plain(p.error or p.empty) else '조건에 맞는 항목이 없어요.'}
+    if s.reserving then
+        v.reserving, v.title, v.subtitle = true, '모델 예약', '작업이 끝나면 이 대화에만 적용해요.'
+    end
     local ops, ordinal = {}, 0
     s.ops = ops
     local function add(list,label,event,options)
@@ -312,8 +318,10 @@ local function view(s,query,page)
     end
     local controlsLocked = strip or p.confirm
     if not controlsLocked then
-        group(p.scopes,v.scopes,p.scope,'scope')
-        group(p.tabs,v.tabs,p.tab,'tab')
+        if not s.reserving then
+            group(p.scopes,v.scopes,p.scope,'scope')
+            group(p.tabs,v.tabs,p.tab,'tab')
+        end
         if p.level and p.level.disabled then
             v.hint='이 모델에서는 추론 강도를 조절할 수 없어요.'
         elseif p.level then
@@ -321,7 +329,7 @@ local function view(s,query,page)
             for _,step in ipairs(p.level.steps or EMPTY) do
                 if valid(step.id) then
                     add(v.steps,names[step.id] or plain(step.label),action('level',step.id),
-                        {on=step.id==p.level.value,reason=disabled(p.level) or disabled(step)})
+                        {on=step.id==level,reason=disabled(step)})
                 end
             end
         end
@@ -389,13 +397,23 @@ local function view(s,query,page)
                 end
             elseif quick then
                 if not modelEvent then
-                    local scope=if isTask then '작업 모델' else '현재 대화 모델'
-                    local effort=if p.level and not p.level.disabled then ' · '..(names[p.level.value] or plain(p.level.value)) else ''
-                    modelEvent={ev='activate',item=row.id}
-                    modelConfirm=scope..'을 변경합니다.\n'..label..effort..'\n'..plain(row.id)
-                    modelExpect,modelReason={closes=true,model=if isTask then nil else label},reason
+                    local description=label..(if level then ' · '..(names[level] or plain(level)) else '')
+                    modelEvent,modelReason={ev='activate',item=row.id},reason
+                    if plan then
+                        modelConfirm=description..'\n'..plain(row.id)..'\n다음 대기 시점에 이 대화에만 적용해요. 후속 지시가 먼저 시작될 수 있어요.'
+                            ..'\n대화를 바꾸거나 작업 공간을 닫으면 예약이 취소돼요. 이후 요청 비용이 달라질 수 있어요.'
+                        modelExpect={reservation=description}
+                        modelReason=plan.reason or reason
+                        if not modelReason and plan.current==row.id and (not level or level==p.level.value) then
+                            modelReason='이미 사용 중인 설정이에요.'
+                        end
+                    else
+                        local scope=if isTask then '작업 모델' else '현재 대화 모델'
+                        modelConfirm=scope..'을 변경합니다.\n'..description..'\n'..plain(row.id)
+                        modelExpect={closes=true,model=if isTask then nil else label}
+                    end
                 end
-                event,opts.confirm,opts.expect=modelEvent,modelConfirm,modelExpect
+                if not modelReason then event,opts.confirm,opts.expect=modelEvent,modelConfirm,modelExpect end
             elseif agent then event=action('configure')
             elseif s.rowAction then event=action(s.rowAction) end
         end
@@ -408,9 +426,10 @@ local function view(s,query,page)
         add(v.actions,'확인',action(p.confirm.act or 'confirm'),{primary=true,confirm=confirm..'\n'..s.confirmText,expect={persistent=true}})
         add(v.actions,'취소',action('cancel'))
     elseif modelEvent then
-        add(v.actions,'모델 적용',modelEvent,{primary=true,confirm=modelConfirm,reason=modelReason,expect=modelExpect})
+        add(v.actions,if plan then '모델 예약' else '모델 적용',modelEvent,
+            {primary=true,confirm=modelConfirm,reason=modelReason,expect=modelExpect})
     end
-    if not p.confirm then
+    if not p.confirm and not s.reserving then
         for _,a in ipairs(p.actions or EMPTY) do
             local id=a.id
             local label=actions[id]

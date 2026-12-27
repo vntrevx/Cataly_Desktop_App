@@ -96,9 +96,15 @@ cataly_bundle_inventory() (
                 0.3.0|0.3.0[-+]*) live='inspector.luau inspector.css scope.luau' ;;
                 *) live='inspector.luau inspector.css scope.luau chooser.luau' ;;
             esac
+            case $version in
+                0.2.0|0.2.0[-+]*|0.3.0|0.3.0[-+]*|0.3.1|0.3.1[-+]*|0.3.2|0.3.2[-+]*|0.3.3|0.3.3[-+]*) controls= ;;
+                *) controls='projection.luau observation.luau proof.luau proof_ui.luau
+                    attention.luau attention_ui.luau instructions.luau queue.luau reservation.luau
+                    control_ui.luau control.css briefing.luau briefing_ui.luau briefing.css' ;;
+            esac
             for file in activity.luau canvas.luau chat.luau composer.luau desktop.luau \
                 files.luau panels.luau picker.luau picker_session.luau picker_ui.luau \
-                projects.luau results.luau symbols.luau halo.css panels.css picker.css results.css $live $voice; do
+                projects.luau results.luau symbols.luau halo.css panels.css picker.css results.css $live $voice $controls; do
                 if [ ! -f "workspace/$file" ] || [ ! -s "workspace/$file" ]; then
                     printf 'Missing or empty Cataly release file: workspace/%s\n' "$file" >&2
                     exit 1

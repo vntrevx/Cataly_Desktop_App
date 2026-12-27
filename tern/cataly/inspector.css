@@ -96,6 +96,7 @@
     overflow-wrap: anywhere;
 }
 .halo .inspector-missing { margin: 14px var(--inspector-inset); }
+.halo .inspector-proof { font-size: 12px; }
 .halo .inspector-section-head {
     display: flex;
     justify-content: space-between;

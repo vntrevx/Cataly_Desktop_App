@@ -237,6 +237,16 @@ cp -p -- "$stream/workspace/"*.json "$stock/workspace/"
 if seal_bundle "$stock"; then fail 'Sealing accepted both legacy presets in 0.3.3.'; fi
 rm -f -- "$stock/workspace/"*.json
 seal_bundle "$stock"
+control=$sources/control
+make_bundle "$control" 0.4.0 single
+add_voice "$control"
+for module in projection.luau observation.luau proof.luau proof_ui.luau attention.luau \
+    attention_ui.luau instructions.luau queue.luau reservation.luau control_ui.luau \
+    control.css briefing.luau briefing_ui.luau briefing.css; do
+    printf 'Fixture: %s\n' "$module" > "$control/workspace/$module"
+done
+require_modules "$control" queue.luau reservation.luau briefing.css attention_ui.luau proof.luau
+seal_bundle "$control"
 cp -pR -- "$update" "$mixed"
 cp -- "$reference/workspace/ui.luau" "$mixed/workspace/ui.luau"
 printf 'Fake saved session\n' > "$profile/sessions/kept"
@@ -287,6 +297,9 @@ diff -r --exclude="${receipt##*/}" -- "$stream" "$app"
 expect_output 'Updated Cataly to 0.3.3.' installer --update "$stock"
 expect_output 'Cataly 0.3.3' installer --version
 diff -r --exclude="${receipt##*/}" -- "$stock" "$app"
+expect_output 'Updated Cataly to 0.4.0.' installer --update "$control"
+expect_output 'Cataly 0.4.0' installer --version
+diff -r --exclude="${receipt##*/}" -- "$control" "$app"
 check_launchers
 check_kept
 
@@ -301,7 +314,7 @@ rm -- "$wrapper"
 mv -- "$saved_wrapper" "$wrapper"
 cp -- "$reference/workspace/window.luau" "$app/workspace/window.luau"
 reject_unchanged 'Installed bundle files differ' --uninstall
-cp -- "$stock/workspace/window.luau" "$app/workspace/window.luau"
+cp -- "$control/workspace/window.luau" "$app/workspace/window.luau"
 
 expect_output 'Removed Cataly desktop. Profiles, sessions and CLI were kept.' installer --uninstall
 for path in "$app" "$wrapper" "$menu" "$shortcut"; do
