@@ -10,7 +10,7 @@ local instructions = require("./instructions")
 
 -- The only program started and the only agent command a follow-up may reach.
 local COMMAND = "omp"
-local MAX_PROMPT = 4096
+local MAX_PROMPT = input.maxPrompt
 local MAX_REPLY = 3000
 local MAX_HELD = 8
 -- The first read shows HISTORY messages; each explicit `older` adds as many,
@@ -19,6 +19,7 @@ local HISTORY, MAX_HISTORY, STREAM = instructions.history, 48, 4
 -- Past this without an echo, a queued prompt's delivery is unknown.
 local QUEUE_MS = 120000
 local PROBE = { depth = 1, nodes = 1, max_chars = 64 }
+local LIVE_DOCK = { root = "dock", nodes = 320, depth = 20, max_chars = 1024 }
 
 local NO_ROOT = "작업 폴더를 확인할 수 없어요. 폴더가 열린 창을 선택한 뒤 새 대화를 시작해 주세요."
 local ROOT_CHANGED = "작업 폴더가 바뀌었어요. 새 대화를 다시 시작해 주세요."
@@ -174,8 +175,7 @@ end
 
 local function outgoing(text)
     if type(text) ~= "string" or #text > MAX_PROMPT or not string.find(text, "%S")
-        or utf8.len(text) == nil or string.find(text, "[%z\1-\8\11-\31\127]")
-        or string.find(text, "\194[\128-\159]") then
+        or utf8.len(text) == nil or input.hasControl(text) then
         return nil
     end
     return text
@@ -476,10 +476,10 @@ local function sample(cx, t, b, window)
     t.dequeue, t.edit = instructions.withdrawal(t, c)
 end
 
-local function track(cx, board, blocks)
+local function track(cx, board, here)
     local t = S.target
     if not t or t.lost then return end
-    local b, node = blocks[t.pane], agentNode(board, t.pane)
+    local b, node = here.blocks[t.pane], here.owners[t.pane]
     if not b or not node then
         -- A just-started block may not be listed yet.
         t.misses = (t.misses or 0) + 1
@@ -499,16 +499,19 @@ local function track(cx, board, blocks)
     t.model = t.model or model
     t.observed = true
     -- A prepared block's surface is bound only once it is confirmed ready (`base`).
+    local probed
     if not t.surface and S.visible and not held then
         if not t.prepared then
-            t.surface = surfaceId(cx, t.pane)
+            probed = surfaceId(cx, t.pane)
+            t.surface = probed
         elseif b.state == "idle" then
             confirm(cx, t)
         end
     end
     observe(t, b, node)
     if held then return end
-    if t.surface and (not node.surface or node.cached or t.pending or t.live) and surfaceId(cx, t.pane) ~= t.surface then
+    if t.surface and not probed and (not node.surface or node.cached or t.pending or t.live)
+        and surfaceId(cx, t.pane) ~= t.surface then
         lose(t, "unreadable")
         return
     end
@@ -579,23 +582,22 @@ local function track(cx, board, blocks)
     end
 end
 
-local function update(cx, board, blocks, capture)
+local function update(cx, board, here, capture)
     if not board.localHost then return end
     if S.session ~= board.session then reset(board.session, board.root, board.focused) end
     if not S.target and not S.root then S.root, S.newPane = board.root, board.focused end
-    blocks = blocks or {}
-    for _, n in board.nodes do
-        local b = n.kind == "agent" and blocks[n.pane]
+    for pane, n in here.owners do
+        local b = here.blocks[pane]
         if b and b.command == COMMAND and n.surface and not n.stale
             and n.state ~= "exited" and n.state ~= "failed" then
             n.chat = true
         end
     end
     S.capture = capture
-    track(cx, board, blocks)
+    track(cx, board, here)
     S.capture = nil
     for pane, held in S.held do
-        local b, node = blocks[pane], agentNode(board, pane)
+        local b, node = here.blocks[pane], here.owners[pane]
         if not b or not node then
             lose(held)
         elseif b.command ~= COMMAND or b.cwd ~= held.cwd or not modelOk(held, str(b.model))
@@ -877,14 +879,16 @@ end
 
 -- Empty blocks started here still alive in this window and never sent to,
 -- plus a launch not resolved yet; a closed or exited pane frees its slot.
-local function preparedCount(cx)
-    local live, here, count = {}, {}, 0
-    for _, b in ipairs(cx.agents:list()) do
-        if b.state ~= "exited" then live[b.pane] = true end
-    end
-    for _, p in ipairs(cx.session:panes()) do here[p.pane] = true end
-    for pane in S.prepared do
-        if live[pane] and here[pane] then count += 1 else S.prepared[pane] = nil end
+local function preparedCount(cx, here)
+    local count = 0
+    if next(S.prepared) then
+        local live = {}
+        for _, b in ipairs(cx.agents:list()) do
+            if S.prepared[b.pane] and b.state ~= "exited" then live[b.pane] = true end
+        end
+        for pane in S.prepared do
+            if live[pane] and here[pane] then count += 1 else S.prepared[pane] = nil end
+        end
     end
     if S.orphan and tern.now() - S.orphan >= LAUNCH_HOLD_MS then S.orphan = nil end
     if S.launch then count += 1 end
@@ -910,18 +914,19 @@ local function prepare(cx, session)
         -- Another draft's unresolved launch keeps its slot until it expires.
         S.launch, S.orphan = nil, S.launch.at
     end
-    if preparedCount(cx) >= MAX_PREPARED then return nil, PREPARED_FULL end
+    -- Use the same pane inventory for capacity, Workplane detection and
+    -- identifying the new block after dispatch.
+    local tab, before, workplane = focused.tab, {}, false
+    for _, p in ipairs(cx.session:panes()) do
+        before[p.pane] = true
+        if p.kind == "workplane" and (p.pane == focused.pane or (tab and p.tab == tab)) then workplane = true end
+    end
+    if preparedCount(cx, before) >= MAX_PREPARED then return nil, PREPARED_FULL end
     local okCommand, command = pcall(cx.settings.get, cx.settings, "agent_command")
     if not okCommand or command ~= COMMAND then return nil, NOT_OMP end
     local okPlacement, placement = pcall(cx.settings.get, cx.settings, "agent_placement")
     if not okPlacement or placement == "replace_if_alone" then return nil, REPLACES end
-    -- Tern deals a new agent onto a Workplane holding the focus instead.
-    local tab = focused.tab
-    local before = {}
-    for _, p in ipairs(cx.session:panes()) do
-        before[p.pane] = true
-        if p.kind == "workplane" and (p.pane == focused.pane or (tab and p.tab == tab)) then return nil, WORKPLANE end
-    end
+    if workplane then return nil, WORKPLANE end
     if not pcall(cx.command, cx, "new_agent_block") then return nil, LAUNCH_FAILED end
     S.launch = { before = before, at = tern.now(), root = S.root, session = current.id, draft = S.draft }
     return adopt(cx)
@@ -964,11 +969,13 @@ end
 -- `guard` would refuse a settings change because the agent is not idle.
 local function liveDock(cx, call)
     local t = S.target
-    if not t or t.lost or t.pane ~= call.pane or t.surface ~= call.surface or t.session ~= call.session then return end
-    local block, id, mode = fresh(cx, t)
-    if not block or mode ~= "inline" or block.state == "exited" then return end
-    local tree = cx.session:surface(t.pane, {root = "dock", nodes = 320, depth = 20, max_chars = 1024})
-    if tree and queue.inline(tree.surface, id) then return tree.main end
+    if not t or t.lost or not t.surface or t.pane ~= call.pane or t.surface ~= call.surface
+        or t.session ~= call.session then return end
+    local block = boundAgent(cx, t)
+    if not block or block.state == "exited" then return end
+    -- The fresh dock itself carries the surface id, mode and role.
+    local tree = cx.session:surface(t.pane, LIVE_DOCK)
+    if tree and queue.inline(tree.surface, call.surface) then return tree.main end
 end
 
 local function afterLive(cx, call)
@@ -1139,17 +1146,19 @@ local function handle(cx, board, key, ev, value)
     local own = key == "chat" and (ev == "new" or ev == "select" or ev == "show" or ev == "hide")
     local kind = writes[ev]
     if not own and not kind and ev ~= "interrupt" and ev ~= "older" and ev ~= "recheck" then return false end
+    if board.localHost and S.session ~= board.session then reset(board.session, board.root, board.focused) end
+    -- Navigation still changes the visible page if a snapshot failed. Do
+    -- not keep suppressing the home briefing when the session recovers.
+    if ev == "hide" then
+        S.visible, S.error = false, nil
+        return true
+    end
     if not board.localHost then return true end
-    if S.session ~= board.session then reset(board.session, board.root, board.focused) end
     if not own and key ~= S.token then
         if not table.find(S.consumed, key) then S.error = STALE end
         return true
     end
     S.error = nil
-    if ev == "hide" then
-        S.visible = false
-        return true
-    end
     -- Nothing reaches or replaces the agent while the settings sheet is open.
     if (S.locked and ev ~= "show") or (not own and (board.paused or board.reviewing or board.choosing or board.error)) then
         S.error = if S.locked then LOCKED else STALE

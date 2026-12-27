@@ -2,6 +2,7 @@
 -- resolves its own quoted file mentions only after explicit submission.
 -- Nothing here reads file contents, saves state or reaches an agent.
 local chooser = require('./chooser')
+local input = require('./omp_input')
 local scope = require('./scope')
 local attention = require('./attention')
 local preferences = {
@@ -12,7 +13,6 @@ local preferences = {
 -- drop sends at most 20 paths and the UI acknowledges only on its next
 -- event, so three full drops fit before one is refused.
 local MAX_ATTACHMENTS = 64
-local MAX_PATH = 4090
 local BAD_PATH = '전체 경로를 확인하세요. 따옴표, 역슬래시, 제어 문자는 지원하지 않아요.'
 local NOT_FILE = '읽을 수 있는 일반 파일을 선택하세요. 폴더와 링크는 첨부할 수 없어요.'
 local CHECK_FAILED = '선택한 파일을 확인할 수 없어요.'
@@ -89,11 +89,6 @@ local function resolve(job, issue, quiet)
     if flush() and not quiet then publish() end
 end
 
-local function validPath(path)
-    return type(path) == 'string' and path:sub(1, 1) == '/' and #path <= MAX_PATH and utf8.len(path) ~= nil
-        and not path:find('[%c"\\]') and not path:find('\194[\128-\159]')
-end
-
 -- Queues one request. A synchronous outcome is left for the caller's publish.
 local function enqueue(scope, path, issue)
     if #queue + #receipts >= MAX_ATTACHMENTS then
@@ -109,7 +104,7 @@ end
 
 local function attach(owner, path)
     if not owner then return false end
-    if not validPath(path) then
+    if input.attachmentIssue(path) then
         enqueue(owner, nil, BAD_PATH)
         return true
     end
@@ -139,7 +134,7 @@ local function browse(owner, cx)
     local function owns(board)
         return same(owner, scopeOf(board))
     end
-    local dialog, reason = chooser.open('file', MAX_PATH, owns, function(outcome, path, cx2)
+    local dialog, reason = chooser.open('file', input.maxPath, owns, function(outcome, path, cx2)
         fileDialog = nil
         if outcome == 'scope' then return end
         if cx2 and owns(current()) and scope.session(cx2) == owner.session then

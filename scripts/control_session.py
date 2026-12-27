@@ -29,9 +29,19 @@ class Node(TypedDict):
     text: str
 
 
+class Element(TypedDict):
+    path: str
+
+
+class Animating(TypedDict):
+    elements: list[str]
+
+
 class Response(TypedDict, total=False):
     nodes: list[Node]
     png: str
+    elements: list[Element]
+    animating: Animating
 
 
 class Expect(Protocol):

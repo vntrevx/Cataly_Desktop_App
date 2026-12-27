@@ -154,8 +154,11 @@ local function sameScope(nextSummary)
 end
 
 local function project(board, roots)
+    -- The composer never displays the home summary. Leaving chat publishes
+    -- again; a running or stopping job still needs every scope check.
     local fresh = board.localHost and not board.error and not board.reviewing and not board.paused
-        and not board.picker and not board.voice and summary(board, roots)
+        and not board.picker and not board.voice and (job or not (board.chat and board.chat.visible))
+        and summary(board, roots)
     if not fresh then hide(); board.brief = nil; return end
     if not sameScope(fresh) then hide() end
     -- Keep the exact preview being read while live counts elsewhere change.

@@ -1,5 +1,6 @@
 -- These sheets own presentation and unsubmitted input only. Host effects use
 -- the workspace and chat routes; a search result never enters an original pane.
+local input = require('omp_input')
 local el = tern.kit.el
 local modal = {tier = 'modal', trap = 'modal'}
 local checkEnter = {enter = 'no-enter', ['ctrl+enter'] = 'no-enter', ['cmd+enter'] = 'no-enter'}
@@ -81,7 +82,7 @@ local function pathEntry(parent, frame, ctx, name, hint, available, submit, brow
             local wasEmpty = not state.path or state.path == ''
             local before = state.pathIssue
             state.path = ev.value
-            state.pathIssue = validate and validate(ev.value)
+            state.pathIssue = if validate and ev.value ~= '' then validate(ev.value) else nil
             if wasEmpty ~= (ev.value == '') or before ~= state.pathIssue then ctx.render(ui) end
         end},
     })
@@ -232,18 +233,6 @@ local function inbox(body, frame, ctx)
     attentionUI.render(body, frame, inboxControls)
 end
 
--- Match the file-reference syntax before a typed submission dismisses the
--- sheet. The window still validates every source, including the native picker.
-local function attachmentSyntax(path)
-    if path == '' then return nil end
-    if path:sub(1, 1) ~= '/' then return '/로 시작하는 전체 경로를 입력하세요.' end
-    if #path > 4090 then return '경로가 너무 길어요.' end
-    if not utf8.len(path) or path:find('[%c"\\]') or path:find('\194[\128-\159]') then
-        return '따옴표, 역슬래시, 제어 문자를 포함한 경로는 사용할 수 없어요.'
-    end
-    return nil
-end
-
 local function attachment(body, frame, ctx)
     local data = frame.data
     local c = data.chat
@@ -259,7 +248,7 @@ local function attachment(body, frame, ctx)
         dismiss(ui, frame, ctx)
     end
     local key = pathEntry(entry, frame, ctx, '첨부할 파일 경로', '/home/…/파일 이름.png', available,
-        function(ui, path) attach(ui, 'attach', path) end, function(ui) attach(ui, 'browse-file', '') end, attachmentSyntax)
+        function(ui, path) attach(ui, 'attach', path) end, function(ui) attach(ui, 'browse-file', '') end, input.attachmentIssue)
     text(body, 'policy', 'desk-help', '파일을 복사하지 않아요. 메시지를 보낼 때 OMP가 이 경로를 참조해요.')
     if not available() then
         text(body, 'busy', 'desk-callout', if data.choosing then '파일 선택기가 열려 있어요.' else '현재 대화에서는 파일을 첨부할 수 없어요.', 'status')

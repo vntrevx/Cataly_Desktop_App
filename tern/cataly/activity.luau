@@ -21,8 +21,7 @@ local function clear()
 end
 
 local function project(path)
-    if type(path) == "string" and #path <= 4096 and path:sub(1, 1) == "/" and not path:find("%c")
-        and not path:find("\194[\128-\159]") and not path:find("\239\191\189", 1, true) then return path end
+    if type(path) == "string" and #path <= 4096 then return scope.root(path) end
 end
 
 local function agentRoot(pane, info)
@@ -193,7 +192,6 @@ local function refreshAgents(cx, result, entries, visible, paneToPrioritize)
                     task.cached, task.partial, task.stale, task.eventsOnly = true, true, stale or nil, nil
                     task.turn, task.proof = nil, nil
                 end
-                task.project = root.project
                 result.nodes[#result.nodes + 1] = task
             end
         end
@@ -269,9 +267,8 @@ local function snapshot(cx, paneToPrioritize)
     for _, node in ipairs(result.nodes) do
         if node.partial then result.truncated = true; break end
     end
-    -- The same session-scoped agent blocks, by pane, for the window's own use;
-    -- the window removes them before publishing the model.
-    result.blocks = agents
+    -- Keep raw blocks on the handler-local view, never on the UI model.
+    here.blocks = agents
     return result, here
 end
 

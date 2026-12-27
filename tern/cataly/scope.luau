@@ -43,6 +43,13 @@ local function focused(cx)
     return p
 end
 
+-- Keep the exact path Tern reported for identity comparisons. Typed
+-- project paths have additional UTF-8 and length checks before opening.
+local function root(path)
+    if type(path) == "string" and path:sub(1, 1) == "/" and not path:find("%c")
+        and not path:find("\194[\128-\159]") and not path:find("\239\191\189", 1, true) then return path end
+end
+
 -- One read of the current session for one board refresh. Always `session`
 -- and `localHost`; while local also `current` and `host` (as `current`
 -- returns them), `panes` (this computer's panes in the session's tabs or
@@ -70,11 +77,7 @@ local function view(cx)
                 tabbed[p.pane] = true
                 if p.focused then
                     v.focused = p.pane
-                    local cwd = p.cwd
-                    if type(cwd) == "string" and cwd:sub(1, 1) == "/" and not cwd:find("%c")
-                        and not cwd:find("\194[\128-\159]") and not cwd:find("\239\191\189", 1, true) then
-                        v.root = cwd
-                    end
+                    v.root = root(p.cwd)
                 end
             end
         end
@@ -117,5 +120,5 @@ end
 
 return {
     current = current, session = session, hosts = hosts, inTab = inTab, focused = focused, view = view,
-    member = member, agent = agent, prefix = prefix,
+    member = member, agent = agent, root = root, prefix = prefix,
 }

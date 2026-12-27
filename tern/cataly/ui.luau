@@ -7,6 +7,7 @@ local symbols = require('symbols')
 local map = require('canvas')
 local results = require('results')
 local drafts = require('composer')
+local MAX_PROMPT = require('omp_input').maxPrompt
 -- Tern's initialization deadline includes module compilation. Load secondary
 -- views when first shown, outside the home screen's startup budget.
 local picker, panels, inspector, voice, controls, briefing
@@ -365,7 +366,7 @@ local function composer(parent, n)
                 local old = drafts.memo(key)
                 drafts.setMemo(key, ev.value)
                 follow = false
-                if (old == '') ~= (ev.value == '') or (#old <= 4096) ~= (#ev.value <= 4096) then render(ui) end
+                if (old == '') ~= (ev.value == '') or (#old <= MAX_PROMPT) ~= (#ev.value <= MAX_PROMPT) then render(ui) end
             end,
         },
     })
@@ -374,7 +375,7 @@ local function composer(parent, n)
     button(form, 'chat', 'icon submit', action, 'chat', function(ui) openChat(ui, 'select', n) end)
     local hint = el(dock, 'hint', 'div', {class = 'row memo-hint'})
     label(hint, 'target', 'small ellipsis', if n == owner then n.title else n.name .. '  ·  담당 ' .. owner.name)
-    local how = if #draft > 4096 then '4 KiB 이내로 줄여 주세요.'
+    local how = if #draft > MAX_PROMPT then '4 KiB 이내로 줄여 주세요.'
         elseif draft == '' then '대화에서 이어 쓰기' else '대화에서 확인 후 전송'
     label(hint, 'how', 'small', how)
 end

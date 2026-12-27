@@ -169,12 +169,12 @@ local changedFolder = '세션이나 작업 폴더가 바뀌어 파일 검토를 
 -- One session read per refresh: the projects and the sheet reuse the view
 -- the board was built from, within this handler only.
 local function snapshot(cx)
-    local fresh, blocks, here = projection.collect(cx, chat.pane(), board)
-    roots = projection.roots(fresh)
+    local fresh, here, byPane = projection.collect(cx, chat.pane(), board)
+    roots = byPane
     fresh.shortcut, fresh.sendShortcut = shortcut, sendShortcut
     projects.update(cx, fresh, here)
-    chat.update(cx, fresh, blocks, voice.model() ~= nil)
-    desktop.observeBlocks(fresh, blocks)
+    chat.update(cx, fresh, here, voice.model() ~= nil)
+    desktop.observeBlocks(fresh, here and here.blocks)
     if reader and (not fresh.localHost or fresh.session ~= readingSession or fresh.root ~= readingRoot) then
         disconnect()
         fresh.notice = changedFolder
@@ -368,11 +368,15 @@ local function handle(ev, cx)
         dirty = ev.value == '1'
         return
     end
+    local hadNotice = board.notice ~= nil
     board.notice = nil
     if ev.ev == 'brief-start' or ev.ev == 'brief-stop' then
         local brief = board.brief
         if not brief or brief.token ~= ev.key then return end
-        if ev.ev == 'brief-stop' then publish(ev)
+        if ev.ev == 'brief-stop' then
+            -- Leaving home also sends a stop in case start was still in flight.
+            if brief.phase == 'speaking' then publish(ev)
+            elseif hadNotice then publish() end
         elseif not brief.speaking and not board.reviewing and not next(paused) then refresh(cx, ev) end
         return
     end
@@ -462,6 +466,26 @@ if tern.getenv('CATALY_DESKTOP') == '1' then
             :scope.csd .csd-ctl { top: 19px !important; right: 12px !important; left: auto !important; }
             :scope.csd .halo .bar { padding-right: 106px !important; }
             :scope:is(.csd-tl, .tl-sys) .halo .brand { padding-top: 10px; }
+            /* Skip compositing behind the opaque workspace without reflowing
+               panes. Native web views and plugin surfaces need their own visibility. */
+            :scope #tabbar .tb-tabs,
+            :scope #sidebar .tn-vt,
+            :scope #panel > .tn-stage > .tn-pane:not(.off):has(> .tn-body > .tv):not(:has(.sf-web, .kit-web-page, .plugin-mount)) {
+                opacity: 0;
+            }
+            /* Transparency alone doesn't stop these loops. Unmounting restores
+               Tern's own motion policy, including reduced motion. */
+            :scope #tabbar .tt.working .nm,
+            :scope #sidebar .tn-vt .nav-row.working .lbl,
+            :scope :is(#tabbar, #sidebar) .tn-face[data-st="working"]:not([data-still]),
+            :scope :is(#tabbar, #sidebar) .tn-dk-c[data-st="working"]:not([data-still])::before,
+            :scope :is(#tabbar, #sidebar) .tn-dk-c[data-st="working"]:not([data-still])::after,
+            :scope #panel :is(.sf-editor, .sf-input).focused .sf-caret,
+            :scope #panel .sf-md .md.streaming > :is(p, h1, h2, h3, h4):last-child::after,
+            :scope #panel .sf-md .md.streaming > :is(ul, ol):last-child > li:last-child > .li-t::after,
+            :scope #panel .sf-shell.sv-stream .sf-shell-visual > .sf-shell-row:last-child .sf-shell-t::after {
+                animation-play-state: paused !important;
+            }
             @media (max-width: 820px) {
                 :scope:is(.csd-tl, .tl-sys) .halo .bar { padding-left: 92px !important; }
             }

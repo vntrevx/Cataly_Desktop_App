@@ -42,11 +42,7 @@ end
 -- An absolute folder path the board can show as its root: plain UTF-8
 -- without control characters or replacement marks, no trailing slash.
 local function normalize(path)
-    if type(path) ~= "string" or #path == 0 or #path > MAX_PATH or string.sub(path, 1, 1) ~= "/"
-        or utf8.len(path) == nil or string.find(path, "%c") or string.find(path, "\194[\128-\159]")
-        or string.find(path, "\239\191\189", 1, true) then
-        return nil
-    end
+    if type(path) ~= "string" or #path > MAX_PATH or not scope.root(path) or not utf8.len(path) then return nil end
     return (string.gsub(path, "(.)/+$", "%1"))
 end
 
@@ -246,20 +242,18 @@ local function update(cx, board, here)
         P.session, P.recent, P.error = board.session, {}, nil
     end
     if P.job and P.job.kind == "open" then settle(cx, here) end
-    local items, seen = {}, {}
-    local function add(path)
-        if path and not seen[path] and #items < MAX_RECENT then
-            seen[path] = true
-            items[#items + 1] = path
+    -- Recent activations are already normalized, unique and bounded.
+    local items = table.clone(P.recent)
+    local function add(cwd)
+        local path = normalize(cwd)
+        if path and not table.find(items, path) then items[#items + 1] = path end
+    end
+    if #items < MAX_RECENT then
+        add(here.root)
+        for _, p in here.panes do
+            if #items == MAX_RECENT then break end
+            if p.pane ~= here.focused and here.tabbed[p.pane] then add(p.cwd) end
         end
-    end
-    for _, path in P.recent do add(path) end
-    local panes, tabbed = here.panes, here.tabbed
-    for _, p in panes do
-        if p.pane == here.focused then add(normalize(p.cwd)) end
-    end
-    for _, p in panes do
-        if tabbed[p.pane] then add(normalize(p.cwd)) end
     end
     board.projects = view(items)
 end

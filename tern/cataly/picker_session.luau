@@ -488,7 +488,9 @@ local function update(cx, here)
         if not inScope(cx, here, target) then return reservation.stop() end
         -- No editor reads or locks while OMP runs, stops, waits for input
         -- or drains a follow-up. A listed idle alone is never permission.
-        local agent = scope.agent(cx, target.pane)
+        -- Reuse this refresh's scoped observation only to defer a busy
+        -- target. openBase still re-reads the binding and dock before acting.
+        local agent = here and here.blocks and here.blocks[target.pane] or scope.agent(cx, target.pane)
         if agent and (agent.state == "working" or agent.state == "waiting_input") then return end
         local info, _, waiting = chat.openBase(cx, target)
         if waiting or not reservation.ready(info) then return end

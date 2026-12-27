@@ -149,11 +149,13 @@ local function sample(cx, action)
         end
     end
     if call and v.phase ~= 'unknown' then arm(240, sample) end
-    if before ~= v.phase or status ~= v.status or level ~= v.level or transcript ~= v.text
-        or muted ~= v.muted or canMute ~= v.canMute or model ~= v.model then changed(v) end
+    -- A gesture's caller publishes the complete sheet. Only timer samples
+    -- need to send a separate meter update.
+    if not action and (before ~= v.phase or status ~= v.status or level ~= v.level or transcript ~= v.text
+        or muted ~= v.muted or canMute ~= v.canMute or model ~= v.model) then changed(v) end
 end
 
-local function boot(cx)
+local function boot(cx, gesture)
     local v = sheet.view
     if not valid(cx) then fail(CHANGED)
     elseif tern.now() >= sheet.deadline then fail('OMP 입력창이 준비되지 않아 Live를 시작하지 않았어요.')
@@ -179,7 +181,7 @@ local function boot(cx)
             else fail(UNKNOWN) end
         end
     end
-    changed(v)
+    if not gesture then changed(v) end
 end
 
 local function dismiss(cx)
@@ -237,7 +239,7 @@ local function handle(cx, board, ev)
             end
         elseif action == 'live' and v.phase == 'choose' and not v.dictationOnly then
             v.phase, v.mode, sheet.deadline = 'preparing', 'live', tern.now() + 30000
-            boot(cx)
+            boot(cx, true)
         end
     end
     return true

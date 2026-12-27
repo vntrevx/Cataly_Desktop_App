@@ -151,6 +151,28 @@ def check_desktop(scratch, ctl, expect, panes, deliveries):
     draft_a = '가 프로젝트의 초안'
     expect(editor, value=draft_a)
     click('.attach-open')
+    # Typed references are bounded in bytes, not characters. An invalid
+    # entry must stay editable and cannot dismiss the sheet or add a chip.
+    limit = '/' + '가' * 1363
+    for invalid, issue in [
+        ('relative', '/로 시작'),
+        ('/bad"name', '따옴표'),
+        ('/bad\\name', '역슬래시'),
+        ('/bad\u0085name', '제어 문자'),
+        (limit + 'x', '경로가 너무 길어요'),
+    ]:
+        enter('.attach-path', invalid)
+        expect('.attach-apply[disabled]')
+        expect('.desk-callout.desk-error', issue)
+        expect('.attach-chip', absent=True)
+    enter('.attach-path', limit)
+    expect('.attach-apply:not([disabled])')
+    expect('.desk-callout.desk-error', absent=True)
+    ctl('key Meta+a')
+    ctl('key Backspace')
+    expect('.attach-path', value='')
+    expect('.attach-apply[disabled]')
+    expect('.desk-callout.desk-error', absent=True)
     enter('.attach-path', file_a)
     click('.attach-apply')
     expect(dialog, absent=True)
@@ -185,6 +207,8 @@ def check_desktop(scratch, ctl, expect, panes, deliveries):
 
     suffix_bytes = len(payload[len(draft_a):].encode())
     long_draft = 'x' * (4096 - suffix_bytes + 1)
+    enter(editor, long_draft[:-1])
+    expect('.chat-form .send:not([disabled])')
     enter(editor, long_draft)
     expect('.chat-form .send[disabled]')
     expect('.send-hint', '4 KiB')

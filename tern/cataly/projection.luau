@@ -42,9 +42,7 @@ local function collect(cx, priority, board)
     if not ok then
         return { nodes = {}, name = 'Tern', error = '작업 정보를 읽지 못했어요. 새로고침해 주세요.' }
     end
-    local blocks = data.blocks
-    data.blocks = nil
-    local old, keys, owners, rank = {}, {}, {}, -1
+    local old, keys, owners, roots, rank = {}, {}, {}, {}, -1
     data.serial = if board then board.serial or 0 else 0
     if board and board.session == data.session then
         for _, node in board.nodes do old[node.id] = node end
@@ -53,6 +51,8 @@ local function collect(cx, priority, board)
     for _, node in data.nodes do
         local prev = old[node.id]
         if node.kind == 'agent' then owners[node.pane] = node end
+        -- One private path per pane also covers all its child tasks.
+        if node.project then roots[node.pane], node.project = node.project, nil end
         local owner = owners[node.pane]
         node.source = owner and owner.surface
         if prev and prev.pane == node.pane and prev.kind == node.kind and prev.source == node.source then
@@ -73,18 +73,8 @@ local function collect(cx, priority, board)
         if score > rank then rank, data.focus = score, node.key end
     end
     data.checked = os.date('%H:%M:%S')
-    return data, blocks, here
+    here.owners = owners
+    return data, here, roots
 end
 
--- Paths group the local briefing by project. They are not part of a card.
-local function roots(data)
-    local byPane = {}
-    for _, node in data.nodes do
-        if node.project then
-            byPane[node.pane], node.project = node.project, nil
-        end
-    end
-    return byPane
-end
-
-return {collect = collect, roots = roots}
+return {collect = collect}

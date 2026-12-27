@@ -1,5 +1,23 @@
--- Shared by the window and replica. OMP uses JavaScript's word boundaries
--- for commands and file mentions, not just ASCII space.
+-- Shared by the window and replica. Both limits count bytes.
+local maxPath = 4090
+local c1 = '\194[\128-\159]'
+
+-- Prompts allow tab and LF; quoted file references allow neither.
+local function hasControl(text)
+    return text:find('[%z\1-\8\11-\31\127]') ~= nil or text:find(c1) ~= nil
+end
+
+local function attachmentIssue(value): string?
+    if type(value) ~= 'string' or value:sub(1, 1) ~= '/' then return '/로 시작하는 전체 경로를 입력하세요.' end
+    if #value > maxPath then return '경로가 너무 길어요.' end
+    if not utf8.len(value) or value:find('[%c"\\]') or value:find(c1) then
+        return '따옴표, 역슬래시, 제어 문자를 포함한 경로는 사용할 수 없어요.'
+    end
+    return nil
+end
+
+-- OMP uses JavaScript's word boundaries for commands and file mentions,
+-- not just ASCII space.
 local function whitespace(cp)
     return cp == 0x20 or (cp >= 0x09 and cp <= 0x0D) or cp == 0xA0 or cp == 0x1680
         or (cp >= 0x2000 and cp <= 0x200A) or cp == 0x2028 or cp == 0x2029 or cp == 0x202F
@@ -57,4 +75,7 @@ local function instruction(text)
         and not bare[body:lower()]
 end
 
-return {possibleReference = possibleReference, liveCommand = liveCommand, trim = trim, instruction = instruction}
+return {
+    maxPrompt = 4096, hasControl = hasControl, maxPath = maxPath, attachmentIssue = attachmentIssue,
+    possibleReference = possibleReference, liveCommand = liveCommand, trim = trim, instruction = instruction,
+}

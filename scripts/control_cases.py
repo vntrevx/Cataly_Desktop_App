@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import shutil
+import time
 from typing import Final
 
 from control_session import EDITOR, RECORD, ControlSession, effects, emit, isolate_speech
@@ -94,8 +95,55 @@ class ControlCases(ControlSession):
         self.expect('.live-steer:not([disabled])')
         self.expect(EDITOR, value=DRAFT)
 
+    def native_motion(self) -> None:
+        # The peer holds the first reply until explicitly advanced. Check the
+        # same working tab and both carets, not unrelated motion in Cataly.
+        targets = (
+            '#tabbar .tt.on.working .nm',
+            '#tabbar .tt.on.working .tn-face[data-st="working"]',
+            '#panel .sf-editor.focused .sf-caret',
+            '#panel .sf-md .md.streaming > p:last-child',
+        )
+        query = 'dump ' + ', '.join(targets)
+
+        def expect_motion(*, playing: bool) -> None:
+            deadline = time.monotonic() + 6
+            while True:
+                # dump and stats share element paths. The streaming caret is
+                # the generated ::after child of the reply's final paragraph.
+                paths = [node['path'] for node in self.ctl(query)['elements']]
+                running = self.ctl('stats')['animating']['elements']
+                if len(paths) == len(targets) and all(
+                    any(item == path or item.startswith(path + '>') for item in running) == playing
+                    for path in paths
+                ):
+                    return
+                if time.monotonic() >= deadline:
+                    raise AssertionError(f'Expected native motion playing={playing}: {paths=}, {running=}')
+                time.sleep(.05)
+
+        self.expect(EDITOR, value='')
+        self.ctl('reduce-motion off')
+        try:
+            expect_motion(playing=False)
+            self.ctl('plugins run plugin.cataly.show')
+            self.expect('.navigation', absent=True)
+            # Dismissal can restore focus to the original shell tab.
+            if not self.ctl('tree #tabbar .tt.on.working')['nodes']:
+                self.ctl('tab next')
+            expect_motion(playing=True)
+            self.ctl('plugins run plugin.cataly.show')
+            self.click('.navigation button[title="대화"]')
+            self.expect(RECORD, (FIRST, '기록 확인'))
+            self.expect('.chat-form .stop')
+            self.expect(EDITOR, value='')
+            expect_motion(playing=False)
+        finally:
+            self.ctl('reduce-motion on')
+
     def delivery(self) -> None:
         self.start(FIRST)
+        self.native_motion()
         self.enter(EDITOR, FIRST)
         self.ctl('key Control+Enter')
         self.expect(EDITOR, value=FIRST)
@@ -275,6 +323,7 @@ class ControlCases(ControlSession):
         effects(second, ('send', OTHER), ('send', LOST))
         if (self.project.parent / 'speech-attempt').exists():
             raise AssertionError('Idle briefing attempted to start audio')
-        print('PASS: busy steering and passive dictation, queued vs new echo, follow-up preview, original editor restoration, '
+        print('PASS: native motion pause and restoration, busy steering and passive dictation, '
+              'queued vs new echo, follow-up preview, original editor restoration, '
               'idle-only model and effort, cancel, project switch, read-only loss recovery, '
               'typed input waits, current-turn verification and silent cross-project briefing')

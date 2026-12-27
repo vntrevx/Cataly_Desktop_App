@@ -2,7 +2,6 @@
 -- the window; a work-page memo has separate provenance until its owner opens.
 local drafts, memos = {}, {}
 local dirtyParts = 0
-local LIMIT = 4096
 
 local input = require('omp_input')
 
@@ -20,7 +19,7 @@ local function setText(d, text)
         if d.text == '' then dirtyParts += 1
         elseif text == '' then dirtyParts -= 1 end
         d.text, d.edit = text, d.edit + 1
-        d.mayReference = #text <= LIMIT and input.possibleReference(text)
+        d.mayReference = #text <= input.maxPrompt and input.possibleReference(text)
     end
 end
 
@@ -30,10 +29,10 @@ local function append(key, text)
 end
 
 local function problem(d, text)
-    if #text + d.fileBytes + (if #d.files > 0 and text ~= '' then 1 else 0) > LIMIT then
+    if #text + d.fileBytes + (if #d.files > 0 and text ~= '' then 1 else 0) > input.maxPrompt then
         return '첨부 경로를 포함해 4 KiB 이내로 줄여 주세요.'
     end
-    if text:find('[%z\1-\8\11-\31\127]') or text:find('\194[\128-\159]') then
+    if input.hasControl(text) then
         return '제어 문자를 제거해 주세요.'
     end
     if #d.files == 0 and not text:find('%S') then return '' end
@@ -42,8 +41,7 @@ end
 local function attachment(d, receipt)
     if receipt.issue then d.issue = receipt.issue; return end
     local path = receipt.path
-    if not path or path:sub(1, 1) ~= '/' or #path > 4090 or not utf8.len(path)
-        or path:find('["\\%c]') or path:find('\194[\128-\159]') then
+    if input.attachmentIssue(path) then
         d.issue = '이 경로는 메시지에 첨부할 수 없어요.'
         return
     end
