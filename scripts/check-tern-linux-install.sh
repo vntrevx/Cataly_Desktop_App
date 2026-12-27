@@ -77,10 +77,13 @@ make_bundle() (
     done
     if [ "$kind" != legacy ]; then
         live=
-        if [ "$kind" = current ] || [ "$kind" = single ]; then
+        if [ "$kind" = files ] || [ "$kind" = single ]; then
             live='inspector.luau inspector.css scope.luau'
             host=cataly-files
-            if [ "$kind" = single ]; then live="$live chooser.luau"; host=; fi
+            if [ "$kind" = single ]; then
+                live="$live chooser.luau"
+                host=
+            fi
         fi
         for name in activity.luau canvas.luau chat.luau composer.luau desktop.luau \
             files.luau panels.luau picker.luau picker_session.luau picker_ui.luau \
@@ -97,6 +100,30 @@ make_bundle() (
 exit 97
 EOF
         chmod "$mode" -- "$bundle/$path"
+    done
+)
+
+add_voice() (
+    workspace=$1/workspace
+    shift
+    for module in voice.luau voice_ui.luau dictation.luau omp_input.luau; do
+        printf 'Fixture: %s\n' "$module" > "$workspace/$module"
+    done
+    for preset in "$@"; do
+        printf '{}\n' > "$workspace/$preset"
+        chmod 444 "$workspace/$preset"
+    done
+)
+
+require_modules() (
+    bundle=$1
+    shift
+    for module in "$@"; do
+        mv -- "$bundle/workspace/$module" "$HOME/withheld"
+        if seal_bundle "$bundle"; then fail "Sealing accepted a bundle without $module."; fi
+        [ ! -e "$bundle/${proof##*/}" ] && [ ! -L "$bundle/${proof##*/}" ] ||
+            fail 'Sealing an incomplete bundle left a manifest behind.'
+        mv -- "$HOME/withheld" "$bundle/workspace/$module"
     done
 )
 
@@ -141,7 +168,8 @@ dev_profile=$config/cataly-desktop
 sources=$HOME/sources
 reference=$sources/legacy
 mismatch=$sources/legacy-mismatch
-update=$sources/current
+update=$sources/files
+stock=$sources/current
 mixed=$sources/mixed
 saved_wrapper=$HOME/saved-wrapper
 
@@ -164,31 +192,51 @@ printf 'Different legacy payload with the same version\n' > "$mismatch/workspace
 previous=$sources/previous
 make_bundle "$previous" 0.2.0 previous
 seal_bundle "$previous"
-make_bundle "$update" 0.3.0 current
+make_bundle "$update" 0.3.0 files
 cp -p -- "$previous/workspace/bin/cataly-host" "$update/workspace/bin/"
 if seal_bundle "$update"; then fail 'Sealing accepted two different host executables.'; fi
 rm -- "$update/workspace/bin/cataly-host"
-for module in results.luau inspector.luau inspector.css scope.luau bin/cataly-files; do
-    mv -- "$update/workspace/$module" "$HOME/withheld"
-    if seal_bundle "$update"; then fail "Sealing accepted a bundle without $module."; fi
-    [ ! -e "$update/${proof##*/}" ] && [ ! -L "$update/${proof##*/}" ] ||
-        fail 'Sealing an incomplete bundle left a manifest behind.'
-    mv -- "$HOME/withheld" "$update/workspace/$module"
-done
+require_modules "$update" results.luau inspector.luau inspector.css scope.luau bin/cataly-files
 seal_bundle "$update"
+chooser=$sources/chooser
+make_bundle "$chooser" 0.3.1 single
+seal_bundle "$chooser"
 single=$sources/single
 make_bundle "$single" 0.3.1 single
+add_voice "$single" dictation-ko.json
 for name in cataly-files cataly-host; do
     cp -p -- "$update/workspace/bin/cataly-files" "$single/workspace/bin/$name"
     if seal_bundle "$single"; then fail "Sealing accepted obsolete $name."; fi
     rm -- "$single/workspace/bin/$name"
 done
-for module in bin/cataly-tern chooser.luau; do
-    mv -- "$single/workspace/$module" "$HOME/withheld"
-    if seal_bundle "$single"; then fail "Sealing accepted a bundle without $module."; fi
-    mv -- "$HOME/withheld" "$single/workspace/$module"
-done
+require_modules "$single" bin/cataly-tern chooser.luau voice.luau voice_ui.luau dictation.luau dictation-ko.json omp_input.luau
+stream=$sources/stream
+make_bundle "$stream" 0.3.2 single
+add_voice "$stream" dictation-ko.json dictation-ko-stream.json
+cp -p -- "$stream/workspace/dictation-ko-stream.json" "$single/workspace/"
+if seal_bundle "$single"; then fail 'Sealing accepted two presets in 0.3.1.'; fi
+rm -f -- "$single/workspace/dictation-ko-stream.json"
 seal_bundle "$single"
+require_modules "$stream" dictation-ko.json dictation-ko-stream.json
+for preset in "$stream/workspace/"*.json; do
+    chmod 644 "$preset"
+    if seal_bundle "$stream"; then fail "Sealing accepted a writable $preset."; fi
+    chmod 444 "$preset"
+done
+seal_bundle "$stream"
+make_bundle "$stock" 0.3.3 single
+if seal_bundle "$stock"; then fail 'Sealing accepted 0.3.3 without voice support.'; fi
+add_voice "$stock"
+require_modules "$stock" chooser.luau voice.luau voice_ui.luau dictation.luau omp_input.luau
+for preset in "$stream/workspace/"*.json; do
+    cp -p -- "$preset" "$stock/workspace/"
+    if seal_bundle "$stock"; then fail "Sealing accepted ${preset##*/} in 0.3.3."; fi
+    rm -f -- "$stock/workspace/${preset##*/}"
+done
+cp -p -- "$stream/workspace/"*.json "$stock/workspace/"
+if seal_bundle "$stock"; then fail 'Sealing accepted both legacy presets in 0.3.3.'; fi
+rm -f -- "$stock/workspace/"*.json
+seal_bundle "$stock"
 cp -pR -- "$update" "$mixed"
 cp -- "$reference/workspace/ui.luau" "$mixed/workspace/ui.luau"
 printf 'Fake saved session\n' > "$profile/sessions/kept"
@@ -228,9 +276,17 @@ expect_output 'Cataly 0.2.0' installer --version
 expect_output 'Updated Cataly to 0.3.0.' installer --update "$update"
 expect_output 'Cataly 0.3.0' installer --version
 diff -r --exclude="${receipt##*/}" -- "$update" "$app"
+expect_output 'Updated Cataly to 0.3.1.' installer --update "$chooser"
+diff -r --exclude="${receipt##*/}" -- "$chooser" "$app"
 expect_output 'Updated Cataly to 0.3.1.' installer --update "$single"
 expect_output 'Cataly 0.3.1' installer --version
 diff -r --exclude="${receipt##*/}" -- "$single" "$app"
+expect_output 'Updated Cataly to 0.3.2.' installer --update "$stream"
+expect_output 'Cataly 0.3.2' installer --version
+diff -r --exclude="${receipt##*/}" -- "$stream" "$app"
+expect_output 'Updated Cataly to 0.3.3.' installer --update "$stock"
+expect_output 'Cataly 0.3.3' installer --version
+diff -r --exclude="${receipt##*/}" -- "$stock" "$app"
 check_launchers
 check_kept
 
@@ -245,7 +301,7 @@ rm -- "$wrapper"
 mv -- "$saved_wrapper" "$wrapper"
 cp -- "$reference/workspace/window.luau" "$app/workspace/window.luau"
 reject_unchanged 'Installed bundle files differ' --uninstall
-cp -- "$single/workspace/window.luau" "$app/workspace/window.luau"
+cp -- "$stock/workspace/window.luau" "$app/workspace/window.luau"
 
 expect_output 'Removed Cataly desktop. Profiles, sessions and CLI were kept.' installer --uninstall
 for path in "$app" "$wrapper" "$menu" "$shortcut"; do

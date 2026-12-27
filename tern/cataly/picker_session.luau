@@ -161,22 +161,9 @@ local function waitBoot()
 end
 
 -- Binds (or starts) the chat's agent, waits until it idles at an empty
--- sendable composer with nothing over it (`chat.base`), then sends the one
--- open event.
+-- sendable composer with nothing over it, then sends the one open event.
 local function boot(cx)
-    local info, err, waiting = chat.base(cx)
-    if not info and not err and not waiting then
-        local status
-        if P.launched then
-            status, err = chat.adopt(cx)
-        else
-            P.launched = true
-            status, err = chat.prepare(cx, P.session)
-        end
-        if not status then return fail(err) end
-        if status == "wait" then return waitBoot() end
-        info, err, waiting = chat.base(cx)
-    end
+    local info, err, waiting = chat.openBase(cx, P)
     if not info then
         if waiting then return waitBoot() end
         return fail(err)

@@ -4,23 +4,7 @@ local drafts, memos = {}, {}
 local dirtyParts = 0
 local LIMIT = 4096
 
--- OMP sees UTF-8 text; recognize word boundaries beyond ASCII spaces, too.
--- A possible reference starts at a word boundary, unlike the @ in an email.
-local function whitespace(cp)
-    return cp == 0x20 or (cp >= 0x09 and cp <= 0x0D) or cp == 0xA0 or cp == 0x1680
-        or (cp >= 0x2000 and cp <= 0x200A) or cp == 0x2028 or cp == 0x2029 or cp == 0x202F
-        or cp == 0x205F or cp == 0x3000 or cp == 0xFEFF
-end
-
-local function possibleReference(text)
-    local at = 0
-    while true do
-        at = text:find('@', at + 1, true)
-        if not at or at == #text then return false end
-        if (at == 1 or whitespace(utf8.codepoint(text, utf8.offset(text, 0, at - 1))))
-            and not whitespace(utf8.codepoint(text, at + 1)) then return true end
-    end
-end
+local input = require('omp_input')
 
 local function draft(key, create)
     local d = drafts[key]
@@ -36,7 +20,7 @@ local function setText(d, text)
         if d.text == '' then dirtyParts += 1
         elseif text == '' then dirtyParts -= 1 end
         d.text, d.edit = text, d.edit + 1
-        d.mayReference = #text <= LIMIT and possibleReference(text)
+        d.mayReference = #text <= LIMIT and input.possibleReference(text)
     end
 end
 

@@ -35,7 +35,8 @@ cataly_bundle_paths() (
             .|./lib|./sdk|./workspace|./workspace/bin) [ -d "$file" ] || exit 1 ;;
             ./cataly|./lib/tern|./lib/LICENSE|./lib/THIRD-PARTY-NOTICES.txt|./lib/TERN-SDK-LICENSE|\
             ./lib/sources.lock|./lib/settings.json|./lib/icon.png|./sdk/tern.d.luau|\
-            ./workspace/plugin.toml|./workspace/bin/cataly-tern|./workspace/bin/cataly-host|./workspace/bin/cataly-files)
+            ./workspace/plugin.toml|./workspace/dictation-ko.json|./workspace/dictation-ko-stream.json|\
+            ./workspace/bin/cataly-tern|./workspace/bin/cataly-host|./workspace/bin/cataly-files)
                 [ -f "$file" ] || exit 1 ;;
             ./workspace/*/*) exit 1 ;;
             ./workspace/*.luau|./workspace/*.css) [ -f "$file" ] || exit 1 ;;
@@ -68,6 +69,23 @@ cataly_bundle_inventory() (
     for file in cataly lib/tern workspace/bin/cataly-tern ${companion:+workspace/bin/$companion}; do
         [ -f "$file" ] && [ -s "$file" ] && [ -x "$file" ] || exit 1
     done
+    voice='voice.luau voice_ui.luau dictation.luau omp_input.luau'
+    case $version in
+        0.2.0|0.2.0[-+]*|0.3.0|0.3.0[-+]*|0.3.1|0.3.1[-+]*)
+            # Early bundles had either no voice sheet or the complete one-preset set.
+            [ ! -e workspace/dictation-ko-stream.json ] || exit 1
+            legacy_voice="$voice dictation-ko.json"
+            voice=
+            for file in $legacy_voice; do
+                if [ -f "workspace/$file" ]; then voice=$legacy_voice; break; fi
+            done ;;
+        0.3.2|0.3.2[-+]*) voice="$voice dictation-ko.json dictation-ko-stream.json" ;;
+        *)
+            [ ! -e workspace/dictation-ko.json ] && [ ! -e workspace/dictation-ko-stream.json ] || exit 1 ;;
+    esac
+    for preset in workspace/dictation-ko*.json; do
+        [ ! -e "$preset" ] || [ "$(stat -c %a "$preset")" = 444 ] || exit 1
+    done
     # Release modules include both UI manifest assets and window-side imports.
     # Keep the historical 0.1.0 payload adoptable without the newer files.
     case $version in
@@ -80,7 +98,7 @@ cataly_bundle_inventory() (
             esac
             for file in activity.luau canvas.luau chat.luau composer.luau desktop.luau \
                 files.luau panels.luau picker.luau picker_session.luau picker_ui.luau \
-                projects.luau results.luau symbols.luau halo.css panels.css picker.css results.css $live; do
+                projects.luau results.luau symbols.luau halo.css panels.css picker.css results.css $live $voice; do
                 if [ ! -f "workspace/$file" ] || [ ! -s "workspace/$file" ]; then
                     printf 'Missing or empty Cataly release file: workspace/%s\n' "$file" >&2
                     exit 1

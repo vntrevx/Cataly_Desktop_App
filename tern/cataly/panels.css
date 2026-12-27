@@ -235,6 +235,29 @@
     font: inherit;
     line-height: 1.6;
 }
+.halo .voice-option { gap: 8px; }
+.halo .voice-option-title, .halo .voice-status { font-size: 17px; font-weight: 650; letter-spacing: -.025em; }
+.halo .voice-option .desk-actions { margin-top: 3px; }
+.halo .voice-dictate { background: var(--fill-2); }
+.halo .voice-live { background: var(--signal-haze); color: var(--signal); }
+.halo .voice-orbit, .halo .voice-orb { display: grid; place-items: center; flex: none; }
+.halo .voice-orbit { height: 118px; }
+.halo .voice-orb {
+    width: 76px;
+    height: 76px;
+    border-radius: 50%;
+    color: var(--signal);
+    background: radial-gradient(circle at 35% 28%, var(--tile), var(--signal-haze) 34%, var(--pulse) 95%);
+    box-shadow: 0 0 0 7px var(--signal-haze), 0 5px 20px var(--signal-haze);
+    transition: transform .12s ease-out;
+}
+.halo .voice-orb .halo-ring { width: 37px; height: 37px; }
+.halo .voice-orb.level-1 { transform: scale(1.06); }
+.halo .voice-orb.level-2 { transform: scale(1.14); }
+.halo .voice-orb.level-3 { transform: scale(1.22); }
+.halo .voice-orb.level-4 { transform: scale(1.3); }
+.halo .voice-orb.muted { background: var(--fill-2); box-shadow: none; }
+.halo .voice-status, .halo .voice-status ~ .desk-help { text-align: center; }
 @keyframes desk-in { from { opacity: 0; transform: translateY(5px); } to { opacity: 1; transform: translateY(0); } }
 @media (max-width: 520px) {
     .halo .desk-layer { --desk-pad: 16px; }
@@ -249,5 +272,6 @@
 }
 @media (prefers-reduced-motion: reduce) {
     .halo .desk-dialog { animation: none; }
+    .halo .voice-orb, .halo .voice-orb[class] { transition: none; transform: none; }
     .halo .desk-layer button { transition: none; transform: none; }
 }

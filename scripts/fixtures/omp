@@ -113,6 +113,67 @@ def task_event(ident, tool, target, state):
     ])
 
 
+def voice_event(name):
+    with Path('.voice-events').open('a', encoding='ascii') as events:
+        print(name, file=events)
+
+
+def voice_case():
+    path = Path('.voice-case')
+    return path.read_text().strip() if path.exists() else ''
+
+
+def dictation():
+    voice_event('rpc')
+    if not {'--no-session', '--no-tools'} <= set(sys.argv) or os.isatty(0):
+        raise SystemExit('offline fixture: dictation must use private RPC pipes')
+
+    def emit(kind, **fields):
+        print(json.dumps(dict(type=kind, **fields)), flush=True)
+
+    mode = voice_case()
+    if any(arg.partition('=')[0] == '--config' for arg in sys.argv):
+        raise SystemExit('offline fixture: dictation must use installed settings')
+    if mode == 'no-model':
+        raise SystemExit('No default model selected. private diagnostic')
+    emit('ready', protocolVersion=1)
+    capture = None
+    for line in sys.stdin:
+        m = json.loads(line)
+        verb = m['type']
+        voice_event(verb)
+        if verb == 'dictation_start' and capture is None:
+            if m.keys() != {'type', 'id', 'captureId'} or not m['captureId']:
+                raise SystemExit('offline fixture: unexpected dictation_start fields')
+            capture = m['captureId']
+            if mode == 'disabled':
+                emit('response', id=m['id'], command=verb, success=False, error='Speech-to-text is disabled. private diagnostic')
+                continue
+            emit('dictation_state', captureId=capture, state='starting')
+            if mode == 'pending':
+                emit('dictation_transcript', captureId=capture, text='마이크 대기')
+                continue
+            emit('dictation_state', captureId=capture, state='recording')
+            emit('response', id=m['id'], command=verb, success=True)
+            emit('dictation_transcript', captureId=capture, text='이전 미리보기')
+            emit('dictation_transcript', captureId=capture, text='발화 미리보기')
+            emit('dictation_levels', captureId=capture, level=.5)
+            emit('dictation_end', captureId='different', text='다른 대화의 음성')
+        elif verb == 'dictation_stop' and capture:
+            if m.keys() != {'type', 'id'}:
+                raise SystemExit('offline fixture: unexpected dictation_stop fields')
+            emit('dictation_state', captureId=capture, state='transcribing')
+            text = '받아쓴 문장 @검토'
+            if mode == 'error':
+                emit('dictation_end', captureId=capture, text=text, error='Microphone unavailable: private diagnostic')
+                continue
+            emit('dictation_end', captureId=capture, text=text)
+            emit('response', id=m['id'], command=verb, success=True, data={'text': text})
+            emit('dictation_end', captureId=capture, text='늦은 중복 결과')
+        else:
+            raise SystemExit('offline fixture: unexpected RPC command')
+
+
 class Fixture:
     def __init__(self, counts, revisions, revision_path):
         self.counts = counts
@@ -133,6 +194,8 @@ class Fixture:
         self.model = next(iter(MODELS))
         self.picker = self.selected_model = None
         self.agent_enabled = True
+        self.live = False
+        self.muted = False
 
     def frame(self, *ops):
         self.pending.extend(ops)
@@ -160,7 +223,19 @@ class Fixture:
         if type(credits) is int and credits > 0:
             self.credits = min(credits, 2)
         self.opened = True
-        self.open_surface()
+        if voice_case() == 'setup':
+            self.surface = 'onboarding'
+            self.bind_revisions()
+            wire(b'o', {'id': self.surface, 'mode': 'screen', 'role': 'omp.app.setup', 'title': 'omp'})
+            self.frame(add(self.surface, node('main', 'col', children=[
+                node('wizard', 'col', {'role': 'omp.setup'}, [
+                    node('splash', 'col', {'role': 'omp.setup.splash'}),
+                    node('scene', 'col', {'role': 'omp.setup.scene', 'hidden': True}),
+                ]),
+            ])))
+            status(False)
+        else:
+            self.open_surface()
 
     def open_surface(self, *messages):
         self.generation += 1
@@ -339,6 +414,42 @@ class Fixture:
         else:
             self.finish(False)
 
+    def start_live(self):
+        voice_event('live')
+        if voice_case() == 'drop' or self.live:
+            return
+        self.live, self.muted = True, False
+        if not self.revisions_bound:
+            self.bind_revisions()
+        # Tern keeps the composer mounted underneath the in-place dialog.
+        buttons = [node('call.' + act, 'button', {
+            'role': 'omp.btn', 'text': act, 'actions': {'click': act},
+        }) for act in ('mute', 'end')]
+        card = node('call', 'card', {'role': 'omp.app.live'}, [
+            node('wave', 'meter', {'role': 'omp.app.live.wave', 'value': .75}),
+            node('speech', 'text', {'role': 'omp.app.live.transcript', 'spans': [{'t': '실시간 발화'}]}),
+            node('phase', 'row', {'role': 'omp.app.live.phase'}, [
+                node('phase.label', 'text', {'spans': [{'t': 'listening'}]}),
+            ]),
+            node('call.model', 'button', {'role': 'omp.app.qbtn', 'text': 'Offline Voice', 'actions': {'click': 'model'}}),
+            node('controls', 'row', {'role': 'omp.app.live.controls'}, buttons),
+        ])
+        self.frame(add('dock', node('dialog', 'col', {'role': 'omp.dock.dialog'}, [card]), 'composer'))
+        status(True)
+
+    def control_live(self, action):
+        voice_event(action)
+        if not self.live:
+            return
+        if action == 'mute':
+            self.muted = not self.muted
+            phase = 'muted' if self.muted else 'listening'
+            self.frame(['set', 'phase.label', {'spans': [{'t': phase}]}])
+        elif action == 'end':
+            self.live = False
+            self.frame(['del', 'dialog'])
+            status(False)
+
     def receive(self, verb, value):
         if verb == b"r" and not self.opened and value.get("r") == "hello" and value.get("v") == 1:
             self.open(value)
@@ -346,12 +457,18 @@ class Fixture:
             self.finish(True)
         elif verb == b"e" and self.opened and value.get("sf") == self.surface:
             ev, target = value.get("ev"), value.get("id")
+            if self.surface == 'onboarding' and ev in ('send', 'action', 'key', 'edit'):
+                voice_event('unwanted-setup-input')
             if ev == "send" and target == EDITOR:
                 text = value.get("text")
                 if text == "/agents":
                     self.open_picker("agents")
+                elif text == "/live":
+                    self.start_live()
                 else:
                     self.send(text)
+            elif ev == "action" and target in ("call.mute", "call.end") and target == "call." + value.get("act", ""):
+                self.control_live(value["act"])
             elif ev == "action" and target == "model" and value.get("act") == "status.model":
                 self.open_picker("models")
             elif target == PICKER and self.picker:
@@ -363,6 +480,19 @@ class Fixture:
                     self.flush()
 
     def peer_event(self, event):
+        if event == b'scene' and self.surface == 'onboarding':
+            self.frame(['del', 'splash'], ['set', 'scene', {'hidden': False}])
+            return
+        if event == b'ready' and self.surface == 'onboarding':
+            wire(b'x', {'id': self.surface, 'keep': False})
+            self.open_surface()
+            return
+        if event == b"external-call":
+            self.start_live()
+            return
+        if event == b"no-phase" and self.live:
+            self.frame(["del", "phase"])
+            return
         if event == b"late-at-idle" and self.running and self.stage == "late-at-idle":
             self.finish(False)
             return
@@ -482,8 +612,6 @@ class Fixture:
 
 
 def main():
-    if not os.isatty(0) or not os.isatty(1):
-        raise SystemExit("offline fixture: a TSP PTY is required")
     scratch = Path(__file__).resolve().parent
     home = scratch / "home"
     if (not scratch.name.startswith("cataly-chat-") or Path("/tmp") not in scratch.parents
@@ -496,6 +624,10 @@ def main():
     }
     if any(os.getenv(key) != str(directory) for key, directory in environment.items()):
         raise SystemExit("offline fixture: pane home or XDG directory is not isolated")
+    if sys.argv[1:3] == ["--mode", "rpc"]:
+        return dictation()
+    if not os.isatty(0) or not os.isatty(1):
+        raise SystemExit("offline fixture: a TSP PTY is required")
     fd, path = tempfile.mkstemp(prefix=".cataly-offline-omp-", suffix=".count", dir=Path.cwd())
     with (os.fdopen(fd, "w", encoding="ascii", buffering=1) as counts,
           socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as revisions):

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""xvfb-run -a python3 scripts/check-tern-chat.py target/Cataly
+"""xvfb-run -a python3 scripts/check-tern-chat.py target/Cataly [--voice]
 
 Exercise the native workspace against a local TSP peer, never a provider.
 The installation supplies only the launcher and binaries; use the source UI.
@@ -46,7 +46,10 @@ def stage(bundle, scratch):
     (workspace / 'chat.luau').write_text(chat.replace('local QUEUE_MS = 120000', 'local QUEUE_MS = 100'))
     for path in source.iterdir():
         if path.is_file() and path.name != 'chat.luau':
-            shutil.copy(path, workspace)
+            if path.name == 'voice.luau':
+                (workspace / path.name).write_text(path.read_text().replace('local TIMEOUT = 8000', 'local TIMEOUT = 1500'))
+            else:
+                shutil.copy(path, workspace)
     for name in ('home', 'project', 'runtime', 'tmp', '가 프로젝트', '나 프로젝트'):
         (scratch / name).mkdir(mode=0o700)
 
@@ -67,14 +70,7 @@ def stage(bundle, scratch):
     shell.chmod(0o700)
 
 
-def check_desktop(scratch, ctl, expect, panes, deliveries):
-    project_a, project_b = scratch / '가 프로젝트', scratch / '나 프로젝트'
-    file_a, file_b = project_a / '처음 메모.txt', project_b / '검토 자료 한글.txt'
-    for file in (file_a, file_b):
-        file.write_text('Offline attachment fixture.\n', encoding='utf-8')
-
-    editor, dialog = '.chat-form .message', '.desk-dialog'
-
+def controls(ctl, expect):
     def click(selector):
         expect(selector)
         ctl('click ' + selector)
@@ -85,6 +81,18 @@ def check_desktop(scratch, ctl, expect, panes, deliveries):
         ctl('key Meta+a')
         ctl('commit ' + quoted(text))
         expect(selector, value=str(text))
+
+    return click, enter
+
+
+def check_desktop(scratch, ctl, expect, panes, deliveries):
+    project_a, project_b = scratch / '가 프로젝트', scratch / '나 프로젝트'
+    file_a, file_b = project_a / '처음 메모.txt', project_b / '검토 자료 한글.txt'
+    for file in (file_a, file_b):
+        file.write_text('Offline attachment fixture.\n', encoding='utf-8')
+
+    editor, dialog = '.chat-form .message', '.desk-dialog'
+    click, enter = controls(ctl, expect)
 
     def open_project(path):
         click('.project-open')
@@ -290,6 +298,254 @@ def check_desktop(scratch, ctl, expect, panes, deliveries):
 
     deliveries(folder=project_a)
     deliveries(1, folder=project_b)
+
+    voice_project = scratch / '음성 검증'
+    voice_project.mkdir()
+    open_project(voice_project)
+    check_voice(voice_project, ctl, expect, panes, deliveries, click, enter)
+
+
+def check_voice(project, ctl, expect, panes, deliveries, click, enter):
+    editor, sheet = '.chat-form .message', '.voice-sheet'
+    draft = '보내지 않은 원문'
+    spoken = '받아쓴 문장 @검토'
+    mode, trace = project / '.voice-case', project / '.voice-events'
+    before = panes()
+    expected = []
+
+    def events(*actions):
+        expected.extend(actions)
+        got = trace.read_text().splitlines() if trace.exists() else []
+        if got != expected:
+            raise AssertionError(f'Unexpected voice dispatches: {got} != {expected}')
+
+    def dismiss():
+        ctl('key Escape')
+        expect(sheet, absent=True)
+
+    def record():
+        click('.voice-open')
+        click('.voice-dictate')
+        expect('.voice-orb.level-4')
+        expect('.voice-add', absent=True)
+        if expect('.voice-text')['text'] != '발화 미리보기':
+            raise AssertionError('A preview was appended or a different capture was accepted')
+
+    # Opening the disclosure is inert, even through the composer command.
+    enter(editor, '/live')
+    ctl('key Control+Enter')
+    expect(sheet, '비용')
+    dismiss()
+    expect(editor, value='')
+    events()
+    for text in ('/live:argument', '\u3000/live\u00a0extra', 'LIVE'):
+        enter(editor, text)
+        ctl('key Control+Enter')
+        expect('.chat-page .notice', '마이크 버튼')
+        expect(editor, value=text)
+        deliveries(folder=project)
+    enter(editor, draft)
+    file = project / '유지.txt'
+    file.write_text('offline')
+    ctl('drop .chat-form file ' + quoted(file))
+    expect('.attach-chip', file.name)
+
+    def untouched():
+        expect(editor, value=draft)
+        expect('.attach-chip', file.name)
+        deliveries(folder=project)
+
+    # A disclosure can be dismissed without even spawning an RPC worker.
+    click('.voice-open')
+    expect(sheet, '비용')
+    expect('.voice-dictate', '받아쓰기 시작')
+    expect('.voice-live')
+    dismiss()
+    untouched()
+    events()
+
+    mode.write_text('disabled')
+    click('.voice-open')
+    click('.voice-dictate')
+    expect(sheet, 'stt.enabled')
+    expect(sheet, 'private diagnostic', absent=True)
+    expect('.voice-stop', absent=True)
+    expect('.voice-add', absent=True)
+    dismiss()
+    untouched()
+    events('rpc', 'dictation_start')
+
+    mode.write_text('no-model')
+    click('.voice-open')
+    click('.voice-dictate')
+    expect(sheet, '/model')
+    expect(sheet, 'private diagnostic', absent=True)
+    dismiss()
+    untouched()
+    events('rpc')
+
+    mode.write_text('pending')
+    click('.voice-open')
+    click('.voice-dictate')
+    expect('.voice-text', '마이크 대기')
+    dismiss()
+    untouched()
+    events('rpc', 'dictation_start')
+
+    mode.write_text('')
+    record()
+    dismiss()
+    untouched()
+    events('rpc', 'dictation_start')
+
+    record()
+    click('.voice-stop')
+    expect('.voice-add')
+    dismiss()
+    untouched()
+    events('rpc', 'dictation_start', 'dictation_stop')
+
+    mode.write_text('error')
+    record()
+    click('.voice-stop')
+    expect(sheet, '마이크 권한')
+    expect(sheet, 'private diagnostic', absent=True)
+    expect('.voice-add', absent=True)
+    dismiss()
+    untouched()
+    events('rpc', 'dictation_start', 'dictation_stop')
+
+    mode.write_text('')
+    record()
+    click('.voice-stop')
+    expect('.voice-add')
+    if expect('.voice-text', spoken)['text'] != spoken:
+        raise AssertionError('Expected only the final transcript for the active capture')
+    expect('.voice-stop', absent=True)
+    untouched()
+    click('.voice-add')
+    expect(sheet, absent=True)
+    draft += '\n\n' + spoken
+    untouched()
+    click('.chat-form .send')
+    expect('.preview-text', spoken)
+    expect('.preview-text', file.name)
+    ctl('key Escape')
+    expect('.desk-dialog', absent=True)
+    if panes() != before:
+        raise AssertionError('Dictation started or selected an interactive agent')
+    deliveries(folder=project)
+    events('rpc', 'dictation_start', 'dictation_stop')
+    print('PASS: private OMP dictation, disabled, cancel, error, preview replacement, capture identity, '
+          'single insertion, original draft and attachment preview, no send')
+
+    # The startup splash and the interactive wizard share a surface role.
+    # Neither wizard input nor a delayed /live may reach this pane.
+    mode.write_text('setup')
+    click('.voice-open')
+    expect(sheet, '최근 내용')
+    deliveries(folder=project)
+    click('.voice-live')
+    expect('.choices .flat.chosen', '새 대화')
+    expect('.voice-status', '대화 준비 중')
+    expect('.voice-setup', absent=True)
+    peer, = project.glob('.cataly-offline-omp-*.sock')
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as revisions:
+        revisions.sendto(b'scene', str(peer))
+        expect('.voice-status', '초기 설정')
+        click('.voice-setup')
+        expect('.desk-discard', '작성한 내용 버리기')
+        ctl('key Escape')
+        expect('.desk-discard', absent=True)
+        expect('.chat-state', '초기 설정')
+        expect(editor, value=draft)
+        expect('.attach-chip', file.name)
+        events()
+        revisions.sendto(b'ready', str(peer))
+    expect('.voice-open:not([disabled])')
+    events()
+    deliveries(0, folder=project)
+    print('PASS: setup scene vs splash, '
+          'discard cancellation and no delayed call')
+
+    # Reuse that exact agent on a fresh gesture. An active call reports
+    # working, which must not disable either mute or end.
+    mode.write_text('')
+    click('.voice-open')
+    click('.voice-live')
+    expect('.voice-status', '듣고 있어요')
+    expect('.voice-text', '실시간 발화')
+    expect('.voice-sheet .desk-description', 'Offline Voice')
+    expect('.voice-orb.level-3')
+    active = panes()
+    deliveries(0, folder=project)
+    # Opening a native approval or device picker is an explicit handoff,
+    # not a way to discard drafts or tell the user a call ended.
+    click('.voice-original')
+    expect('.desk-discard', '작성한 내용 버리기')
+    ctl('key Escape')
+    expect('.desk-discard', absent=True)
+    expect('.notice', 'Live 종료 미확인')
+    expect(editor, value=draft)
+    click('.voice-open:not([disabled])')
+    expect('.voice-status', '듣고 있어요')
+    click('.voice-mute:not([disabled])')
+    expect('.voice-status', '마이크 꺼짐')
+    click('.voice-unmute:not([disabled])')
+    expect('.voice-status', '듣고 있어요')
+    click('.voice-end')
+    expect('.voice-status', '닫혔어요')
+    dismiss()
+    expect(editor, value=draft)
+    expect('.attach-chip', file.name)
+    events('live', 'mute', 'mute', 'end')
+
+    click('.voice-open:not([disabled])')
+    click('.voice-live')
+    expect('.voice-status', '듣고 있어요')
+    ctl('key Escape')
+    expect('.voice-status', '닫혔어요')
+    dismiss()
+    events('live', 'end')
+    if panes() != active:
+        raise AssertionError('Continuing Live created another pane or changed targets')
+
+    mode.write_text('drop')
+    click('.voice-open:not([disabled])')
+    click('.voice-live')
+    expect('.voice-status', '시작 확인 중')
+    ctl('key Escape')
+    expect('.voice-status', '원본 확인 필요')
+    dismiss()
+    expect('.notice', 'Live 종료 미확인')
+    click('.voice-open')
+    expect('.voice-status', '원본 확인 필요')
+    expect('.voice-live', absent=True)
+    expect('.voice-dictate', absent=True)
+    events('live')
+    # A later status read may find an independently started native call.
+    # Neither a missed launch nor a deferred Escape may toggle that call.
+    mode.write_text('')
+    peer, = project.glob('.cataly-offline-omp-*.sock')
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as revisions:
+        revisions.sendto(b'external-call', str(peer))
+        expect('.chat-state', '응답 중')
+        click('.voice-check')
+        expect('.voice-status', '듣고 있어요')
+        events('live')
+        revisions.sendto(b'no-phase', str(peer))
+        expect('.voice-mute[disabled]')
+        expect('.voice-end:not([disabled])')
+        revisions.sendto(b'replace', str(peer))
+    expect('.voice-status', '원본 확인 필요')
+    expect('.voice-end', absent=True)
+    click('.voice-verified')
+    expect(sheet, absent=True)
+    expect('.notice', 'Live 종료 미확인', absent=True)
+    events()
+    deliveries(0, folder=project)
+    print('PASS: Live disclosure, fresh and bound chat, busy mute/unmute, stop, Escape, '
+          'lost dispatch without retry, replacement surface and draft safety')
 
 
 def check_review_and_history(ctl, expect, panes, emit, filename, draft):
@@ -680,7 +936,7 @@ def check_late_idle(project, ctl, expect, deliveries, draft):
     settled()
 
 
-def exercise(scratch):
+def exercise(scratch, voice_only=False):
     project, control = scratch / 'project', scratch / 'control.sock'
     profile = scratch / 'profile'
     env = {k: os.environ[k] for k in ('DISPLAY', 'XAUTHORITY') if k in os.environ}
@@ -749,6 +1005,12 @@ def exercise(scratch):
         raise AssertionError(f'Cataly did not load in the Tern catalog: {catalog["problems"]}')
     print('PASS: cold Tern plugin catalog')
 
+    # Also bind the native New agent block path (settings/Live) to the
+    # isolated peer. Its absolute command must match the staged chat module.
+    settings = profile / 'settings.json'
+    config = json.loads(settings.read_text())
+    config.update(agent_command=str(scratch / 'omp'), agent_placement='new_tab')
+    settings.write_text(json.dumps(config))
     process = subprocess.Popen([app, '--control', control, project], cwd=scratch, env=env)
     try:
         expect('.empty .primary', timeout=12)
@@ -756,6 +1018,10 @@ def exercise(scratch):
         ctl('click .empty .primary')
         if not expect('.compose .message').get('focused'):
             raise AssertionError('Typing would not reach the Cataly composer')
+        if voice_only:
+            ctl('size 720 600 1')
+            check_voice(project, ctl, expect, panes, deliveries, *controls(ctl, expect))
+            return
         ctl('key Control+Enter')
         ctl('commit "첫 질문"')
         ctl('key Enter')
@@ -898,8 +1164,8 @@ def exercise(scratch):
 
 
 if __name__ == '__main__':
-    if len(sys.argv) != 2 or not os.environ.get('DISPLAY'):
+    if len(sys.argv) < 2 or sys.argv[2:] not in ([], ['--voice']) or not os.environ.get('DISPLAY'):
         sys.exit(__doc__)
     with tempfile.TemporaryDirectory(prefix='cataly-chat-', dir='/tmp') as folder:
         stage(Path(sys.argv[1]).resolve(), Path(folder))
-        exercise(Path(folder))
+        exercise(Path(folder), voice_only='--voice' in sys.argv)

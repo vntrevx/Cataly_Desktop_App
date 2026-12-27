@@ -7,6 +7,7 @@ local files = require("./files")
 local picker = require("./picker_session")
 local projects = require("./projects")
 local scope = require("./scope")
+local voice = require("./voice")
 local mount = "workspace"
 local board, pending, urgent, reader, readingRoot, readingSession
 local paused = {}
@@ -53,6 +54,7 @@ end
 -- the modal; the sheet stops reading until it shows again.
 local function hide()
     stopTimer()
+    voice.hide()
     releaseUnpinned()
     activity.clear()
     chat.hide()
@@ -99,6 +101,8 @@ local function decorate()
     board.paused = next(paused) ~= nil
     board.nativeLeaves = nil
     board.chat = chat.model(board)
+    board.voice, board.livePending = voice.model(), voice.pending()
+    board.liveOrigin = voice.origin(board)
     board.picker = if board.localHost then picker.model() else nil
     board.files = if reader then reader.snap else nil
     local file = board.files and board.files.view
@@ -262,7 +266,7 @@ end
 -- Deliberate access to the original pane (approvals, diagnostics). Look up
 -- the owning pane again after the click, not the pane in the same position
 -- in the next snapshot. No key injection, send, resume or clipboard.
-local function enter(cx, key)
+local function enter(cx, key, setup)
     local chosen, original
     for _, n in board.nodes do if n.key == key then chosen = n; break end end
     if not chosen then return end
@@ -278,6 +282,15 @@ local function enter(cx, key)
         return
     end
     local fresh = collect(cx, chosen.pane)
+    if setup then
+        local target = chat.setup(cx)
+        if not target or chosen.kind ~= 'agent' or target.session ~= board.session
+            or target.pane ~= chosen.pane or target.surface ~= chosen.surface then
+            refresh(cx)
+            notice('OMP 설정 화면이 바뀌었어요. 원본으로 이동하거나 통화를 시작하지 않았어요.')
+            return
+        end
+    end
     if fresh.localHost and fresh.session == board.session then
         local matched = chosen.kind == 'terminal'
         for _, n in fresh.nodes do
@@ -423,6 +436,11 @@ local function handle(ev, cx)
         return
     end
     board.notice = nil
+    if voice.handle(cx, board, ev) then
+        if voice.model() then publish() else refresh(cx) end
+        return
+    end
+    if voice.model() and ev.ev ~= 'attachments-seen' then return end
     if picker.handle(cx, board, ev.key, ev.ev, ev.value) then
         if picker.active() then publish() else refresh(cx) end
         return
@@ -443,7 +461,7 @@ local function handle(ev, cx)
         publish()
     -- Under an open sheet nothing reaches the original panes or files.
     elseif picker.active() and (ev.ev == 'join' or ev.key == 'review') then publish()
-    elseif ev.ev == 'join' then enter(cx, ev.key)
+    elseif ev.ev == 'join' then enter(cx, ev.key, ev.value == 'setup')
     elseif ev.key == 'review' then review(cx, ev.ev, ev.value)
     elseif chat.handle(cx, board, ev.key, ev.ev, ev.value) then
         publish()
@@ -455,6 +473,7 @@ end
 -- leave: the UI confirms and sends 'workspace' 'close'.
 local function show(cx)
     if board then
+        if voice.model() then voice.dismiss(cx); publish(); return end
         if not unsent() then close(); return end
         closeRequests += 1
         publish()
@@ -481,6 +500,11 @@ local function show(cx)
 end
 
 desktop.bind(function() return board end, publish)
+-- Meter ticks never collect the board or serialize the conversation.
+voice.bind(function(view, cx)
+    if board and cx and view.phase == 'setup' then refresh(cx)
+    elseif board and board.voice == view then tern.ui.update(mount, {voiceDelta = view}) end
+end)
 picker.bind(function(cx)
     if not board then return end
     if picker.active() then publish() else refresh(cx) end
@@ -516,6 +540,7 @@ tern.on('budget', function(ev, cx)
     paused[ev.hook] = if ev.state == 'paused' then true else nil
     if board then
         stopTimer()
+        if next(paused) then voice.check(cx, true) end
         if not next(paused) and not board.reviewing then refresh(cx) else publish() end
     end
 end)
@@ -547,6 +572,7 @@ for _, name in { 'agent_state', 'agent_finished', 'pane_created', 'pane_closed',
             disconnect()
             close()
         elseif board and not board.reviewing then
+            if scopeEvent and voice.model() then voice.check(cx, false) end
             schedule(250)
         end
         -- Review and paused polling keep their board; only the count moves.

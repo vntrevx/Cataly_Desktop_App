@@ -5,6 +5,7 @@
 -- turn, plus the reply streamed from the agent list. A prompt is never resent.
 
 local scope = require("./scope")
+local input = require("./omp_input")
 
 -- The only program started and the only agent command a follow-up may reach.
 local COMMAND = "omp"
@@ -34,10 +35,10 @@ local UNKNOWN = "요청의 전달 여부를 확인할 수 없어요. 다시 보�
 local NO_STOP = "이 대화에서 보낸 요청이 진행 중일 때만 중지할 수 있어요."
 local STOP_FAILED = "중지 요청을 보내지 못했어요."
 local LOCKED = "모델 설정 창을 닫은 뒤 이용할 수 있어요."
-local NOT_IDLE = "에이전트가 입력을 기다릴 때만 설정을 열 수 있어요."
-local NOT_OMP = "Tern의 기본 에이전트가 OMP가 아니라서 설정을 열 수 없어요."
-local REPLACES = "Tern 설정에서 새 에이전트가 혼자 있는 셸을 대체하도록 되어 있어 설정을 열지 않았어요. 분할이나 새 탭으로 바꿔 주세요."
-local WORKPLANE = "Workplane에서는 설정을 열 수 없어요. 일반 탭을 선택해 주세요."
+local NOT_IDLE = "에이전트가 입력을 기다릴 때만 열 수 있어요."
+local NOT_OMP = "Tern의 기본 에이전트가 OMP여야 사용할 수 있어요."
+local REPLACES = "새 에이전트가 현재 셸을 대체할 수 있어 열지 않았어요. Tern 설정에서 분할이나 새 탭으로 바꿔 주세요."
+local WORKPLANE = "Workplane에서는 열 수 없어요. 일반 탭을 선택해 주세요."
 local LAUNCH_FAILED = "OMP를 시작하지 못했어요. 다시 시작하지 않았어요."
 local LAUNCH_UNKNOWN = "OMP가 시작됐는지 확인할 수 없어요. 새로 시작하지 않았어요. 잠시 후 다시 시도해 주세요."
 local LAUNCH_MISMATCH = "새로 열린 블록을 확인할 수 없어 연결하지 않았어요. 탭을 확인해 주세요."
@@ -242,6 +243,15 @@ local function composer(cx, pane, id)
     if not ok or type(tree) ~= "table" or not inline(tree.surface, id) or type(tree.main) ~= "table" then return nil end
     local c = { editors = 0, switches = 0 }
     walk(tree.main, function(n, p, inEffort)
+        -- Tern leaves the editor mounted underneath in-place dialogs.
+        if (n.more or 0) > 0 then c.incomplete = true end
+        if p.role == "omp.composer.mode" or p.role == "omp.composer.to" or p.role == "omp.composer.focus" then
+            c.redirected = true
+        end
+        if p.role == "omp.dock.dialog" or p.role == "omp.app.live"
+            or (p.role == "omp.composer.dictation" and (p.tone == "pending" or p.tone == "error")) then
+            c.covered = true
+        end
         if (n.k == "editor" or n.k == "input") and p.sendable == true and p.readonly ~= true and p.disabled ~= true
             and str(n.id) then
             c.editors += 1
@@ -269,6 +279,7 @@ local function sendable(cx, pane, block, id, mode, notIdle)
     if not idle(block) then return nil, notIdle end
     if mode ~= "inline" or not layerFree(cx, pane, id) then return nil, OVERLAY end
     local c = composer(cx, pane, id)
+    if c and c.covered then return nil, OVERLAY end
     if not c or c.editors ~= 1 then return nil, NOT_SENDABLE end
     if c.typed then return nil, PANE_DRAFT end
     return c
@@ -338,12 +349,9 @@ local function tailIsReply()
     return tail ~= nil and tail.role == "assistant"
 end
 
--- A fresh, exact binding: the same local session, a tabbed (not sleeping)
--- agent pane, an agent block running exactly COMMAND with the same cwd and
--- model, and the same omp.session surface (`surface` instead while a
--- settings screen of the held pane shows). Returns the block, surface id
--- and mode.
-local function fresh(cx, t, surface)
+-- Local tab, exact command, directory and model. The temporary setup page
+-- belongs to the agent but must never count as its conversation surface.
+local function boundAgent(cx, t)
     local pane = scope.member(cx, t.session, t.pane)
     if not pane or pane.kind ~= "agent" or (t.cwd and str(pane.cwd) ~= t.cwd) then return nil end
     local block = scope.agent(cx, t.pane)
@@ -353,10 +361,34 @@ local function fresh(cx, t, surface)
         or (type(block.session) == "number" and block.session ~= t.session) then
         return nil
     end
+    return block
+end
+
+local function fresh(cx, t, surface)
+    local block = boundAgent(cx, t)
+    if not block then return nil end
     local id, mode = surfaceId(cx, t.pane)
     local want = surface or t.surface
     if not id or (want and id ~= want) then return nil end
     return block, id, mode
+end
+
+-- Both the startup animation and interactive onboarding use omp.app.setup.
+-- Only a visible scene needs the user's attention. Do not send wizard keys.
+local SETUP = { depth = 6, nodes = 24, max_chars = 16 }
+local function setup(cx)
+    local t = S.target
+    if not t or t.lost or not t.prepared or t.surface or t.pending then return end
+    local ok, tree = pcall(cx.session.surface, cx.session, t.pane, SETUP)
+    local sf = ok and type(tree) == "table" and tree.surface
+    if type(sf) ~= "table" or sf.mode ~= "screen" or sf.role ~= "omp.app.setup" or not str(sf.id) then return end
+    local scene = false
+    walk(tree.main, function(_, p)
+        if p.role == "omp.setup.scene" then scene = true end
+    end)
+    if not scene or not boundAgent(cx, t) then return end
+    t.setup = sf.id
+    return { session = t.session, pane = t.pane, surface = sf.id }
 end
 
 local function lose(t)
@@ -624,6 +656,8 @@ local function model(board)
         end
     elseif t.failed then
         phase = "failed"
+    elseif t.setup and not t.surface and (agentNode(board, t.pane) or EMPTY).surface == t.setup then
+        phase = "setup"
     elseif t.state == "working" then
         phase = if t.stopping then "stopping" else "working"
         canInterrupt = t.echoed == true and not t.stopping
@@ -747,6 +781,8 @@ local function base(cx)
         if starting and not str(block.delivery_error) then return nil, nil, true end
         return nil, why, false
     end
+    if c.incomplete then return nil, NOT_SENDABLE, false end
+    if c.redirected then return nil, "원본 OMP에서 기본 대화 입력창으로 돌아와 주세요.", false end
     t.surface, t.model, t.effort = id, t.model or str(block.model), c.effort or t.effort
     observe(t, block, nil)
     return { pane = t.pane, surface = id, prepared = t.prepared == true, editor = c.editor,
@@ -869,10 +905,57 @@ local function prepare(cx, session)
     return adopt(cx)
 end
 
+-- Settings and Live both open from a checked, empty composer. A slow launch
+-- may only be adopted, never repeated by a timer.
+local function openBase(cx, sheet)
+    local info, err, waiting = base(cx)
+    if info or err or waiting then return info, err, waiting end
+    local status
+    if sheet.launched then
+        status, err = adopt(cx)
+    else
+        sheet.launched = true
+        status, err = prepare(cx, sheet.session)
+    end
+    if status ~= "bound" then return nil, err, status == "wait" end
+    return base(cx)
+end
+
+-- Dictation must never prepare a chat or touch an original editor.
+local function canCapture(cx, session)
+    if S.target then
+        local info, err = base(cx)
+        return info ~= nil, err or NOT_SENDABLE
+    end
+    local current, host = scope.current(cx)
+    if not current or current.id ~= session or S.session ~= session then return false, STALE end
+    return S.root and focusedRoot(cx, host) == S.root, ROOT_CHANGED
+end
+
+-- Live can run work. Its end control must remain reachable even when
+-- `guard` would refuse a settings change because the agent is not idle.
+local function liveDock(cx, call)
+    local t = S.target
+    if not t or t.lost or t.pane ~= call.pane or t.surface ~= call.surface or t.session ~= call.session then return end
+    local block, id, mode = fresh(cx, t)
+    if not block or mode ~= "inline" or block.state == "exited" then return end
+    local tree = cx.session:surface(t.pane, {root = "dock", nodes = 320, depth = 20, max_chars = 1024})
+    if tree and inline(tree.surface, id) then return tree.main end
+end
+
+local function afterLive(cx, call)
+    local t = S.target
+    if not t or t.pane ~= call.pane or t.surface ~= call.surface or t.session ~= call.session then return end
+    S.prepared[t.pane], t.prepared = nil, nil
+    reload(cx, t, nil)
+end
+
 -- Sets S.error and returns false when nothing was sent.
 local function send(cx, board, value)
     local text = outgoing(value)
     if not text then S.error = BAD_TEXT; return false end
+    -- Never put an audio toggle in Tern's regular prompt queue.
+    if input.liveCommand(text) then S.error = "마이크 버튼에서 안내를 확인한 뒤 Live를 시작해 주세요."; return false end
     local t = S.target
     if not t then
         if not S.root then S.error = NO_ROOT; return false end
@@ -1084,6 +1167,7 @@ end
 
 return {
     update = update, model = model, handle = handle, pane = pane, busy = busy, hide = hide,
-    owns = owns, base = base, guard = guard, prepare = prepare, adopt = adopt, lock = lock, expect = expect,
+    owns = owns, openBase = openBase, guard = guard, lock = lock, expect = expect,
+    command = COMMAND, canCapture = canCapture, liveDock = liveDock, afterLive = afterLive, setup = setup,
     release = release, notice = notice, locked = locked, project = project,
 }
