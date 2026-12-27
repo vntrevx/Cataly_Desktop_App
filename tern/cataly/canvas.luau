@@ -97,6 +97,9 @@ local function new()
     local camera = { x = 0, y = 0, zoom = 1 }
     local points, moved, rows = {}, {}, {}
     local drag, down, suppressClick
+    -- Panning and zooming change only the outer transform. Keep one set of
+    -- unscaled card and wire primitives until the board or its highlights change.
+    local art, marked, over
     local function aim(key)
         local p = points[key]
         if p then
@@ -145,7 +148,7 @@ local function new()
                 if rows[i].key ~= row.key or rows[i].owner ~= row.owner then changed = true; break end
             end
         end
-        rows = nodes
+        rows, art = nodes, nil
         if changed then
             local before = anchor and points[anchor]
             local bx = before and before.x
@@ -170,7 +173,7 @@ local function new()
         local p = points[key]
         return CX + camera.x + p.x*camera.zoom, CY + camera.y + p.y*camera.zoom, camera.zoom
     end
-    local function drawing(selected, hovered)
+    local function drawCards(selected, hovered)
         local items = {}
         for _, row in rows do
             local a, b = points[row.owner], points[row.key]
@@ -190,21 +193,32 @@ local function new()
             end
         end
         for _, row in rows do tile(items, points[row.key], row, selected == row.key, hovered == row.key) end
-        return { { 'transform', { camera.zoom, 0, 0, camera.zoom, CX+camera.x, CY+camera.y }, items } }
+        return items
+    end
+    local function drawing(selected, hovered)
+        if not art or marked ~= selected or over ~= hovered then
+            art, marked, over = drawCards(selected, hovered), selected, hovered
+        end
+        return { { 'transform', { camera.zoom, 0, 0, camera.zoom, CX+camera.x, CY+camera.y }, art } }
     end
     local function zoom(factor, x, y)
         local before = camera.zoom
-        camera.zoom = math.clamp(camera.zoom * factor, .065, 1.8)
+        camera.zoom = math.clamp(before * factor, .065, 1.8)
+        if camera.zoom == before then return false end
         local ratio = camera.zoom / before
         camera.x = x + (camera.x - x)*ratio
         camera.y = y + (camera.y - y)*ratio
         camera.manual = true
+        return true
     end
     local function pointer(ev)
         if ev.ev == 'wheel' then
+            if ev.primary then
+                return ev.dy ~= 0 and zoom(if ev.dy > 0 then .87 else 1.15, ev.x-CX, ev.y-CY)
+            end
             if ev.dx == 0 and ev.dy == 0 then return false end
-            if ev.primary then zoom(if ev.dy > 0 then .87 else 1.15, ev.x-CX, ev.y-CY)
-            else camera.x -= ev.dx; camera.y -= ev.dy end
+            camera.x -= ev.dx
+            camera.y -= ev.dy
             camera.manual = true
             return true
         elseif ev.ev == 'pointerdown' and ev.button == 'primary' then
@@ -215,6 +229,7 @@ local function new()
         elseif drag and ev.pointerId == drag.id then
             if ev.ev == 'pointercancel' then
                 drag.target.x, drag.target.y = drag.x, drag.y
+                if drag.target ~= camera then art = nil end
                 drag = nil
                 return true
             end
@@ -223,7 +238,7 @@ local function new()
                 suppressClick = true
                 local scale = if drag.target == camera then 1 else camera.zoom
                 drag.target.x, drag.target.y = drag.x + dx/scale, drag.y + dy/scale
-                if drag.target ~= camera then moved[drag.key] = drag.target end
+                if drag.target ~= camera then moved[drag.key], art = drag.target, nil end
                 camera.manual = true
             end
             if ev.ev == 'pointerup' then drag = nil end
@@ -241,7 +256,7 @@ local function new()
         zoom = function(factor) zoom(factor, 0, 0) end,
         percent = function() return tostring(math.round(100 * camera.zoom)) .. '%' end,
         fit = function() camera.manual = false; fit() end,
-        reset = function() moved = {}; points = layout(rows); camera.manual = false; fit() end,
+        reset = function() moved, art = {}, nil; points = layout(rows); camera.manual = false; fit() end,
     }
 end
 return { new = new, state = state, activity = activity }

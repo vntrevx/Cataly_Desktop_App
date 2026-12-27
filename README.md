@@ -91,14 +91,17 @@ cargo fetch --locked
 ./scripts/check-worker.sh
 ```
 
-Linux에서는 위에서 빌드한 `target/Cataly`와 Python 3.10 이상, `xvfb-run`을 사용해 실제 모델 제공자에 연결하지 않고 화면을 검사할 수 있습니다. 마지막 명령은 임시 번들로 설치 절차를 따로 검사합니다.
+Linux에서는 위에서 빌드한 `target/Cataly`와 Python 3.10 이상, `xvfb-run`을 사용해 실제 모델 제공자에 연결하지 않고 화면을 검사할 수 있습니다. 기본값은 번들의 실행 파일과 현재 저장소의 화면을 사용합니다. `--scale`은 두 프로젝트에서 오프라인 대화 32개를 동시에 열고, 백그라운드 변경, 메시지 48개 탐색, 연결이 끊긴 뒤 창을 다시 열 때 중복 전송이 없는지 확인합니다. 마지막 명령은 임시 번들로 설치 절차를 따로 검사합니다.
 
 ```sh
 xvfb-run -a python3 -I scripts/check-tern-chat.py target/Cataly
 xvfb-run -a python3 -I scripts/check-tern-chat.py target/Cataly --voice
 xvfb-run -a python3 -I scripts/check-tern-chat.py target/Cataly --control
+xvfb-run -a python3 -I scripts/check-tern-chat.py target/Cataly --scale
 ./scripts/check-tern-linux-install.sh
 ```
+
+**배포 전**에는 직접 빌드한 새 번들로 `./scripts/check-tern-release.sh target/Cataly`를 실행하세요. 번들 목록과 파일 내용, 현재 저장소의 작업 공간·실행기·설정·아이콘·Tern 고정 버전이 일치해야 검사를 시작합니다. 파일 워커, 임시 설치·업데이트, 번들에 포함된 화면의 기본·음성·제어·동시 작업 검사를 실행합니다. 특정 화면만 다시 검사하려면 번들 경로 앞에 `--bundled`를 붙이세요. 오프라인 검사는 실제 마이크·외부 서비스나 모델의 동작을 보증하지 않습니다.
 
 ## 이전 영수증 오프라인 확인
 

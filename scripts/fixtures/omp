@@ -637,6 +637,77 @@ class Fixture:
             self.tick(now)
 
 
+class ScaleFixture(Fixture):
+    """One independent, initially idle OMP chat per native Tern pane."""
+
+    def open_surface(self):
+        self.pane = int(os.environ["TERN_PANE"])
+        if not self.revisions_bound:
+            self.bind_revisions()
+        title = "교체" if self.generation else "병렬"
+        super().open_surface(
+            node("prompt", "text", {"role": "omp.user", "chatPart": "prompt", "text": f"{title}{self.pane}번"}),
+            node("answer", "text", {"role": "omp.assistant", "chatPart": "reply", "text": f"응답 {self.pane}번"}),
+        )
+        if self.generation == 1:
+            self.counts.write(f"ready {self.pane}\n")
+
+    def receive(self, verb, value):
+        ev = "interrupt" if verb == b"interrupt" else value.get("ev")
+        if ev in ("send", "edit", "key", "action", "interrupt"):
+            # Count even wrong-surface writes, including a replay to a successor.
+            bound = value.get("sf") == self.surface and value.get("id") == EDITOR
+            self.counts.write(json.dumps([ev, self.generation, bound, value.get("text")]) + "\n")
+            if ev == "send" and bound:
+                # Hold the delivery without an echo until its source disappears.
+                status(True)
+                self.frame(["set", EDITOR, {"sendable": False}])
+            return
+        super().receive(verb, value)
+
+    def peer_event(self, event):
+        if event in (b"busy", b"idle"):
+            working = event == b"busy"
+            if working:
+                status(True)
+            else:
+                self.report_idle = True
+            prefix = "실행" if working else "병렬"
+            self.frame(["set", "prompt", {"text": f"{prefix}{self.pane}번"}],
+                       ["set", "answer", {"stream": working}],
+                       ["set", EDITOR, {"sendable": not working}])
+        elif event == b"history":
+            # One frame, no OSC title, progress or state edge to wake the board.
+            ops = []
+            for i in range(1, 24):
+                reply = "한글 중복 응답" if i in (4, 18) else f"기록 응답 {i:02}"
+                for role, part, text in (("user", "prompt", f"기록 요청 {i:02}"), ("assistant", "reply", reply)):
+                    ops.append(add("main", node(f"{part}/{i}", "text", {
+                        "role": f"omp.{role}", "chatPart": part, "text": text,
+                    }), before="prompt"))
+            self.frame(*ops, ["set", "prompt", {"text": f"기록{self.pane}번"}])
+        elif event == b"revise":
+            self.frame(["set", "prompt", {"text": f"기록{self.pane}번"}])
+        elif event == b"advance":
+            self.frame(add("main", node("next.prompt", "text", {
+                "role": "omp.user", "chatPart": "prompt", "text": f"후속{self.pane}번",
+            })), ["set", EDITOR, {"sendable": False}])
+            status(True)
+        elif event == b"stream":
+            self.frame(add("main", node("next.answer", "md", {
+                "role": "omp.assistant", "chatPart": "reply", "text": "후속 응답 작성 중", "stream": True,
+            })))
+        elif event == b"finish":
+            self.report_idle = True
+            self.frame(["set", "next.answer", {"text": "후속 응답 완료", "stream": False}],
+                       ["set", EDITOR, {"sendable": True}])
+        elif event == b"replace":
+            wire(b"x", {"id": self.surface, "keep": False})
+            self.open_surface()
+        else:
+            raise SystemExit("offline fixture: unexpected scale event")
+
+
 def main(peer: type[Fixture] = Fixture) -> None:
     scratch = Path(__file__).resolve().parent
     home = scratch / "home"
@@ -667,4 +738,4 @@ def main(peer: type[Fixture] = Fixture) -> None:
 
 
 if __name__ == "__main__":
-    main()
+    main(ScaleFixture if Path(__file__).resolve().with_name(".scale").is_file() else Fixture)

@@ -19,7 +19,7 @@ local sidebar, follow, hovered = true, true, nil
 local opening, sending, focusEditor, editor
 local pickerRequest, olderRequest, voiceRequest, inserted
 local editorRevision = 0
-local fileEmbed, resultEmbed, transcript, transcriptCache
+local fileEmbed, resultEmbed, transcript
 -- `pin` is the inspected card's identity only, never its node or reply. The
 -- keys are what the last render declared, so events never match a stale path.
 local pin, mapKey, sheetTrack, inspectorKey
@@ -262,9 +262,9 @@ local function pageName(n)
     return if n.kind == 'agent' then n.title else n.name
 end
 
-local function rail(parent)
+local function rail(parent, underlay)
     local side = el(parent, 'side', 'aside', { class = 'rail', ['aria-label'] = 'Cataly 메뉴' })
-    if kit.memo(side, data.voice and data) then return end
+    if kit.memo(side, underlay) then return end
     local brand = el(side, 'brand', 'div', { class = 'brand' })
     ring(brand)
     label(brand, 'name', 'wordmark', 'Cataly')
@@ -767,36 +767,33 @@ local function chatComposer(parent, c)
     end
 end
 
-local function messageKey(c, i)
-    return tostring(c.messages[i].id)
-end
-
-local function messageStamp(c)
-    local cache = transcriptCache
-    if cache and cache.key == c.draftKey and cache.pane == c.pane
-        and cache.root == c.root and cache.session == data.session then
-        local old = cache.messages
-        if old == c.messages then return cache end
-        if #old == #c.messages then
-            local same = true
-            for i, msg in c.messages do
-                local prior = old[i]
-                if prior.id ~= msg.id or prior.role ~= msg.role or prior.text ~= msg.text or prior.cut ~= msg.cut then
-                    same = false
-                    break
-                end
-            end
-            if same then return cache end
+-- Tern snapshots contain fresh tables. Retain one row dependency per
+-- unchanged position, only for the lifetime of this transcript node.
+local function messageStamp(messages, c)
+    local cache = kit.slot(messages)
+    local rows = cache.rows
+    local changed = not rows or cache.key ~= c.draftKey or cache.pane ~= c.pane
+        or cache.root ~= c.root or cache.session ~= data.session
+    if changed then
+        rows = {}
+        cache.rows, cache.key, cache.pane, cache.root, cache.session = rows, c.draftKey, c.pane, c.root, data.session
+    elseif cache.snapshot == c.messages then return cache end
+    for i, msg in c.messages do
+        local old = rows[i]
+        if not old or old.id ~= msg.id or old.role ~= msg.role or old.text ~= msg.text or old.cut ~= msg.cut then
+            rows[i], changed = msg, true
         end
     end
-    transcriptCache = {key = c.draftKey, pane = c.pane, root = c.root, session = data.session, messages = c.messages}
-    return transcriptCache
+    for i = #rows, #c.messages + 1, -1 do rows[i], changed = nil, true end
+    cache.snapshot = c.messages
+    if changed then cache.version = (cache.version or 0) + 1 end
+    return cache
 end
 
-local function jump(ui, index)
+local function jump(ui, msg)
     local c = data.chat
-    if not c or not transcript or not sameChat(c) or not c.messages[index] then return end
-    local key = kit.key(transcript, messageKey(c, index))
+    if not c or not transcript or not sameChat(c) or c.messages[msg.id - c.first + 1] ~= msg then return end
+    local key = kit.key(transcript, msg.id)
     if not view.has(key) then return end
     ui.focus(key)
     ui.scroll_into_view(key, 'center')
@@ -844,10 +841,11 @@ local function chat(parent)
             button(scroll, 'older', 'flat older-messages', if loading then '이전 메시지를 읽는 중' else '이전 메시지 불러오기',
                 'up', function(ui) loadOlder(ui, c, scroll.key) end, blocked() or loading or data.paused)
         end
-        if c.partial then label(scroll, 'partial', 'small', '보이는 일부 대화만 표시합니다.') end
-        local messages = el(scroll, 'messages', 'div', {})
+        if c.partial then label(scroll, 'partial', 'small', '대화의 일부만 표시해요. 전체 기록은 원본 OMP에서 확인하세요.') end
+        local messages = el(scroll, 'messages', 'div')
         transcript = messages
-        if not kit.memo(messages, messageStamp(c)) then
+        local cache = messageStamp(messages, c)
+        if not kit.memo(messages, cache.version) then
             local listKey, draftKey, pane, root, session = messages.key, c.draftKey, c.pane, c.root, data.session
             local function copyMessage(parentRow, index, msg)
                 button(parentRow, 'copy', 'icon copy-message', '표시된 메시지 복사', 'copy', function(ui)
@@ -860,10 +858,12 @@ local function chat(parent)
                     end
                 end)
             end
-            for i, msg in c.messages do
-                local key = messageKey(c, i)
-                local row = el(messages, key, 'div', {class = if msg.role == 'user' then 'row outgoing' else 'answer',
+            for i, msg in cache.rows do
+                local row = el(messages, msg.id, 'div', {class = if msg.role == 'user' then 'row outgoing' else 'answer',
                     tabindex = '-1'})
+                -- A move changes the index captured by copyMessage, so the
+                -- stamp above only reuses a dependency at the same index.
+                if kit.memo(row, msg) then continue end
                 if msg.role == 'user' then
                     local words = el(row, 'body', 'div', {class = 'column question-wrap'})
                     label(words, 'text', 'question', msg.text)
@@ -1145,7 +1145,7 @@ inspectorControls = {
 }
 local dialogControls = {
     label = label, button = button, icon = icon, render = panelControls.render, close = closePanel,
-    deskFrame = deskFrame, deskHeading = deskHeading,
+    deskFrame = deskFrame, deskHeading = deskHeading, current = function(state) return dialog == state end,
     choose = choose, openChat = openChat, navigate = navigate, copy = copy, theme = toggleTheme,
     show = showPanel, jump = jump, switchPicker = switchPicker, leaveReview = leaveReview,
 }
@@ -1207,8 +1207,9 @@ end
 
 render = function(ui)
     local priorFile, priorResult, modalFocus = fileEmbed, resultEmbed, nil
-    fileEmbed, resultEmbed, editor, transcript = nil, nil, nil, nil
-    mapKey, sheetTrack, inspectorKey = nil, nil, nil
+    -- Query edits and voice levels only change the modal. A fresh host
+    -- snapshot must still update the transcript and its scroll anchors.
+    local underlay = if data.voice or (page == 2 and dialog and dialog.kind == 'search') then data else nil
     view.render(ui, '', nil, function(root)
         local keys = {escape = 'back', ['ctrl+b'] = 'side', ['cmd+b'] = 'side', ['ctrl+3'] = 'board', ['cmd+3'] = 'board',
             ['ctrl+k'] = 'search', ['cmd+k'] = 'search'}
@@ -1219,9 +1220,11 @@ render = function(ui)
         end
         local app = el(root, 'app', 'div', {class = if sidebar then 'halo' else 'halo collapsed',
             tabindex = '0', keys = keys, on = {shortcut = shortcut, focusin = trackFocus}, ['aria-label'] = 'Cataly'})
-        if sidebar then rail(app) end
+        if sidebar then rail(app, underlay) end
         local main = el(app, 'main', 'div', {class = 'main'})
-        if not kit.memo(main, data.voice and data) then
+        if not kit.memo(main, underlay) then
+            fileEmbed, resultEmbed, editor, transcript = nil, nil, nil, nil
+            mapKey, sheetTrack, inspectorKey = nil, nil, nil
             header(main)
             notice(main, 'paused', if data.paused then '업데이트 일시 중단  ·  마지막 확인 ' .. (data.checked or '불가') .. '  ·  이전 상태를 표시합니다.' else nil)
             notice(main, 'notice', data.notice)

@@ -14,7 +14,7 @@ local MAX_PROMPT = input.maxPrompt
 local MAX_REPLY = 3000
 local MAX_HELD = 8
 -- The first read shows HISTORY messages; each explicit `older` adds as many,
--- up to MAX_HISTORY. A streamed reply may briefly add STREAM more.
+-- up to MAX_HISTORY. Streamed replies share the same hard cap.
 local HISTORY, MAX_HISTORY, STREAM = instructions.history, 48, 4
 -- Past this without an echo, a queued prompt's delivery is unknown.
 local QUEUE_MS = 120000
@@ -151,8 +151,10 @@ end
 local function stash()
     local t = S.target
     S.target = nil
-    if t then settleModel(t) end
-    if not t or not t.pane or (t.lost and not t.surface) then return end
+    if not t then return end
+    settleModel(t)
+    t.lastSeen, t.replied = nil, nil
+    if not t.pane or (t.lost and not t.surface) then return end
     S.serial += 1
     t.stashed = S.serial
     S.held[t.pane] = t
@@ -257,7 +259,7 @@ local function push(role, text)
     if m.cut then S.partial = true end
     m.id = S.first + #S.messages
     S.messages[#S.messages + 1] = m
-    if #S.messages > S.limit + STREAM then
+    if #S.messages > math.min(S.limit + STREAM, MAX_HISTORY) then
         table.remove(S.messages, 1)
         S.first += 1
         S.partial = true
@@ -340,15 +342,7 @@ local function confirm(cx, t)
     if c then t.surface, t.effort = id, c.effort or t.effort end
 end
 
--- Rebuild only from the original transcript. Reuse the same fresh read
--- when a receipt or the end of a turn also requires a visible update.
-local function reload(cx, t, block, window, total)
-    if not window then window, total = read(cx, t.pane, S.limit) end
-    t.stale, t.unread = nil, not window or nil
-    if not window then
-        S.partial = true
-        return nil
-    end
+local function display(t, block, window, total)
     local full = total >= S.limit
     local list, partial = {}, full
     for _, m in window do
@@ -362,13 +356,25 @@ local function reload(cx, t, block, window, total)
     for i, item in list do item.id = first + i - 1 end
     S.messages, S.first, S.partial = list, first, partial
     S.more = full and S.limit < MAX_HISTORY
+    if block then t.lastSeen = str(block.last_message) end
+    -- Only a running turn's trailing reply is the one the list streams.
+    t.replied = t.state == "working" and tailIsReply() or nil
+end
+
+-- A hidden inbox recheck still needs the original transcript for receipts
+-- and ownership, but not a clipped copy for display.
+local function reload(cx, t, block, window, total)
+    if not window then window, total = read(cx, t.pane, S.limit) end
+    t.unread = not window or nil
+    if not window then
+        if S.visible then S.partial = true end
+        return nil
+    end
+    if S.visible then display(t, block, window, total) end
     if t.pending and not t.delivery and not t.failed then instructions.pending(t, window) end
     -- A new user turn invalidates a preview, even on the same pane. A
     -- passive voice sheet is exclusive and has no live gesture to revoke.
     if not t.pending and instructions.remember(t, window) and not S.capture then S.token = newToken() end
-    if block then t.lastSeen = str(block.last_message) end
-    -- Only a running turn's trailing reply is the one the list streams.
-    t.replied = t.state == "working" and tailIsReply() or nil
     return window
 end
 
@@ -572,9 +578,9 @@ local function track(cx, board, here, call)
         sample(cx, t, b, window, call)
     end
     if state == "working" then t.sawWorking = true end
-    local last = str(b.last_message)
     -- Stream this turn's reply from the agent list; no transcript per tick.
-    if state == "working" and last and last ~= t.lastSeen then
+    local last = S.visible and state == "working" and str(b.last_message)
+    if last and last ~= t.lastSeen then
         t.lastSeen = last
         if t.replied and tailIsReply() then
             local tail = S.messages[#S.messages]
@@ -586,10 +592,7 @@ local function track(cx, board, here, call)
             t.replied = true
         end
     end
-    if t.sawWorking and state ~= "working" then
-        endTurn(t)
-        if not S.visible then t.stale = true end
-    end
+    if t.sawWorking and state ~= "working" then endTurn(t) end
 end
 
 local function update(cx, board, here, capture, call)
@@ -678,10 +681,10 @@ local function model(board)
         token = S.token, visible = S.visible, pane = t and t.pane, root = if t then t.cwd else S.root,
         model = t and t.model and (clip(t.model, 100)), phase = phase, messages = S.messages,
         partial = S.partial or nil, error = S.error or err, canSend = canSend,
-        canInterrupt = canInterrupt, pending = t and t.pending, accepted = S.accepted,
+        canInterrupt = canInterrupt, pending = if S.visible and t then t.pending else nil, accepted = S.accepted,
         rejected = S.rejected, origin = originKey(board, t),
         canDirect = direct, canSwitch = canSend or (direct and t.directSwitch == true),
-        records = t and t.records or EMPTY, dequeue = if direct then t.dequeue else nil,
+        records = S.visible and t and t.records or EMPTY, dequeue = if direct then t.dequeue else nil,
         recovery = recovery, recoveryKind = recoveryKind,
         prepared = t and not t.lost and t.prepared or nil,
         effort = t and not t.lost and t.effort or nil,
@@ -705,7 +708,6 @@ local function restore(cx, t, node)
     if not block then return false end
     -- A prepared block's first surface is no evidence: `confirm` binds it.
     if not t.prepared then t.surface = id end
-    t.stale = nil
     observe(t, block, node)
     if block.state == "working" then t.sawWorking = true else endTurn(t) end
     S.target = t
@@ -722,12 +724,6 @@ local function restore(cx, t, node)
 end
 
 local function select(cx, board, key)
-    local t = S.target
-    -- Selecting the shown chat again resumes it.
-    if t and not t.lost and originKey(board, t) == key then
-        if t.stale or #S.messages == 0 then reload(cx, t, nil) end
-        return
-    end
     local node
     for _, n in board.nodes do
         if n.key == key and n.kind == "agent" then node = n; break end
@@ -740,7 +736,7 @@ local function select(cx, board, key)
         S.held[node.pane] = nil
         if node.chat and node.surface == held.surface and restore(cx, held, node) then return end
     end
-    t = { pane = node and node.pane, session = board.session, surface = node and node.surface }
+    local t = { pane = node and node.pane, session = board.session, surface = node and node.surface }
     S.target = t
     local block, id
     if node and node.chat and t.surface then block, id = fresh(cx, t) end
@@ -1154,6 +1150,15 @@ local function recheck(cx, board)
     mark(board)
 end
 
+-- Keep the requested depth and the binding (including unresolved receipts),
+-- not the display snapshot. Returning must verify the surface before reading.
+local function hide()
+    S.visible, S.partial, S.more = false, false, false
+    S.first += #S.messages
+    table.clear(S.messages)
+    local t = S.target
+    if t then t.lastSeen, t.replied = nil, nil end
+end
 local writes = { send = "prompt", steer = "steer", after = "after", withdraw = "withdraw" }
 
 -- Returns true for a chat event; the caller publishes once afterwards.
@@ -1165,7 +1170,8 @@ local function handle(cx, board, key, ev, value)
     -- Navigation still changes the visible page if a snapshot failed. Do
     -- not keep suppressing the home briefing when the session recovers.
     if ev == "hide" then
-        S.visible, S.error = false, nil
+        hide()
+        S.error = nil
         return true
     end
     if not board.localHost then return true end
@@ -1199,9 +1205,10 @@ local function handle(cx, board, key, ev, value)
         return true
     end
     S.visible = true
-    if ev == "show" then
-        local t = S.target
-        if t and not t.lost and t.surface and (t.stale or t.pending or t.live or t.state == "working" or #S.messages == 0) then
+    local t = S.target
+    if ev == "show" or (ev == "select" and t and not t.lost and originKey(board, t) == value) then
+        if t and not t.lost and t.surface and (#S.messages == 0
+            or (ev == "show" and (t.pending or t.live or t.state == "working"))) then
             recheck(cx, board)
         end
     elseif ev == "new" then
@@ -1225,10 +1232,6 @@ local function busy()
     return S.visible and t ~= nil and not t.lost
         and ((t.pending ~= nil and not t.unknown and not t.delivery)
             or t.state == "working" or t.live == true or t.observed ~= true)
-end
-
-local function hide()
-    S.visible = false
 end
 
 local function owns(key)

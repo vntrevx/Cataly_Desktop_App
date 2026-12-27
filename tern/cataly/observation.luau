@@ -2,15 +2,20 @@
 -- turn boundaries here, before a tool, child agent or hidden subtree loses its owner.
 local EMPTY = {}
 
+local function clip(value, limit)
+    -- Only a string longer in bytes can exceed the character budget.
+    if #value > limit then
+        local after = utf8.offset(value, limit + 1)
+        if after and after <= #value then return value:sub(1, after - 1), true end
+    end
+    return value, false
+end
+
 local function appendText(buf, value)
     if type(value) ~= "string" or value == "" then return end
-    local after = utf8.offset(value, buf.left + 1)
-    if after and after <= #value then
-        value = value:sub(1, after - 1)
-        buf.cut = true
-    end
-    buf.left -= utf8.len(value)
-    if value ~= "" then buf[#buf + 1] = value end
+    local text, cut = clip(value, buf.left)
+    if cut then buf.cut, buf.left = true, 0 else buf.left -= utf8.len(text) end
+    if text ~= "" then buf[#buf + 1] = text end
 end
 
 local function append(buf, value)
@@ -27,16 +32,34 @@ local function append(buf, value)
     if #spans > 256 then buf.cut = true end
 end
 
+local function clean(text, singleLine)
+    local controls = text:find("%c")
+    if controls then text = text:gsub("[%z\1-\8\11\12\14-\31\127]", "") end
+    if singleLine and (controls or text:find("  ", 1, true)) then text = text:gsub("%s+", " ") end
+    -- Avoid retrying a trailing-whitespace pattern at every byte of an
+    -- indented reply. Only tabs, CR, LF and spaces can remain below 33.
+    local first = text:find("%S")
+    if not first then return nil end
+    local last = #text
+    while text:byte(last) <= 32 do last -= 1 end
+    if first == 1 and last == #text then return text end
+    return text:sub(first, last)
+end
+
 local function finish(buf, node, singleLine)
     if buf.cut then node.partial = true end
     if #buf == 0 then return nil end
-    local text = table.concat(buf):gsub("[%z\1-\8\11\12\14-\31\127]", "")
-    if singleLine then text = text:gsub("%s+", " ") end
-    text = text:match("^%s*(.-)%s*$")
-    return text ~= "" and text or nil
+    return clean(if #buf == 1 then buf[1] else table.concat(buf), singleLine)
 end
 
 local function excerpt(value, limit, node)
+    -- Most agent labels, paths and summaries are one scalar, not spans.
+    if type(value) == "string" then
+        local text, cut = clip(value, limit)
+        if cut then node.partial = true end
+        return clean(text, true)
+    end
+    if type(value) ~= "table" then return nil end
     local buf = { left = limit }
     append(buf, value)
     return finish(buf, node, true)
@@ -159,6 +182,7 @@ local function turn(root, node, remember)
 end
 
 local function chrome(root, node, remember)
+    if not root then return nil end
     local function visit(n)
         local p = n.p or EMPTY
         if private(n, p) or n.k == "agent" or n.k == "tool" then return end
@@ -181,7 +205,7 @@ local function chrome(root, node, remember)
         for _, child in ipairs(n.c or EMPTY) do dialog = visit(child) or dialog end
         return dialog
     end
-    if root then return visit(root) end
+    return visit(root)
 end
 
 return { excerpt = excerpt, body = body, private = private, word = word, turn = turn, chrome = chrome }

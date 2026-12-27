@@ -11,13 +11,14 @@ local modes = {
     preview = {'보낼 메시지 확인', '첨부 경로를 포함해 아래 내용 그대로 OMP에 보냅니다.', 'paperclip'},
     discard = {'작성한 내용 버리기', '작업 공간을 닫으면 아직 보내지 않은 메시지, 메모와 첨부가 사라집니다.', 'x'},
     clean = {'Tern으로 돌아가기', '작성 중인 내용은 없어요. Cataly 작업 공간을 닫고 Tern으로 돌아갑니다.', 'terminal'},
-    search = {'검색', '현재 작업과 화면에 불러온 대화 메시지를 찾으세요.', 'search'},
+    search = {'검색', '현재 작업과 대화 화면에 불러온 메시지만 검색해요.', 'search'},
 }
 local titleId, descId = 'cataly-desk-title', 'cataly-desk-description'
-local live
 
+-- The dialog owns its render generation. No module-level reference to a
+-- dismissed sheet, its input, or the model its callbacks used.
 local function active(frame)
-    return live == frame and not frame.closed
+    return not frame.closed and frame.ctx.current(frame.state) and frame.state.pass == frame.pass
 end
 
 local function currentScope(frame)
@@ -228,7 +229,6 @@ local function inbox(body, frame, ctx)
         return
     end
     attentionUI = attentionUI or require('attention_ui')
-    frame.ctx = ctx
     attentionUI.render(body, frame, inboxControls)
 end
 
@@ -280,38 +280,56 @@ local function confirm(footer, frame, ctx, ready)
     return cancel.key
 end
 
-local function hit(value, query, folded)
-    if not value or #value < #query then return nil end
-    local at = value:find(query, 1, true)
-    if at or not folded then return at end
-    if folded ~= query then
-        at = value:find(folded, 1, true)
-        if at then return at end
+-- Cache text work, never actions or model identities. Unchanged fields keep
+-- their last hit (including misses) across snapshots and their ASCII fold
+-- across keystrokes. Only fields visited in the new snapshot survive.
+local function hit(value, search)
+    local query = search.query
+    if not value or #value < #query then return end
+    local item = search.values[value]
+    if not item then
+        item = search.prior and search.prior[value] or {}
+        search.values[value] = item
     end
-    if value:find('[A-Z]') then return (value:lower():find(folded, 1, true)) end
-    return nil
+    if item.query ~= query then
+        local at = value:find(query, 1, true)
+        local folded = search.folded
+        if not at and folded then
+            if folded ~= query then at = value:find(folded, 1, true) end
+            if not at then
+                if item.lower == nil then item.lower = value:find('[A-Z]') and value:lower() or false end
+                if item.lower then at = item.lower:find(folded, 1, true) end
+            end
+        end
+        if item.at ~= at then item.excerpt = nil end
+        item.query, item.at = query, at
+    end
+    if item.at then return item end
 end
 
-local function excerpt(value, at)
+local function excerpt(value, item)
+    if item.excerpt then return item.excerpt end
+    local at = item.at
     local start = utf8.offset(value, 0, math.max(1, at - 28))
     local limit = start + 140
     local stop = if limit > #value then #value else utf8.offset(value, 0, limit) - 1
     local trimmed = value:sub(start, stop):gsub('%s+', ' '):match('^%s*(.-)%s*$')
-    return (if start > 1 then '…' else '') .. trimmed .. (if stop < #value then '…' else '')
+    item.excerpt = (if start > 1 then '…' else '') .. trimmed .. (if stop < #value then '…' else '')
+    return item.excerpt
 end
 
-local function taskMatch(n, query, folded)
-    if hit(n.title, query, folded) or hit(n.name, query, folded) then return n.name end
-    local at = hit(n.prompt, query, folded)
-    if at then return excerpt(n.prompt, at) end
-    at = hit(n.reply, query, folded)
-    if at then return excerpt(n.reply, at) end
+local function taskMatch(n, search)
+    if hit(n.title, search) or hit(n.name, search) then return n.name end
+    local item = hit(n.prompt, search)
+    if item then return excerpt(n.prompt, item) end
+    item = hit(n.reply, search)
+    if item then return excerpt(n.reply, item) end
 end
 
-local function searchField(head, frame, ctx)
+local function searchField(head, frame, ctx, count)
     local well = el(head, 'well', 'div', {class = 'desk-search-well'})
     ctx.icon(well, 'search')
-    return el(well, 'query', 'input', {
+    local field = el(well, 'query', 'input', {
         type = 'text', autocomplete = 'off', class = 'desk-input search-query', value = frame.state.query or '',
         placeholder = '작업 이름, 대화 내용…', ['aria-label'] = '작업과 대화 검색',
         on = {input = function(ui, ev)
@@ -319,69 +337,67 @@ local function searchField(head, frame, ctx)
             frame.state.query = ev.value
             ctx.render(ui)
         end},
-    }).key
+    })
+    if count then
+        text(well, 'summary', 'desk-help desk-count', '검색 결과 ' .. tostring(count) .. '개', 'status')
+    end
+    return field.key
 end
 
 local kindLabel = {agent = '대화', task = '작업', terminal = '터미널'}
 
--- Keep result identity independent of the transcript index: newer messages
--- can push earlier ones out even while the sheet remains mounted.
-local function searchMessages(body, frame, ctx, query, folded)
-    local c, state = frame.data.chat, frame.state
-    if not c or not c.visible or not c.pane then
-        state.messageIds, state.messageScope = nil, nil
-        return 0
-    end
-    local prior = if state.messageScope == c.draftKey then state.messageIds else nil
-    local ids, group, count = {user = {}, assistant = {}}, nil, 0
+-- Use the transcript's own scoped ids, not a text occurrence or array
+-- position: duplicate messages can roll off or be prepended under focus.
+local function searchMessages(body, frame, ctx, search)
+    local c = frame.data.chat
+    if not c or not c.visible or not c.pane or not c.draftKey then return 0 end
+    local group, count = nil, 0
     for i, m in c.messages do
         if m.role ~= 'user' and m.role ~= 'assistant' then continue end
-        local at = hit(m.text, query, folded)
-        if not at then continue end
+        local item = hit(m.text, search)
+        if not item then continue end
         count += 1
-        local byText = ids[m.role]
-        local matches = byText[m.text]
-        if not matches then matches = {}; byText[m.text] = matches end
-        local occurrence = #matches + 1
-        local previous = prior and prior[m.role][m.text]
-        local id = previous and previous[occurrence]
-        if not id then
-            state.messageSerial = (state.messageSerial or 0) + 1
-            id = state.messageSerial
-        end
-        matches[occurrence] = id
-        group = group or section(body, 'messages', '현재 대화')
-        row(group, id, 'search-result search-message', 'chat', excerpt(m.text, at), nil, ctx, function(ui)
+        group = group or section(body, 'messages-' .. c.draftKey, '현재 대화')
+        row(group, m.id, 'search-result search-message', 'chat', excerpt(m.text, item), nil, ctx, function(ui)
             if not canAct(frame) or frame.data.chat ~= c or c.messages[i] ~= m then return end
             dismiss(ui, frame, ctx)
-            ctx.jump(ui, i)
+            ctx.jump(ui, m)
         end, false, if m.role == 'user' then '내 메시지' else '응답')
     end
-    state.messageIds, state.messageScope = ids, c.draftKey
     return count
 end
 
 local function searchResults(body, frame, ctx)
+    local search = tern.kit.slot(body)
     local raw = frame.state.query or ''
     if #raw > 512 then
+        table.clear(search)
         text(body, 'long', 'desk-empty', '검색어를 조금 줄여 주세요.', 'status')
         return
     end
     local query = raw:match('^%s*(.-)%s*$')
     if query == '' then
+        table.clear(search)
         text(body, 'empty', 'desk-empty', '찾을 이름이나 내용을 입력하세요.', 'status')
         return
     end
     if not canAct(frame) then
+        table.clear(search)
         text(body, 'blocked', 'desk-empty', if frame.data.reviewing then '파일 검토를 나온 뒤 검색할 수 있어요.'
             else '현재 작업 공간에서는 검색할 수 없어요.', 'status')
         return
     end
-    local folded = if query:find('[a-zA-Z]') then query:lower() else nil
+    if search.nodes ~= frame.data.nodes then
+        search.nodes, search.prior, search.values = frame.data.nodes, search.values, {}
+    end
+    if search.query ~= query then
+        search.query = query
+        search.folded = if query:find('[a-zA-Z]') then query:lower() else nil
+    end
     local group, count = nil, 0
     for _, n in frame.data.nodes do
         if n.stale then continue end
-        local detail = taskMatch(n, query, folded)
+        local detail = taskMatch(n, search)
         if not detail then continue end
         count += 1
         group = group or section(body, 'tasks', '작업')
@@ -392,12 +408,12 @@ local function searchResults(body, frame, ctx)
             ctx.choose(ui, n)
         end, false, kindLabel[n.kind])
     end
-    count += searchMessages(body, frame, ctx, query, folded)
+    count += searchMessages(body, frame, ctx, search)
+    search.prior = nil
     if count == 0 then
         text(body, 'summary', 'desk-empty', '일치하는 작업이나 메시지가 없어요.', 'status')
-    else
-        text(body, 'summary', 'desk-help desk-count', '검색 결과 ' .. tostring(count) .. '개', 'status')
     end
+    return count
 end
 
 local function render(app, _ui, data, state, ctx)
@@ -406,8 +422,8 @@ local function render(app, _ui, data, state, ctx)
         state.panelSession, state.panelRoot = data.session, data.root
         if kind == 'attach' then state.attachToken = data.chat and data.chat.token end
     end
-    local frame = {data = data, state = state}
-    live = frame
+    state.pass = (state.pass or 0) + 1
+    local frame = {data = data, state = state, ctx = ctx, pass = state.pass}
     local clean = kind == 'discard' and state.clean
     local mode = modes[if clean then 'clean' else kind]
     local function back(ui) dismiss(ui, frame, ctx) end
@@ -416,9 +432,17 @@ local function render(app, _ui, data, state, ctx)
         ['aria-labelledby'] = titleId, ['aria-describedby'] = descId,
     }, back)
     local close = ctx.deskHeading(head, mode[3], mode[1], titleId, back)
-    el(head, 'description', 'p', {id = descId, class = 'desk-description', text = mode[2]})
+    local description = mode[2]
+    if kind == 'search' then
+        local c = data.chat
+        if not c or not c.visible or not c.pane then
+            description = '현재 작업만 검색해요. 메시지는 대화를 연 뒤 검색하세요.'
+        elseif c.partial then
+            description = '현재 작업과 메시지에 표시된 부분만 검색해요. 전체 기록은 원본 OMP에서 확인하세요.'
+        end
+    end
+    el(head, 'description', 'p', {id = descId, class = 'desk-description', text = description})
     local focus
-    if kind == 'search' then focus = searchField(head, frame, ctx) end
     if kind ~= 'discard' then
         local body = el(dialog, 'body', 'div', {class = 'desk-body'})
         if kind == 'projects' then focus = projects(body, frame, ctx)
@@ -427,7 +451,10 @@ local function render(app, _ui, data, state, ctx)
         elseif kind == 'attach' then focus = attachment(body, frame, ctx)
         elseif kind == 'preview' then
             el(body, 'text', 'pre', {class = 'preview-text', ['aria-label'] = '보낼 메시지', tabindex = '0', text = state.text})
-        elseif kind == 'search' then searchResults(body, frame, ctx) end
+        elseif kind == 'search' then
+            local count = searchResults(body, frame, ctx)
+            focus = searchField(head, frame, ctx, count)
+        end
     end
     if kind == 'preview' or kind == 'discard' then
         local footer = el(dialog, 'actions', 'footer', {class = 'desk-actions desk-footer'})

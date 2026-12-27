@@ -5,13 +5,13 @@
 # ///
 
 # ─── How to run ───
-# xvfb-run -a python3 -I scripts/check-tern-chat.py target/Cataly [--voice | --control]
+# xvfb-run -a python3 -I scripts/check-tern-chat.py [--bundled] target/Cataly [--voice | --control | --scale]
 # ──────────────────
 
-"""xvfb-run -a python3 scripts/check-tern-chat.py target/Cataly [--voice | --control]
+"""xvfb-run -a python3 -I scripts/check-tern-chat.py [--bundled] target/Cataly [--voice | --control | --scale]
 
 Exercise the native workspace against a local TSP peer, never a provider.
-The installation supplies only the launcher and binaries; use the source UI.
+Use the source UI by default, or the installed workspace with --bundled.
 """
 
 import json
@@ -34,7 +34,7 @@ def quoted(text):
     return json.dumps(str(text), ensure_ascii=False)
 
 
-def stage(bundle, scratch, control_only=False):
+def stage(bundle, scratch, control_only=False, *, bundled=False, scale=False):
     workspace = scratch / 'workspace'
     workspace.mkdir()
     shutil.copy(bundle / 'cataly', scratch)
@@ -45,19 +45,19 @@ def stage(bundle, scratch, control_only=False):
     peer.chmod(0o700)
     # Tern starts a login shell: relying on PATH could dispatch a real prompt.
     # Generate a private copy with an absolute, fixed test executable instead.
-    source = HERE.parent / 'tern/cataly'
+    source = bundle / 'workspace' if bundled else HERE.parent / 'tern/cataly'
     command = 'local COMMAND = "omp"'
     chat = (source / 'chat.luau').read_text()
     if chat.count(command) != 1:
         raise RuntimeError('Cannot safely bind the offline agent executable')
     chat = chat.replace(command, f'local COMMAND = "{peer}"')
     # Exercise a late acknowledgement without a two-minute test.
-    if not control_only:
+    if not control_only and not scale:
         chat = chat.replace('local QUEUE_MS = 120000', 'local QUEUE_MS = 100')
     (workspace / 'chat.luau').write_text(chat)
     for path in source.iterdir():
         if path.is_file() and path.name != 'chat.luau':
-            if path.name == 'voice.luau':
+            if path.name == 'voice.luau' and not scale:
                 (workspace / path.name).write_text(path.read_text().replace('local TIMEOUT = 8000', 'local TIMEOUT = 1500'))
             else:
                 shutil.copy(path, workspace)
@@ -1036,7 +1036,7 @@ def check_late_idle(project, ctl, expect, deliveries, draft):
 
 
 def exercise(scratch, mode=''):
-    project = scratch / ('가 프로젝트' if mode == '--control' else 'project')
+    project = scratch / ('가 프로젝트' if mode in ('--control', '--scale') else 'project')
     control = scratch / 'control.sock'
     profile = scratch / 'profile'
     env = {k: os.environ[k] for k in ('DISPLAY', 'XAUTHORITY') if k in os.environ}
@@ -1112,9 +1112,32 @@ def exercise(scratch, mode=''):
     config = json.loads(settings.read_text())
     config.update(agent_command=str(scratch / 'omp'), agent_placement='new_tab')
     settings.write_text(json.dumps(config))
+    started = time.monotonic()
     process = subprocess.Popen([app, '--control', control, project], cwd=scratch, env=env)
+
+    def checkpoint(name):
+        rss = ''
+        status = Path(f'/proc/{process.pid}/status')
+        if sys.platform == 'linux' and status.is_file():
+            with status.open() as fields:
+                rss = next((f' rss_kib={line.split()[1]}' for line in fields if line.startswith('VmRSS:')), '')
+        print(f'SCALE {name} window={process.pid} elapsed_s={time.monotonic() - started:.3f}{rss}', flush=True)
+
+    def reconnect():
+        nonlocal control, process
+        ctl('quit')
+        if process.wait(timeout=5) != 0:
+            raise AssertionError('First window did not exit cleanly')
+        # No directory argument: reattach to the existing layout, not a new project.
+        control = scratch / 'restored.sock'
+        process = subprocess.Popen([app, '--control', control], cwd=scratch, env=env, stdin=subprocess.DEVNULL)
+        expect('.home', timeout=12)
+
     try:
         expect('.empty .primary', timeout=12)
+        if mode == '--scale':
+            check_scale(project, env, ctl, expect, *controls(ctl, expect), checkpoint, reconnect)
+            return
         before = panes()
         ctl('click .empty .primary')
         if not expect('.compose .message').get('focused'):
@@ -1271,15 +1294,24 @@ def exercise(scratch, mode=''):
 
 
 if __name__ == '__main__':
-    if len(sys.argv) < 2 or sys.argv[2:] not in ([], ['--voice'], ['--control']) or not os.environ.get('DISPLAY'):
+    bundled = sys.argv[1:2] == ['--bundled']
+    args = sys.argv[2:] if bundled else sys.argv[1:]
+    if (not args or args[0].startswith('--') or args[1:] not in ([], ['--voice'], ['--control'], ['--scale'])
+            or not os.environ.get('DISPLAY')):
         sys.exit(__doc__)
-    mode = sys.argv[2] if len(sys.argv) == 3 else ''
+    mode = args[1] if len(args) == 2 else ''
     with tempfile.TemporaryDirectory(prefix='cataly-chat-', dir='/tmp') as folder:
         scratch = Path(folder)
-        stage(Path(sys.argv[1]).resolve(), scratch, control_only=mode == '--control')
-        if mode == '--control':
+        stage(Path(args[0]).resolve(), scratch, control_only=mode == '--control', bundled=bundled, scale=mode == '--scale')
+        if mode in ('--control', '--scale'):
             sys.dont_write_bytecode = True
             sys.path.insert(0, str(HERE))  # python3 -I omits the script's own directory.
+        if mode == '--control':
             from control_cases import ControlCases, stage_control
             stage_control(scratch)
+        elif mode == '--scale':
+            from control_session import isolate_speech
+            from scale_cases import check_scale
+            isolate_speech(scratch)
+            (scratch / '.scale').touch()
         exercise(scratch, mode)

@@ -323,7 +323,6 @@
 .halo .chat-actions .model-name { max-width: 33%; flex-direction: row-reverse; padding: 6px 10px 6px 14px; background: var(--fill-2); }
 .halo .model-name .glyph { color: var(--signal); }
 .halo .chat-actions .flat:hover, .halo .role-settings:hover { color: var(--signal); background-color: var(--signal-haze); }
-.halo .chat-actions .flat:active { transform: scale(.96); }
 .halo .role-settings { border-radius: 50%; }
 .halo .send-hint { margin: 0 10px; gap: 12px; }
 .halo .send-keys { margin-left: auto; flex: none; }
@@ -420,8 +419,10 @@
     .halo .caption.selected { outline: 2px solid var(--ink); }
 }
 @media (prefers-reduced-motion: reduce) {
-    .halo *, .halo button:hover, .halo button:active { transition-duration: 0s; animation: none; }
+    .halo button, .halo button:hover, .halo button:active { transition: none; }
     .halo button:active { transform: none; }
+    .halo .rail, .halo .content, .halo .chat-page, .halo .theme-option .glyph,
+    .halo .orbit, .halo .chat-intro .halo-ring { animation: none; }
     .halo .attention-count { -stencil-text-effect: none; }
     /* Keep the same generated box so disabling Reduce Motion cannot start
        a fresh sweep for a past event. Stencil bounds its hidden lifetime. */

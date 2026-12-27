@@ -14,10 +14,23 @@ local GAP = "대화가 길어 최근 내용을 읽지 못함"
 -- Tern gives each window its own VM. Retain only projected fields, never a TSP
 -- tree or an unscoped agent record, and drop the cache when its scope changes.
 local cache, cachedSession, serial = {}, nil, 0
+local changedThrough, latestPane = 0, nil
 
 local function clear()
     table.clear(cache)
     cachedSession, serial = nil, 0
+    changedThrough, latestPane = 0, nil
+end
+
+-- The native content hint carries no pane id. Every observation made before
+-- it must rotate once, even on an otherwise idle board. Pane-specific events
+-- can instead request just that pane, with the latest getting a spare read.
+local function changed(pane)
+    if not pane then
+        changedThrough = serial
+    elseif cache[pane] then
+        cache[pane].changed, latestPane = true, pane
+    end
 end
 
 local function project(path)
@@ -28,7 +41,7 @@ local function agentRoot(pane, info)
     local node = {
         id = string.format("agent:%.0f", pane.pane), pane = pane.pane, kind = "agent",
         name = word(pane.program) or "에이전트", title = NO_SUMMARY, project = project(pane.cwd) or project(info and info.cwd),
-        state = info and state(info.state) or (pane.busy and "working" or "unknown"), events = {},
+        state = info and state(info.state) or (pane.busy and "working" or "unknown"),
     }
     if type(pane.error) == "string" or (type(pane.exited) == "number" and pane.exited ~= 0) then
         node.state = "failed"
@@ -40,12 +53,15 @@ local function agentRoot(pane, info)
 end
 
 local function readAgent(cx, root, taskLimit, allowDock)
+    local tree = cx.session:surface(root.pane, SURFACE)
+    -- A pane can be listed without a surface. This is a current observation,
+    -- not unread work; never keep the old turn or poll just for its absence.
+    if not tree then return { title = NO_SUMMARY, events = {}, tasks = {} }, false end
     local node = { events = {}, tasks = {}, turns = {} }
     local prior = cache[root.pane]
     local source = { detail = node, old = prior and prior.detail, serial = serial,
         live = root.state ~= "failed" and root.state ~= "exited" }
-    local tree = cx.session:surface(root.pane, SURFACE)
-    local surface = tree and type(tree.surface) == "table" and tree.surface
+    local surface = type(tree.surface) == "table" and tree.surface
     if surface then
         if surface.role == "omp.session" then node.name = "OMP" end
         local id = surface.id
@@ -54,33 +70,34 @@ local function readAgent(cx, root, taskLimit, allowDock)
             else node.partial = true end
         end
     end
-    local refs, rows, origins = {}, {}, {}
-    local usedDock, prompt = false, nil
+    local refs, rows, origins
+    local usedDock = false
     local function remember(ref, row, ownerPrompt)
         if type(ref) ~= "string" then return end
         if #ref > 256 or ref:find("[%c]") then node.partial = true; return end
         if not ref:find("%S") then return end
+        if taskLimit == 0 or node.gap then node.partial = true; return end
+        if not refs then refs, rows, origins = {}, {}, {} end
         ref = ref:gsub(">", ".")
         if not rows[ref] then refs[#refs + 1] = ref
         elseif row.k ~= "agent" then return end
         rows[ref], origins[ref] = row, ownerPrompt
     end
-    if tree then
-        if tree.more then node.partial = true end
-        prompt = proof.main(source, tree, remember)
-        local dock = tree.dock
-        if not dock and tree.more and allowDock and node.surface then
-            usedDock = true
-            local extra = cx.session:surface(root.pane, DOCK)
-            if extra and extra.surface and extra.surface.id == node.surface and extra.surface.role == surface.role then
-                dock = extra.main
-            end
-        end
-        local dialog = observation.chrome(dock, node, remember)
-        if source.live and node.surface and node.name == "OMP" then
-            node.dialog = observation.chrome(tree.layer, node, remember) or dialog
+    if tree.more then node.partial = true end
+    local prompt = proof.main(source, tree, remember)
+    -- Tree-level `more` counts whole omitted regions, not a missing turn.
+    -- A dock can still carry a live dialog even when the main tail was cut.
+    local liveDialog = source.live and node.surface and node.name == "OMP"
+    local dock = tree.dock
+    if not dock and tree.more and allowDock and node.surface and (liveDialog or (taskLimit > 0 and not node.gap)) then
+        usedDock = true
+        local extra = cx.session:surface(root.pane, DOCK)
+        if extra and extra.surface and extra.surface.id == node.surface and extra.surface.role == surface.role then
+            dock = extra.main
         end
     end
+    local dialog = observation.chrome(dock, node, remember)
+    if liveDialog then node.dialog = observation.chrome(tree.layer, node, remember) or dialog end
     if node.gap then
         -- Dock dialogs are independently observable; tray references cannot
         -- be attributed to a turn whose end we did not read.
@@ -88,6 +105,7 @@ local function readAgent(cx, root, taskLimit, allowDock)
         return node, usedDock
     end
     node.title = (node.prompt and excerpt(node.prompt:match("^[^\r\n]+"), 160, node)) or NO_SUMMARY
+    if not refs then return node, usedDock end
     local prefix, emitted = string.format("task:%.0f:", root.pane), {}
     local function emit(ref)
         if emitted[ref] then return emitted[ref] end
@@ -111,6 +129,9 @@ local function readAgent(cx, root, taskLimit, allowDock)
 end
 
 local function refreshAgents(cx, result, entries, visible, paneToPrioritize)
+    local target = visible[latestPane]
+    latestPane = nil
+    if #entries == 0 then table.clear(cache); return false end
     for pane in pairs(cache) do
         if not visible[pane] then cache[pane] = nil end
     end
@@ -125,6 +146,7 @@ local function refreshAgents(cx, result, entries, visible, paneToPrioritize)
             program = pane.program, cwd = pane.cwd, limit = taskLimit,
         }
     end
+    local newWork
     for _, entry in ipairs(entries) do
         local pane, root = entry.pane, entry.root
         local old = cache[root.pane]
@@ -133,6 +155,8 @@ local function refreshAgents(cx, result, entries, visible, paneToPrioritize)
             entry.detail, entry.stamp = old.detail, old.stamp
         else
             cache[root.pane] = nil
+            if not newWork and root.state == "working" and root.pane ~= paneToPrioritize
+                and root.pane ~= result.focused then newWork = entry end
         end
     end
     local budget = MAIN_READS
@@ -147,14 +171,8 @@ local function refreshAgents(cx, result, entries, visible, paneToPrioritize)
         for _, entry in ipairs(entries) do choose(entry) end
     else
         choose(visible[result.focused])
-        if budget > ROTATION_READS then
-            for _, entry in ipairs(entries) do
-                if not entry.fresh and not entry.detail and entry.root.state == "working" then
-                    choose(entry)
-                    break
-                end
-            end
-        end
+        if budget > ROTATION_READS then choose(newWork) end
+        if budget > ROTATION_READS then choose(target) end
         -- Reserve at least two reads for oldest observations. Continuous work in
         -- the focused pane cannot starve agents in other tabs.
         for _ = 1, budget do
@@ -170,13 +188,15 @@ local function refreshAgents(cx, result, entries, visible, paneToPrioritize)
     -- An unchanged eligible set can be revisited in one full rotation even
     -- when a distinct focused pane and explicit target both take priority.
     local rotation = math.ceil(#entries / ROTATION_READS)
+    local pending = false
     for _, entry in ipairs(entries) do
         local root, detail = entry.root, entry.detail
         local cached = not entry.fresh
         if cached then root.partial = true end
         if not detail then
-            root.unread = true
+            root.unread, root.events = true, {}
         else
+            if cached and (entry.stamp <= changedThrough or cache[root.pane].changed) then pending = true end
             local stale = cached and serial - entry.stamp >= rotation
             root.cached = cached or nil
             root.name, root.surface = detail.name or root.name, detail.surface
@@ -193,10 +213,13 @@ local function refreshAgents(cx, result, entries, visible, paneToPrioritize)
                     task.turn, task.proof = nil, nil
                 end
                 result.nodes[#result.nodes + 1] = task
+                if task.partial then result.truncated = true end
             end
         end
         proof.summarize(root)
+        if root.partial then result.truncated = true end
     end
+    return pending
 end
 
 local function terminal(pane)
@@ -233,43 +256,45 @@ local function snapshot(cx, paneToPrioritize)
     serial += 1
     result.focused, result.root = here.focused, here.root
     -- Only this computer's panes in the session's tabs or parked.
-    local panes, inTab, agents, candidates = here.panes, here.tabbed, {}, {}
-    for _, pane in ipairs(panes) do
-        if pane.kind == "agent" or pane.kind == "terminal" then candidates[pane.pane] = true end
-    end
-    if next(candidates) then
-        for _, info in ipairs(cx.agents:list()) do
-            -- The list can recognize a shell that became an agent, but spans hosts and sessions.
-            if candidates[info.pane] and (info.session == here.session
-                or (type(info.session) ~= "number" and inTab[info.pane])) then
-                agents[info.pane] = info
+    local inTab, agents, entries, visible = here.tabbed, {}, {}, {}
+    local listed, firstCommand
+    for i, pane in ipairs(here.panes) do
+        if pane.kind == "agent" then
+            -- Tern reports even a shell running OMP as kind "agent". Avoid
+            -- extracting every session's last messages for plain terminals.
+            if not listed then
+                listed = {}
+                for _, info in ipairs(cx.agents:list()) do
+                    if info.session == here.session or (type(info.session) ~= "number" and inTab[info.pane]) then
+                        listed[info.pane] = info
+                    end
+                end
             end
-        end
-    end
-    local entries, visible = {}, {}
-    for _, pane in ipairs(panes) do
-        local info = agents[pane.pane]
-        if (pane.kind == "agent" or info) and (inTab[pane.pane] or (pane.parked and info)) then
-            if #entries == MAX_NODES then result.truncated = true; break end
+            local info = listed[pane.pane]
+            if not inTab[pane.pane] and not (pane.parked and info) then continue end
+            -- Even agents beyond the node limit count for live attention.
+            if info then agents[pane.pane] = info end
+            if #entries == MAX_NODES then result.truncated = true; continue end
             local root = agentRoot(pane, info)
             local entry = { pane = pane, root = root }
             entries[#entries + 1], visible[pane.pane] = entry, entry
             result.nodes[#result.nodes + 1] = root
+        elseif not firstCommand and pane.kind == "terminal" and inTab[pane.pane] and (pane.running or pane.last) then
+            firstCommand = i
         end
     end
-    refreshAgents(cx, result, entries, visible, paneToPrioritize)
-    for _, pane in ipairs(panes) do
-        if inTab[pane.pane] and pane.kind == "terminal" and not agents[pane.pane] and (pane.running or pane.last) then
+    here.pendingActivity = refreshAgents(cx, result, entries, visible, paneToPrioritize)
+    if firstCommand then
+        for i = firstCommand, #here.panes do
+            local pane = here.panes[i]
+            if pane.kind ~= "terminal" or not inTab[pane.pane] or not (pane.running or pane.last) then continue end
             if #result.nodes == MAX_NODES then result.truncated = true; break end
             result.nodes[#result.nodes + 1] = terminal(pane)
         end
-    end
-    for _, node in ipairs(result.nodes) do
-        if node.partial then result.truncated = true; break end
     end
     -- Keep raw blocks on the handler-local view, never on the UI model.
     here.blocks = agents
     return result, here
 end
 
-return { snapshot = snapshot, clear = clear }
+return { snapshot = snapshot, clear = clear, changed = changed }

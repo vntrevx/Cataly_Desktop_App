@@ -187,7 +187,12 @@ refresh = function(cx, briefEvent)
     board = fresh
     if not voice.model() and not next(paused) then picker.update(cx, here) end
     publish(briefEvent)
-    if fresh.working or fresh.unread or chat.busy() or picker.pending() then schedule(900) end
+    if fresh.working or fresh.unread or (here and here.pendingActivity) or chat.busy() or picker.pending() then
+        schedule(900)
+    elseif pending and not urgent and not fresh.error then
+        -- An explicit refresh already settled the work behind this poll.
+        stopTimer()
+    end
 end
 
 local function notice(message)
@@ -369,7 +374,10 @@ local function handle(ev, cx)
     -- A native hint that shown activity may have changed: at most one
     -- pending refresh, none during review or a paused budget. It never acts.
     if ev.key == 'workspace' and ev.ev == 'activity-changed' then
-        if board.localHost then schedule(250) end
+        if board.localHost then
+            activity.changed()
+            schedule(250)
+        end
         return
     end
     -- Only decides how the command leaves; the model and notice stay.
@@ -542,9 +550,14 @@ for _, name in { 'agent_state', 'agent_finished', 'pane_created', 'pane_closed',
             if unsent() then carried = LOST_SESSION end
             disconnect()
             close()
-        elseif board and not board.reviewing then
-            if scopeEvent and voice.model() then voice.check(cx, false) end
-            schedule(250)
+        elseif board then
+            if name == 'title' or name == 'agent_finished' or name == 'agent_state' then
+                activity.changed(ev.pane)
+            end
+            if not board.reviewing then
+                if scopeEvent and voice.model() then voice.check(cx, false) end
+                schedule(250)
+            end
         end
         -- Review and paused polling keep their board; only the count moves.
         if changed and board and (board.reviewing or next(paused)) then publish() end

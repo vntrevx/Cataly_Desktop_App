@@ -279,6 +279,19 @@ class ControlCases(ControlSession):
 
     def proof(self) -> None:
         self.ctl('key Control+3')
+        self.expect('.live-board .map')
+        self.ctl('key 0')
+        zoom = '.board-tools .zoom'
+        fitted = self.expect(zoom)['text']
+        self.ctl('hover .live-board .map')
+        self.ctl('wheel 45 0 meta')
+        if self.expect(zoom)['text'] != fitted:
+            raise AssertionError('A horizontal gesture zoomed the board')
+        # Tern coalesces the rest of a wheel burst until the gesture settles.
+        self.ctl('wheel 0 45 meta')
+        self.expect(zoom, fitted, absent=True)
+        self.ctl('key 0')
+        self.expect(zoom, fitted)
         self.click(f'.sheet[title="{SWITCH}"]')
         emit(self.project, b'pass')
         self.click('.desktop-refresh')

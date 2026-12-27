@@ -64,24 +64,27 @@ local function view(cx)
     local s, host = cx.sessions:current(), cx.hosts:current()
     local v = { session = s.id, localHost = isLocal(s, host) }
     if not v.localHost then return v end
-    local tabs, hosted, panes, tabbed = {}, {}, {}, {}
+    local tabs, hosted, tabbed = {}, {}, {}
     for _, tab in ipairs(cx.session:tabs()) do
         if tab.session == s.id then tabs[tab.id] = true end
     end
     for _, id in ipairs(host.panes) do hosted[id] = true end
-    for _, p in ipairs(cx.session:panes()) do
-        if hosted[p.pane] then
-            local inTabs = not p.parked and tabs[p.tab] == true
-            if inTabs or p.parked then panes[#panes + 1] = p end
-            if inTabs then
-                tabbed[p.pane] = true
-                if p.focused then
-                    v.focused = p.pane
-                    v.root = root(p.cwd)
-                end
+    -- Tern returns a new array for each call. Keep its order and storage;
+    -- the common single-session case needs no writes to the pane list.
+    local panes, kept = cx.session:panes(), 0
+    for i, p in ipairs(panes) do
+        if not hosted[p.pane] or (not p.parked and not tabs[p.tab]) then continue end
+        kept += 1
+        if kept ~= i then panes[kept] = p end
+        if not p.parked then
+            tabbed[p.pane] = true
+            if p.focused then
+                v.focused = p.pane
+                v.root = root(p.cwd)
             end
         end
     end
+    for i = kept + 1, #panes do panes[i] = nil end
     v.current, v.host, v.panes, v.tabbed = s, host, panes, tabbed
     return v
 end

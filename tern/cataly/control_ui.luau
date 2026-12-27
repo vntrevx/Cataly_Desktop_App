@@ -35,7 +35,8 @@ local function history(parent, chat, ctx)
 end
 
 local phases = {
-    queued = '전달 확인 중', working = '응답 중', waiting = '원본 입력이 필요해요',
+    queued = '전달 확인 중 · 이미 실행됐을 수 있으니 다시 보내지 마세요.',
+    working = '응답 중', waiting = '원본 입력이 필요해요',
     stopping = '중지 요청 중', unconfirmed = '전달 여부 미확인', unavailable = '연결 확인 필요',
     setup = '원본 OMP에서 초기 설정을 완료해 주세요.', failed = '작업 오류', exited = '대화 종료',
 }

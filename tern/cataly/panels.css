@@ -22,7 +22,7 @@
     border: 1px solid var(--edge);
     border-radius: 22px;
     box-shadow: 0 24px 68px #0004, 0 4px 12px #0002;
-    animation: desk-in .18s ease-out;
+    animation: desk-in .18s var(--out);
 }
 .halo .desk-discard { width: min(452px, calc(100vw - 48px)); }
 .halo .desk-search { height: min(480px, calc(100vh - 52px)); }
@@ -229,7 +229,7 @@
 .halo .desk-error { color: var(--signal); background: var(--signal-haze); }
 .halo .desk-group .desk-callout { margin-top: 4px; }
 .halo .desk-empty { border: 1px dashed var(--edge); background: transparent; }
-.halo .desk-count { text-align: right; }
+.halo .desk-count { flex: none; white-space: nowrap; padding-right: 12px; font-size: 12px; }
 .halo .preview-text {
     flex: none;
     margin: 0;
@@ -267,7 +267,7 @@
 .halo .voice-orb.level-4 { transform: scale(1.3); }
 .halo .voice-orb.muted { background: var(--fill-2); box-shadow: none; }
 .halo .voice-status, .halo .voice-status ~ .desk-help { text-align: center; }
-@keyframes desk-in { from { opacity: 0; transform: translateY(5px); } to { opacity: 1; transform: translateY(0); } }
+@keyframes desk-in { from { opacity: .8; transform: translateY(5px); } to { opacity: 1; transform: translateY(0); } }
 @media (max-width: 520px) {
     .halo .desk-layer { --desk-pad: 16px; }
     .halo .desk-dialog { width: calc(100vw - 28px); border-radius: 17px; }

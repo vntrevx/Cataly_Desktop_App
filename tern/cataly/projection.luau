@@ -67,7 +67,12 @@ local function collect(cx, priority, board)
         local score = if node.stale then 0 elseif node.state == 'waiting' then 8
             elseif node.state == 'working' then (if node.kind == 'task' then 6 else 4)
             elseif node.kind == 'agent' then 2 else 0
-        if node.state == 'working' and not node.stale then data.working = true end
+        -- A retained surface can still say a child was running when its
+        -- process ended. Keep that observation, but it cannot tick on its own.
+        if node.state == 'working' and not node.stale
+            and not (owner and (owner.state == 'exited' or owner.state == 'failed')) then
+            data.working = true
+        end
         if node.pane == data.focused then score += .25 end
         if board and board.focus == node.key then score += .5 end
         if score > rank then rank, data.focus = score, node.key end
