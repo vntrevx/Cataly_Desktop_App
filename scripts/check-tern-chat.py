@@ -67,9 +67,22 @@ def stage(bundle, scratch, control_only=False):
     # Tern rebuilds its pane environment from passwd and probes the login
     # shell. $HOME on the launcher alone doesn't isolate either of those
     # shells. Keep the real PTYs and shell commands, but skip startup files.
+    # In the clean Linux control run, sample each shell before its exports.
+    # Save only the role, grep status and parent PID, never environment values.
+    probe = ''
+    if control_only and sys.platform == 'linux':
+        probe = (
+            'if [ -n "$TERN_PANE" ] || [ "$1" = -l ]; then\n'
+            '    role=login\n'
+            '    if [ -n "$TERN_PANE" ]; then role=pane; fi\n'
+            '    /usr/bin/grep -ziq "^MIMALLOC_" /proc/$$/environ\n'
+            f'    printf "%s %s %s\\n" "$role" "$?" "$PPID" >> {quoted(scratch / "shell-checks")}\n'
+            'fi\n'
+        )
     shell = scratch / 'sh'
     shell.write_text(
         '#!/bin/sh\n'
+        f'{probe}'
         f'export HOME={quoted(scratch / "home")} TMPDIR={quoted(scratch / "tmp")}\n'
         'export ZDOTDIR="$HOME" XDG_CONFIG_HOME="$HOME/.config" XDG_DATA_HOME="$HOME/.local/share"\n'
         'export XDG_STATE_HOME="$HOME/.local/state" XDG_CACHE_HOME="$HOME/.cache" LANG=C.UTF-8\n'
@@ -79,6 +92,32 @@ def stage(bundle, scratch, control_only=False):
         'exec /bin/sh "$@"\n'
     )
     shell.chmod(0o700)
+
+
+def check_allocator_environment(scratch, window_pid):
+    roles = set()
+    daemons = set()
+    for line in (scratch / 'shell-checks').read_text().splitlines():
+        role, status, parent = line.split()
+        if status == '0':
+            raise AssertionError(f'Mimalloc environment reached the {role} shell')
+        if status != '1':
+            raise AssertionError(f'Could not inspect the {role} shell environment')
+        roles.add(role)
+        if role == 'pane':
+            daemons.add(int(parent))
+    if roles != {'login', 'pane'}:
+        raise AssertionError('Expected both login and pane shell environment observations')
+
+    # The isolated daemon spawns the PTYs directly. Only inspect this bundle's
+    # processes, while the private session is still running.
+    daemon_pid, = daemons
+    if daemon_pid == window_pid or not Path(f'/proc/{daemon_pid}/exe').samefile(scratch / 'lib/tern'):
+        raise AssertionError('Could not identify the private pane daemon')
+    for role, pid in (('window', window_pid), ('daemon', daemon_pid)):
+        entries = Path(f'/proc/{pid}/environ').read_bytes().split(b'\0')
+        if any(entry[:9].upper() == b'MIMALLOC_' for entry in entries):
+            raise AssertionError(f'Mimalloc environment reached the {role}')
 
 
 def controls(ctl, expect):
@@ -1057,6 +1096,9 @@ def exercise(scratch, mode=''):
             raise AssertionError('Typing would not reach the Cataly composer')
         if mode == '--control':
             ControlCases(project, ctl, expect, *controls(ctl, expect)).run()
+            if sys.platform == 'linux':
+                check_allocator_environment(scratch, process.pid)
+                print('PASS: no mimalloc environment in window, daemon, login or pane shells, or held offline OMP')
             return
         if mode == '--voice':
             ctl('size 720 600 1')

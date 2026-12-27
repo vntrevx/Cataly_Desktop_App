@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import sys
 from typing import Final, TypeAlias
@@ -103,6 +104,8 @@ class ControlPeer(Fixture):
     def start(self, text: str, *before: list[Json]) -> None:
         self.turn += 1
         self.running = True
+        if sys.platform == 'linux' and any(key.upper().startswith('MIMALLOC_') for key in os.environ):
+            self.effect('unexpected mimalloc environment in held offline OMP')
         status(True)
         self.echo(text, *before)
         self.deadline = None

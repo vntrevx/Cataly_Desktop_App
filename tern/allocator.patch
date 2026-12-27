@@ -1,0 +1,76 @@
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -9796,6 +9796,7 @@
+ dependencies = [
+  "aes-gcm 0.11.1",
+  "bytes",
++ "cc",
+  "dunce",
+  "embed-resource",
+  "encoding_rs",
+--- a/app/tern/Cargo.toml
++++ b/app/tern/Cargo.toml
+@@ -208,6 +208,10 @@
+ # mimalloc's options: its heap tagged as app memory, not IOAccelerator (`main.rs`).
+ [target.'cfg(target_vendor = "apple")'.dependencies]
+ libmimalloc-sys.workspace = true
++
++# Expose the linked allocator's headers to build.rs.
++[target.'cfg(target_os = "linux")'.dependencies]
++libmimalloc-sys = "0.1.49"
+ 
+ # The session daemon's named pipe, its DACL and user checks on Windows;
+ # `remote doctor --host`'s UDP table.
+@@ -235,6 +239,7 @@
+ # to Windows targets without losing cross-compiled (cargo-xwin) builds;
+ # `build.rs` does nothing for other targets.
+ [build-dependencies]
++cc = "1.10.0"
+ embed-resource.workspace = true
+ # The daemon protocol's messages from `proto/*.proto`: protox compiles the
+ # schema in pure Rust (no `protoc`), prost-build writes the Rust.
+--- a/app/tern/build.rs
++++ b/app/tern/build.rs
+@@ -47,4 +47,11 @@
+ fn main() {
++	if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
++		println!("cargo:rerun-if-changed=src/cataly_allocator.c");
++		cc::Build::new()
++			.include(env::var_os("DEP_MIMALLOC_INCLUDE_DIR").expect("mimalloc headers"))
++			.file("src/cataly_allocator.c")
++			.compile("cataly_allocator");
++	}
+ 	protocol();
+ 	icon();
+ 	exports();
+--- /dev/null
++++ b/app/tern/src/cataly_allocator.c
+@@ -0,0 +1,9 @@
++#include <mimalloc.h>
++
++void cataly_configure_allocator(void) {
++    // Preserve custom arena timing and let mimalloc honor explicit delay overrides.
++    if (mi_option_get(mi_option_arena_purge_mult) == 1) {
++        // Keep a 1 ms reuse window for allocation bursts instead of purging on every free.
++        mi_option_set_default(mi_option_purge_delay, 1);
++    }
++}
+--- a/app/tern/src/main.rs
++++ b/app/tern/src/main.rs
+@@ -173,6 +173,16 @@
+ 	#[cfg(target_os = "linux")]
+ 	{
+ 		let window = !command.as_deref().is_some_and(is_command_line);
++		if window
++			&& command.as_deref() != Some("ssh")
++			&& std::env::var_os("CATALY_DESKTOP").as_deref() == Some(std::ffi::OsStr::new("1"))
++		{
++			unsafe extern "C" {
++				fn cataly_configure_allocator();
++			}
++			// SAFETY: matches the linked C shim's void(void) ABI; no other thread runs yet.
++			unsafe { cataly_configure_allocator() };
++		}
+ 		let headless = matches!(command.as_deref(), Some("shot" | "film" | "serve"));
+ 		// SAFETY: no other thread runs yet.
+ 		unsafe { tern::gpu::prepare_environment(window, headless) };
